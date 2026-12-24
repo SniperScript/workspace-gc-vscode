@@ -1,0 +1,238 @@
+import { EventEmitter } from 'events';
+import { CyberproofHostHub } from './hub';
+import { performRemoteJoin, RemoteRoomClient } from './remoteClient';
+import { decodeInviteToken, encodeInviteToken } from './security';
+import { WorkspaceGcStore } from './store';
+import type {
+  ChatMessage,
+  JoinedRemoteRoomRecord,
+  RoomApproval,
+  RoomBundle,
+  RoomSummary,
+  TunnelStatus,
+  UserIdentity,
+} from './types';
+
+/**
+ * Multi-GC Federation Coordinator
+ * -------------------------------
+ * Lets a developer simultaneously:
+ * - Host multiple local Group Chats (each isolated to its own project folder & secret)
+ * - Stay connected to multiple friends' remote Group Chats on different PCs/networks
+ * without any Group Chat blocking, leaking into, or disconnecting another.
+ */
+export class FederationManager extends EventEmitter {
+  private readonly remoteClients = new Map<string, RemoteRoomClient>();
+
+  constructor(
+    public readonly store: WorkspaceGcStore,
+    public readonly hub: CyberproofHostHub,
+  ) {
+    super();
+
+    this.hub.on('room_event', (roomId: string, payload: Record<string, unknown>) => {
+      this.emit('changed', `local:${roomId}`, payload);
+    });
+    this.hub.on('tunnel_changed', (st: TunnelStatus) => {
+      this.emit('tunnel_changed', st);
+    });
+  }
+
+  async initialize(defaultUserName = 'Developer'): Promise<void> {
+    this.store.getOrCreateLocalProfile(defaultUserName);
+    await this.hub.start();
+
+    // Reconnect all previously joined remote Group Chats concurrently
+    for (const rec of this.store.listJoinedRemoteRooms()) {
+      this.mountRemoteClient(rec);
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    for (const client of this.remoteClients.values()) {
+      client.dispose();
+    }
+    this.remoteClients.clear();
+    await this.hub.stop();
+  }
+
+  getLocalUser(): UserIdentity {
+    return this.store.getOrCreateLocalProfile();
+  }
+
+  getMyUserIdForRoom(roomKey: string): string {
+    if (roomKey.startsWith('local:')) {
+      return this.getLocalUser().id;
+    }
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    return rec ? rec.myRemoteUserId : this.getLocalUser().id;
+  }
+
+  listAllRooms(): RoomSummary[] {
+    const hosted = this.store
+      .listHostedRooms()
+      .map((r) => this.hub.getHostedRoomSummary(r.id))
+      .filter((r): r is RoomSummary => Boolean(r));
+
+    const remote = Array.from(this.remoteClients.values()).map((c) => c.getCachedSummary());
+
+    return [...hosted, ...remote].sort((a, b) =>
+      b.lastActivityAt.localeCompare(a.lastActivityAt),
+    );
+  }
+
+  async getRoomBundle(roomKey: string): Promise<RoomBundle | null> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      return this.hub.getHostedRoomBundle(roomId);
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) return null;
+    try {
+      return await client.fetchBundle();
+    } catch {
+      return client.getHydratedBundle();
+    }
+  }
+
+  createHostedRoom(params: {
+    name: string;
+    folderPath?: string;
+    projectTag?: string;
+  }): RoomSummary {
+    const me = this.getLocalUser();
+    const created = this.store.createHostedRoom({
+      name: params.name,
+      hostUserId: me.id,
+      folderPath: params.folderPath,
+      projectTag: params.projectTag,
+    });
+    const summary = this.hub.getHostedRoomSummary(created.id)!;
+    this.emit('changed', summary.key, { type: 'room_created', room: summary });
+    return summary;
+  }
+
+  async joinRemoteRoomByToken(rawInviteToken: string): Promise<RoomSummary> {
+    const decoded = decodeInviteToken(rawInviteToken);
+    const roomKey = `remote:${Buffer.from(`${decoded.h}|${decoded.r}`).toString('base64url')}`;
+    const existing = this.store.getJoinedRemoteRoom(roomKey);
+    const me = this.getLocalUser();
+
+    const joined = await performRemoteJoin({
+      hostUrl: decoded.h,
+      remoteRoomId: decoded.r,
+      roomSecret: decoded.s,
+      localUser: me,
+      existingRemoteUserId: existing?.myRemoteUserId,
+    });
+
+    const rec: JoinedRemoteRoomRecord = {
+      key: roomKey,
+      remoteRoomId: decoded.r,
+      hostUrl: decoded.h,
+      roomSecret: decoded.s,
+      memberToken: joined.memberToken,
+      myRemoteUserId: joined.user.id,
+      cachedName: joined.bundle.room.name || decoded.n || 'Group Chat',
+      projectTag: joined.bundle.room.projectTag || 'Remote',
+      joinedAt: new Date().toISOString(),
+    };
+    this.store.saveJoinedRemoteRoom(rec);
+
+    const prevClient = this.remoteClients.get(roomKey);
+    if (prevClient) prevClient.dispose();
+
+    const client = this.mountRemoteClient(rec, joined.bundle);
+    const summary = client.getCachedSummary();
+    this.emit('changed', roomKey, { type: 'room_joined', room: summary });
+    return summary;
+  }
+
+  private mountRemoteClient(rec: JoinedRemoteRoomRecord, initialBundle?: RoomBundle): RemoteRoomClient {
+    const client = new RemoteRoomClient(rec);
+    client.on('event', (ev: Record<string, unknown>) => {
+      this.emit('changed', rec.key, ev);
+    });
+    this.remoteClients.set(rec.key, client);
+    client.connect(initialBundle).catch(() => {});
+    return client;
+  }
+
+  buildInviteToken(roomKey: string): string {
+    if (roomKey.startsWith('local:')) {
+      return this.hub.buildRoomInviteToken(roomKey.slice('local:'.length));
+    }
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!rec) throw new Error('Room not found.');
+    return encodeInviteToken({
+      h: rec.hostUrl,
+      r: rec.remoteRoomId,
+      s: rec.roomSecret,
+      n: rec.cachedName,
+    });
+  }
+
+  async sendMessage(
+    roomKey: string,
+    content: string,
+    replyToId: string | null = null,
+  ): Promise<ChatMessage> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      const res = await this.hub.postMessageAsUser(roomId, this.getLocalUser().id, content, replyToId);
+      return res.message;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    return client.sendMessage(content, replyToId);
+  }
+
+  async toggleReaction(roomKey: string, messageId: string, emoji: string): Promise<ChatMessage> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      return this.hub.toggleReactionAsUser(roomId, this.getLocalUser().id, messageId, emoji);
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.toggleReaction(messageId, emoji);
+  }
+
+  async togglePin(roomKey: string, messageId: string): Promise<ChatMessage> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      return this.hub.togglePinAsUser(roomId, messageId);
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.togglePin(messageId);
+  }
+
+  sendTyping(roomKey: string, isTyping: boolean): void {
+    if (!roomKey.startsWith('local:')) {
+      this.remoteClients.get(roomKey)?.sendTyping(isTyping);
+    }
+  }
+
+  decideApproval(roomKey: string, approvalId: string, decision: 'approved' | 'denied'): RoomApproval | null {
+    if (!roomKey.startsWith('local:')) {
+      throw new Error('Only the Host of this Group Chat can approve or deny actions.');
+    }
+    return this.hub.decideHostApproval(roomKey.slice('local:'.length), approvalId, decision);
+  }
+
+  leaveOrDeleteRoom(roomKey: string): boolean {
+    if (roomKey.startsWith('local:')) {
+      const ok = this.store.deleteHostedRoom(roomKey.slice('local:'.length));
+      this.emit('changed', roomKey, { type: 'room_removed' });
+      return ok;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (client) {
+      client.dispose();
+      this.remoteClients.delete(roomKey);
+    }
+    const ok = this.store.removeJoinedRemoteRoom(roomKey);
+    this.emit('changed', roomKey, { type: 'room_removed' });
+    return ok;
+  }
+}

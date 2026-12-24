@@ -1,0 +1,489 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const {
+  resolveJailedPath,
+  encodeInviteToken,
+  decodeInviteToken,
+} = require('../out/security.js');
+const { executeRoomTool } = require('../out/executor.js');
+const { WorkspaceGcStore } = require('../out/store.js');
+const { CyberproofHostHub } = require('../out/hub.js');
+const { FederationManager } = require('../out/federation.js');
+const { buildResolvedTheme, parseJsonc } = require('../out/themeResolver.js');
+
+function mkTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `wsgc-${prefix}-`));
+}
+
+function emptySecrets() {
+  return {
+    geminiApiKey: '',
+    googleAccessToken: '',
+    googleRefreshToken: '',
+    googleUserEmail: '',
+    chatgptApiKey: '',
+    claudeApiKey: '',
+    deepseekApiKey: '',
+  };
+}
+
+function rewriteInviteToLoopback(inviteToken, port) {
+  const decoded = decodeInviteToken(inviteToken);
+  return encodeInviteToken({
+    ...decoded,
+    h: `http://127.0.0.1:${port}`,
+  });
+}
+
+async function waitFor(predicate, timeoutMs = 4000, stepMs = 40) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  throw new Error('Timed out waiting for condition.');
+}
+
+test('1. Cyberproof Workspace Jail blocks path traversal, symlink escapes, and sensitive dotfiles', () => {
+  const projectDir = mkTempDir('jail-proj');
+  const outsideDir = mkTempDir('jail-outside');
+  try {
+    fs.writeFileSync(path.join(projectDir, 'safe.ts'), 'export const x = 42;\n');
+    fs.writeFileSync(path.join(projectDir, '.env'), 'SECRET_KEY=topsecret\n');
+    fs.writeFileSync(path.join(outsideDir, 'outside.txt'), 'sensitive host file\n');
+    fs.symlinkSync(path.join(outsideDir, 'outside.txt'), path.join(projectDir, 'escape_link.txt'));
+
+    // Normal jailed read succeeds
+    const okRead = executeRoomTool(projectDir, 'read_file', { path: 'safe.ts' });
+    assert.equal(okRead.ok, true);
+    assert.match(okRead.output, /export const x = 42/);
+
+    // Traversal `../../` is rejected
+    assert.throws(() => resolveJailedPath(projectDir, '../../etc/passwd'), /escapes project root/);
+    const travRead = executeRoomTool(projectDir, 'read_file', { path: '../outside.txt' });
+    assert.equal(travRead.ok, false);
+
+    // Symlink inside project pointing outside is rejected via fs.realpathSync
+    assert.throws(() => resolveJailedPath(projectDir, 'escape_link.txt'), /Symlink escape blocked/);
+    const symRead = executeRoomTool(projectDir, 'read_file', { path: 'escape_link.txt' });
+    assert.equal(symRead.ok, false);
+
+    // Sensitive dotfiles (.env, keys) are blocked
+    const envRead = executeRoomTool(projectDir, 'read_file', { path: '.env' });
+    assert.equal(envRead.ok, false);
+    assert.match(envRead.output, /sensitive credential file/);
+  } finally {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('2. Strict Cross-Room Isolation, Anti-Spoofing, Instant Kick & Invite Rotation', async () => {
+  const hostStorage = mkTempDir('host-store');
+  const friendStorage = mkTempDir('friend-store');
+  const dirA = mkTempDir('proj-a');
+  const dirB = mkTempDir('proj-b');
+
+  const hostStore = new WorkspaceGcStore(hostStorage);
+  const hostHub = new CyberproofHostHub({
+    store: hostStore,
+    preferredPort: 0,
+    getSecrets: async () => emptySecrets(),
+    getAiConfig: () => ({
+      ollamaUrl: 'http://127.0.0.1:65530',
+      lmStudioUrl: 'http://127.0.0.1:65530/v1',
+      customOpenAiUrl: '',
+      customOpenAiModel: '',
+      googleCloudProject: '',
+    }),
+    getRequireSelfApproval: () => true,
+    isWorkspaceTrusted: () => true,
+  });
+  const hostFed = new FederationManager(hostStore, hostHub);
+
+  const friendStore = new WorkspaceGcStore(friendStorage);
+  const friendHub = new CyberproofHostHub({
+    store: friendStore,
+    preferredPort: 0,
+    getSecrets: async () => emptySecrets(),
+    getAiConfig: () => ({
+      ollamaUrl: 'http://127.0.0.1:65530',
+      lmStudioUrl: 'http://127.0.0.1:65530/v1',
+      customOpenAiUrl: '',
+      customOpenAiModel: '',
+      googleCloudProject: '',
+    }),
+    getRequireSelfApproval: () => true,
+    isWorkspaceTrusted: () => true,
+  });
+  const friendFed = new FederationManager(friendStore, friendHub);
+
+  try {
+    await hostFed.initialize('HostLeader');
+    await friendFed.initialize('FriendOne');
+
+    const roomA = hostFed.createHostedRoom({ name: 'GC-ProjectA', folderPath: dirA, projectTag: 'ProjA' });
+    const roomB = hostFed.createHostedRoom({ name: 'GC-ProjectB', folderPath: dirB, projectTag: 'ProjB' });
+
+    const inviteA = rewriteInviteToLoopback(hostFed.buildInviteToken(roomA.key), hostHub.getPort());
+    const joinedA = await friendFed.joinRemoteRoomByToken(inviteA);
+    assert.equal(joinedA.name, 'GC-ProjectA');
+
+    // Grab FriendOne's memberToken for Room A
+    const recA = friendStore.getJoinedRemoteRoom(joinedA.key);
+    assert.ok(recA?.memberToken);
+
+    // Zero Cross-Room Access: Room A token MUST receive 403 on Room B!
+    const crossGet = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomB.id}`, {
+      headers: { Authorization: `Bearer ${recA.memberToken}` },
+    });
+    assert.equal(crossGet.status, 403);
+
+    const crossPost = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomB.id}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${recA.memberToken}`,
+      },
+      body: JSON.stringify({ content: 'Trying to sneak into Project B!' }),
+    });
+    assert.equal(crossPost.status, 403);
+
+    // Anti-Spoofing: Attempting to forge senderId as HostLeader MUST still record FriendOne's verified userId
+    const spoofPost = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomA.id}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${recA.memberToken}`,
+      },
+      body: JSON.stringify({
+        senderId: hostFed.getLocalUser().id,
+        senderName: 'HostLeader',
+        content: 'Hello from FriendOne!',
+      }),
+    });
+    assert.equal(spoofPost.status, 200);
+    const spoofData = await spoofPost.json();
+    assert.equal(spoofData.message.senderId, recA.myRemoteUserId);
+    assert.notEqual(spoofData.message.senderId, hostFed.getLocalUser().id);
+    assert.equal(spoofData.message.senderName, 'FriendOne');
+
+    // Room B remains completely untouched
+    const bundleB = await hostFed.getRoomBundle(roomB.key);
+    assert.equal(bundleB.messages.some((m) => m.content.includes('FriendOne')), false);
+
+    // Instant Member Kick revokes memberToken immediately AND blocks kicked user from re-joining
+    hostHub.kickMember(roomA.id, recA.myRemoteUserId);
+    const afterKick = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomA.id}`, {
+      headers: { Authorization: `Bearer ${recA.memberToken}` },
+    });
+    assert.equal(afterKick.status, 403);
+    await assert.rejects(() => friendFed.joinRemoteRoomByToken(inviteA), /revoked by the host/);
+
+    // A second legitimate peer joins, then Rotate Invite -> immediately invalidates their token & old invite, while new rotated invite works
+    const joinPeer2 = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomA.id}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomSecret: decodeInviteToken(inviteA).s, name: 'FriendTwo' }),
+    });
+    assert.equal(joinPeer2.status, 200);
+    const peer2Data = await joinPeer2.json();
+
+    hostHub.rotateRoomInvite(roomA.id);
+
+    const afterRotate = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomA.id}`, {
+      headers: { Authorization: `Bearer ${peer2Data.memberToken}` },
+    });
+    assert.equal(afterRotate.status, 403);
+
+    const oldInviteJoin = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomA.id}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomSecret: decodeInviteToken(inviteA).s, name: 'FriendThree' }),
+    });
+    assert.equal(oldInviteJoin.status, 403);
+
+    const newInviteA = rewriteInviteToLoopback(hostFed.buildInviteToken(roomA.key), hostHub.getPort());
+    const newInviteJoin = await fetch(`http://127.0.0.1:${hostHub.getPort()}/api/rooms/${roomA.id}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomSecret: decodeInviteToken(newInviteA).s, name: 'FriendThree' }),
+    });
+    assert.equal(newInviteJoin.status, 200);
+  } finally {
+    await friendFed.shutdown();
+    await hostFed.shutdown();
+    fs.rmSync(hostStorage, { recursive: true, force: true });
+    fs.rmSync(friendStorage, { recursive: true, force: true });
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('3. Multi-Host Federation & Non-Blocking Per-Room AI Tool Approval Gate', async () => {
+  // Spin up a local OpenAI-compatible mock model server to exercise real @local tool calls + Host approval gate
+  let modelCallCount = 0;
+  const mockLlmServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const msgs = body.messages || [];
+      const hasToolResult = msgs.some((m) => m.role === 'tool');
+      modelCallCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (!hasToolResult) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'call_write_1',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({
+                          path: 'hello_from_gc.ts',
+                          content: 'export const status = "approved-by-host";\n',
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Created `hello_from_gc.ts` cleanly after Host approval!',
+                },
+              },
+            ],
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((resolve) => mockLlmServer.listen(0, '127.0.0.1', resolve));
+  const llmPort = mockLlmServer.address().port;
+  const mockLlmUrl = `http://127.0.0.1:${llmPort}/v1`;
+
+  const dirUserA = mkTempDir('fed-a');
+  const dirUserB = mkTempDir('fed-b');
+  const projA1 = mkTempDir('proj-a1');
+  const projA2 = mkTempDir('proj-a2');
+  const projB1 = mkTempDir('proj-b1');
+
+  const storeA = new WorkspaceGcStore(dirUserA);
+  const hubA = new CyberproofHostHub({
+    store: storeA,
+    preferredPort: 0,
+    getSecrets: async () => emptySecrets(),
+    getAiConfig: () => ({
+      ollamaUrl: 'http://127.0.0.1:65530',
+      lmStudioUrl: 'http://127.0.0.1:65530/v1',
+      customOpenAiUrl: mockLlmUrl,
+      customOpenAiModel: 'qwen-coder-local',
+      googleCloudProject: '',
+    }),
+    getRequireSelfApproval: () => true,
+    isWorkspaceTrusted: () => true,
+  });
+  const fedA = new FederationManager(storeA, hubA);
+
+  const storeB = new WorkspaceGcStore(dirUserB);
+  const hubB = new CyberproofHostHub({
+    store: storeB,
+    preferredPort: 0,
+    getSecrets: async () => emptySecrets(),
+    getAiConfig: () => ({
+      ollamaUrl: 'http://127.0.0.1:65530',
+      lmStudioUrl: 'http://127.0.0.1:65530/v1',
+      customOpenAiUrl: '',
+      customOpenAiModel: '',
+      googleCloudProject: '',
+    }),
+    getRequireSelfApproval: () => true,
+    isWorkspaceTrusted: () => true,
+  });
+  const fedB = new FederationManager(storeB, hubB);
+
+  try {
+    await fedA.initialize('Alice');
+    await fedB.initialize('Bob');
+
+    // Alice hosts 2 separate local GCs; Bob hosts 1 separate GC
+    const aliceGc1 = fedA.createHostedRoom({ name: 'Alice-Engine', folderPath: projA1, projectTag: 'Engine' });
+    const aliceGc2 = fedA.createHostedRoom({ name: 'Alice-UI', folderPath: projA2, projectTag: 'UI' });
+    const bobGc1 = fedB.createHostedRoom({ name: 'Bob-Backend', folderPath: projB1, projectTag: 'Backend' });
+
+    // Mutual federation: Bob joins Alice-Engine AND Alice simultaneously joins Bob-Backend!
+    const bobJoinedAlice = await fedB.joinRemoteRoomByToken(
+      rewriteInviteToLoopback(fedA.buildInviteToken(aliceGc1.key), hubA.getPort()),
+    );
+    const aliceJoinedBob = await fedA.joinRemoteRoomByToken(
+      rewriteInviteToLoopback(fedB.buildInviteToken(bobGc1.key), hubB.getPort()),
+    );
+
+    assert.equal(fedA.listAllRooms().length, 3); // 2 hosted + 1 remote
+    assert.equal(fedB.listAllRooms().length, 2); // 1 hosted + 1 remote
+
+    // Alice adds @local AI model to Alice-Engine
+    await hubA.addAiToHostedRoom(aliceGc1.id, `local-openai:${mockLlmUrl}|qwen-coder-local`, false);
+
+    // Normal message WITHOUT @mention must NOT invoke AI
+    await fedB.sendMessage(bobJoinedAlice.key, 'Hey Alice, regular chat message without mention!');
+    assert.equal(modelCallCount, 0);
+
+    // Bob triggers @local in Alice-Engine to write a file -> MUST pause for Alice's Host approval!
+    await fedB.sendMessage(bobJoinedAlice.key, '@local please create hello_from_gc.ts');
+
+    const pendingApproval = await waitFor(async () => {
+      const bundle = await fedA.getRoomBundle(aliceGc1.key);
+      return bundle.approvals.find((a) => a.status === 'pending');
+    });
+    assert.equal(pendingApproval.toolName, 'write_file');
+    // File MUST NOT exist on disk before Alice approves
+    assert.equal(fs.existsSync(path.join(projA1, 'hello_from_gc.ts')), false);
+
+    // Bob (remote guest) attempting to approve over HTTP MUST receive 403 Forbidden
+    const bobRec = storeB.getJoinedRemoteRoom(bobJoinedAlice.key);
+    const illegalApprove = await fetch(
+      `http://127.0.0.1:${hubA.getPort()}/api/rooms/${aliceGc1.id}/approvals/${pendingApproval.id}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bobRec.memberToken}`,
+        },
+        body: JSON.stringify({ decision: 'approved' }),
+      },
+    );
+    assert.equal(illegalApprove.status, 403);
+    assert.equal(fs.existsSync(path.join(projA1, 'hello_from_gc.ts')), false);
+
+    // Meanwhile, Alice-UI AND Bob-Backend remain 100% responsive with zero cross-room blocking!
+    await fedA.sendMessage(aliceGc2.key, 'Working in Alice-UI while Alice-Engine waits for approval');
+    await fedA.sendMessage(aliceJoinedBob.key, 'Simultaneously chatting in Bob-Backend!');
+    const bobBundle = await waitFor(async () => {
+      const b = await fedB.getRoomBundle(bobGc1.key);
+      return b.messages.some((m) => m.content.includes('Simultaneously chatting')) ? b : null;
+    });
+    assert.ok(bobBundle);
+
+    // Now Alice approves in-process inside VS Code -> file is written & AI posts completion to Alice & Bob!
+    fedA.decideApproval(aliceGc1.key, pendingApproval.id, 'approved');
+
+    await waitFor(async () => {
+      const b = await fedB.getRoomBundle(bobJoinedAlice.key);
+      return b.messages.some((m) => m.senderType === 'ai' && m.content.includes('hello_from_gc.ts'));
+    });
+
+    assert.equal(
+      fs.readFileSync(path.join(projA1, 'hello_from_gc.ts'), 'utf8'),
+      'export const status = "approved-by-host";\n',
+    );
+    // Verify unified diff artifact was recorded for VS Code native diff viewer
+    const finalBundleA1 = await fedA.getRoomBundle(aliceGc1.key);
+    assert.equal(finalBundleA1.artifacts.length, 1);
+    assert.equal(finalBundleA1.artifacts[0].filePath, 'hello_from_gc.ts');
+  } finally {
+    await fedB.shutdown();
+    await fedA.shutdown();
+    await new Promise((resolve) => mockLlmServer.close(resolve));
+    fs.rmSync(dirUserA, { recursive: true, force: true });
+    fs.rmSync(dirUserB, { recursive: true, force: true });
+    fs.rmSync(projA1, { recursive: true, force: true });
+    fs.rmSync(projA2, { recursive: true, force: true });
+    fs.rmSync(projB1, { recursive: true, force: true });
+  }
+});
+
+test('4. Direct VS Code .json Theme & settings.json Token Blending (Real Material Code + Portable Fixture)', () => {
+  const realThemePath = path.join(
+    os.homedir(),
+    '.vscode/extensions/rakib13332.material-code-3.1.1/build/dark.json',
+  );
+  const realSettingsPath = path.join(os.homedir(), '.config/Code/User/settings.json');
+
+  if (fs.existsSync(realThemePath) && fs.existsSync(realSettingsPath)) {
+    const userSettings = parseJsonc(fs.readFileSync(realSettingsPath, 'utf8'));
+    const resolved = buildResolvedTheme({
+      activeThemeName: String(userSettings['workbench.colorTheme'] || 'Material Code'),
+      isLight: false,
+      fontFamily: String(userSettings['editor.fontFamily'] || 'monospace'),
+      fontSize: Number(userSettings['editor.fontSize'] || 14),
+      themeJsonPath: realThemePath,
+      colorCustomizations: userSettings['workbench.colorCustomizations'],
+      tokenColorCustomizations: userSettings['editor.tokenColorCustomizations'],
+      materialPrimaryColor: userSettings['material-code.primaryColor'],
+    });
+
+    assert.equal(resolved.colors['editor.background'], '#181719');
+    assert.equal(resolved.colors['material.primaryOverride'], '#EBA485');
+    assert.equal(resolved.syntax.keyword, '#e00086');
+    assert.equal(resolved.syntax.string, '#6ac160');
+    assert.equal(resolved.syntax.number, '#ac5eff');
+  }
+
+  // Also test portable JSONC theme inheritance (`include`) + `[Theme Name]` overrides
+  const fixtureDir = mkTempDir('theme-json');
+  try {
+    fs.writeFileSync(
+      path.join(fixtureDir, 'base.json'),
+      `{
+        // Base JSONC with comments & trailing commas
+        "colors": { "editor.background": "#181719", "sideBar.background": "#181719", },
+        "tokenColors": [
+          { "scope": ["comment"], "settings": { "foreground": "#5c6370" } },
+        ],
+      }`,
+    );
+    fs.writeFileSync(
+      path.join(fixtureDir, 'child.json'),
+      `{
+        "include": "./base.json",
+        "tokenColors": [
+          { "scope": "keyword", "settings": { "foreground": "#ff00aa" } }
+        ]
+      }`,
+    );
+    const resolved = buildResolvedTheme({
+      activeThemeName: 'Custom Studio',
+      isLight: false,
+      fontFamily: 'Fira Code',
+      fontSize: 14,
+      themeJsonPath: path.join(fixtureDir, 'child.json'),
+      tokenColorCustomizations: {
+        '[Custom Studio]': {
+          textMateRules: [{ scope: ['string'], settings: { foreground: '#00ff88' } }],
+        },
+      },
+    });
+    assert.equal(resolved.colors['editor.background'], '#181719');
+    assert.equal(resolved.syntax.comment, '#5c6370');
+    assert.equal(resolved.syntax.keyword, '#ff00aa');
+    assert.equal(resolved.syntax.string, '#00ff88');
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});

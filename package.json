@@ -1,0 +1,260 @@
+{
+  "name": "workspace-gc",
+  "displayName": "Workspace Group Chat",
+  "description": "Cyberproof multiplayer coding group chats inside VS Code — invite friends seamlessly across any network and invoke Antigravity, Gemini, Local LLMs & VS Code models per project.",
+  "version": "0.1.0",
+  "publisher": "sniperscript",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SniperScript/workspace-gc-vscode.git"
+  },
+  "engines": {
+    "vscode": "^1.94.0"
+  },
+  "categories": [
+    "Chat",
+    "AI",
+    "Other"
+  ],
+  "icon": "resources/icon.png",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "workspace-gc-secondary",
+          "title": "Group Chat",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "explorer": [
+        {
+          "id": "workspaceGc.roomsTree",
+          "name": "Group Chats",
+          "contextualTitle": "Group Chats"
+        }
+      ],
+      "workspace-gc-secondary": [
+        {
+          "type": "webview",
+          "id": "workspaceGc.chatView",
+          "name": "Group Chat",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "workspaceGc.createRoom",
+        "title": "Group Chat: New Group Chat",
+        "icon": "$(add)"
+      },
+      {
+        "command": "workspaceGc.joinRoom",
+        "title": "Group Chat: Join Friend's Group Chat",
+        "icon": "$(sign-in)"
+      },
+      {
+        "command": "workspaceGc.copyInvite",
+        "title": "Group Chat: Copy Secure Invite Token",
+        "icon": "$(link)"
+      },
+      {
+        "command": "workspaceGc.togglePublicTunnel",
+        "title": "Group Chat: Toggle Public Internet Tunnel (Go Live)",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "workspaceGc.rotateInvite",
+        "title": "Group Chat: Rotate / Revoke Invite Token",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "workspaceGc.bindFolder",
+        "title": "Group Chat: Bind Project Folder to Group Chat",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "workspaceGc.openInEditorTab",
+        "title": "Group Chat: Open in Dedicated Editor Tab",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "workspaceGc.configureModels",
+        "title": "Group Chat: Configure AI Models, CLIs & Google Sign-In",
+        "icon": "$(hubot)"
+      },
+      {
+        "command": "workspaceGc.sendSelectionToChat",
+        "title": "Group Chat: Send Selection to Active Group Chat",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "workspaceGc.leaveOrDeleteRoom",
+        "title": "Group Chat: Leave or Delete Group Chat",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "workspaceGc.refreshTree",
+        "title": "Group Chat: Refresh Rooms",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "workspaceGc.createRoom",
+          "when": "view == workspaceGc.roomsTree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "workspaceGc.joinRoom",
+          "when": "view == workspaceGc.roomsTree",
+          "group": "navigation@2"
+        },
+        {
+          "command": "workspaceGc.togglePublicTunnel",
+          "when": "view == workspaceGc.roomsTree",
+          "group": "navigation@3"
+        },
+        {
+          "command": "workspaceGc.createRoom",
+          "when": "view == workspaceGc.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "workspaceGc.joinRoom",
+          "when": "view == workspaceGc.chatView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "workspaceGc.openInEditorTab",
+          "when": "view == workspaceGc.chatView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "workspaceGc.configureModels",
+          "when": "view == workspaceGc.chatView",
+          "group": "navigation@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "workspaceGc.copyInvite",
+          "when": "view == workspaceGc.roomsTree && viewItem =~ /^room-/",
+          "group": "inline@1"
+        },
+        {
+          "command": "workspaceGc.openInEditorTab",
+          "when": "view == workspaceGc.roomsTree && viewItem =~ /^room-/",
+          "group": "inline@2"
+        },
+        {
+          "command": "workspaceGc.bindFolder",
+          "when": "view == workspaceGc.roomsTree && viewItem == room-hosted",
+          "group": "1_manage@1"
+        },
+        {
+          "command": "workspaceGc.rotateInvite",
+          "when": "view == workspaceGc.roomsTree && viewItem == room-hosted",
+          "group": "1_manage@2"
+        },
+        {
+          "command": "workspaceGc.leaveOrDeleteRoom",
+          "when": "view == workspaceGc.roomsTree && viewItem =~ /^room-/",
+          "group": "9_danger@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "workspaceGc.sendSelectionToChat",
+          "when": "editorHasSelection",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "workspaceGc.sendSelectionToChat",
+        "key": "ctrl+shift+g",
+        "mac": "cmd+shift+g",
+        "when": "editorHasSelection"
+      }
+    ],
+    "configuration": {
+      "title": "Workspace Group Chat",
+      "properties": {
+        "workspaceGc.hubPort": {
+          "type": "number",
+          "default": 4858,
+          "description": "Local TCP port for the embedded Group Chat host hub (falls back to an ephemeral free port if busy)."
+        },
+        "workspaceGc.ollamaUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Local Ollama base URL for auto-discovering offline models."
+        },
+        "workspaceGc.lmStudioUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:1234/v1",
+          "description": "Local LM Studio / OpenAI-compatible server URL."
+        },
+        "workspaceGc.customOpenAiUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom OpenAI-compatible endpoint (OpenRouter, Groq, vLLM, llama.cpp)."
+        },
+        "workspaceGc.customOpenAiModel": {
+          "type": "string",
+          "default": "",
+          "description": "Model ID for custom OpenAI-compatible endpoint."
+        },
+        "workspaceGc.googleCloudProject": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Google Cloud Project ID when using Google Sign-In / Application Default Credentials (Vertex AI)."
+        },
+        "workspaceGc.googleOAuthClientId": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Google OAuth 2.0 Desktop Client ID for direct browser Google Sign-In."
+        },
+        "workspaceGc.requireHostApprovalForSelf": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask for explicit diff/command confirmation even when you (the host) trigger an AI file edit or shell command. Remote teammates ALWAYS require host approval."
+        },
+        "workspaceGc.sendWithEnter": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send chat messages with Enter (Shift+Enter for newline). When false, Ctrl+Enter sends."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.1.0.vsix"
+  },
+  "dependencies": {
+    "diff": "^7.0.0",
+    "localtunnel": "^2.0.2",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/diff": "^7.0.0",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.94.0",
+    "@types/ws": "^8.5.13",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  }
+}
