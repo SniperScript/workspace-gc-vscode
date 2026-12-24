@@ -64,6 +64,21 @@ export function buildToolPreview(
     const oldContent = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
     return createTwoFilesPatch(`a/${rel}`, `b/${rel}`, oldContent, content, '', '');
   }
+  if (toolName === 'delete_file') {
+    const rel = String(toolArgs.path || '');
+    const target = resolveJailedPath(root, rel);
+    if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+      const oldContent = fs.readFileSync(target, 'utf8');
+      return createTwoFilesPatch(`a/${rel}`, `/dev/null`, oldContent, '', '', '');
+    }
+    return `DELETE ${rel} (inside ${root})`;
+  }
+  if (toolName === 'create_directory') {
+    return `MKDIR ${String(toolArgs.path || '')} (inside ${root})`;
+  }
+  if (toolName === 'move_file') {
+    return `MOVE ${String(toolArgs.from || '')} -> ${String(toolArgs.to || '')} (inside ${root})`;
+  }
   if (toolName === 'run_command') {
     return `# Working directory: ${root}\n$ ${String(toolArgs.command || '')}`;
   }
@@ -184,6 +199,69 @@ export function executeRoomTool(
         filePath: rel,
         oldContent,
         newContent: content,
+        activeBranch,
+      };
+    }
+
+    if (toolName === 'delete_file') {
+      const rel = String(toolArgs.path || '').trim();
+      if (!rel || rel === '.' || rel === '/') {
+        return { ok: false, output: 'Refusing to delete project root.', activeBranch };
+      }
+      const target = resolveJailedPath(cwd, rel);
+      if (target === cwd) {
+        return { ok: false, output: 'Refusing to delete project root.', activeBranch };
+      }
+      if (!fs.existsSync(target)) {
+        return { ok: false, output: `Path not found: ${rel}`, activeBranch };
+      }
+      const stat = fs.statSync(target);
+      const oldContent = stat.isFile() ? fs.readFileSync(target, 'utf8') : '';
+      fs.rmSync(target, { recursive: stat.isDirectory(), force: false });
+      const diff = stat.isFile()
+        ? createTwoFilesPatch(`a/${rel}`, `/dev/null`, oldContent, '', '', '')
+        : `Deleted directory ${rel}`;
+      return {
+        ok: true,
+        output: `Deleted ${stat.isDirectory() ? 'directory' : 'file'} ${rel}.`,
+        diff,
+        filePath: rel,
+        oldContent,
+        newContent: '',
+        activeBranch,
+      };
+    }
+
+    if (toolName === 'create_directory') {
+      const rel = String(toolArgs.path || '').trim();
+      if (!rel) return { ok: false, output: 'Empty directory path.', activeBranch };
+      const target = resolveJailedPath(cwd, rel);
+      fs.mkdirSync(target, { recursive: true });
+      return {
+        ok: true,
+        output: `Created directory ${rel}.`,
+        filePath: rel,
+        activeBranch,
+      };
+    }
+
+    if (toolName === 'move_file') {
+      const fromRel = String(toolArgs.from || '').trim();
+      const toRel = String(toolArgs.to || '').trim();
+      if (!fromRel || !toRel) {
+        return { ok: false, output: 'Both "from" and "to" paths are required.', activeBranch };
+      }
+      const src = resolveJailedPath(cwd, fromRel);
+      const dst = resolveJailedPath(cwd, toRel);
+      if (!fs.existsSync(src)) {
+        return { ok: false, output: `Source path not found: ${fromRel}`, activeBranch };
+      }
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.renameSync(src, dst);
+      return {
+        ok: true,
+        output: `Moved ${fromRel} -> ${toRel}.`,
+        filePath: toRel,
         activeBranch,
       };
     }

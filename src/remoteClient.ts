@@ -112,7 +112,8 @@ export class RemoteRoomClient extends EventEmitter {
       memberProfiles: [],
       onlineUserIds: [],
       aiModels: [],
-      folderPath: '',
+      channels: [],
+      folderPath: this.record.localFolderPath || '',
       branchName: '',
       allowPeerDirectEdit: false,
       notes: '',
@@ -184,14 +185,54 @@ export class RemoteRoomClient extends EventEmitter {
     };
   }
 
-  async sendMessage(content: string, replyToId: string | null = null): Promise<ChatMessage> {
+  async sendMessage(
+    content: string,
+    replyToId: string | null = null,
+    channelId = 'general',
+    localSenderName = 'You',
+  ): Promise<ChatMessage> {
+    const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const optimistic: ChatMessage = {
+      id: clientMsgId,
+      roomId: this.record.remoteRoomId,
+      channelId,
+      senderType: 'human',
+      senderId: this.record.myRemoteUserId,
+      senderName: localSenderName,
+      content,
+      replyToId,
+      reactions: {},
+      pinned: false,
+      clientMsgId,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Instant optimistic UI echo (<5ms!)
+    this.mergeMessage(optimistic);
+    this.emit('event', { type: 'message_created', message: optimistic });
+
+    // Fast path: send directly over already-open WebSocket (zero HTTP handshake lag!)
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'send_message',
+          channelId,
+          content,
+          replyToId,
+          clientMsgId,
+        }),
+      );
+      return optimistic;
+    }
+
+    // Fallback path: HTTP POST if WebSocket is reconnecting
     const base = this.record.hostUrl.replace(/\/+$/, '');
     const resp = await fetch(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages`,
       {
         method: 'POST',
         headers: buildHeaders(this.record.memberToken),
-        body: JSON.stringify({ content, replyToId }),
+        body: JSON.stringify({ content, replyToId, channelId, clientMsgId }),
       },
     );
     if (!resp.ok) {
@@ -201,6 +242,120 @@ export class RemoteRoomClient extends EventEmitter {
     const data = (await resp.json()) as { message: ChatMessage };
     this.mergeMessage(data.message);
     return data.message;
+  }
+
+  async createSubgroupChannel(name: string, memberIds: string[]): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetch(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ name, memberIds }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to create sub-group (${resp.status})`);
+    }
+    const data = (await resp.json()) as { room?: RoomSummary };
+    if (data.room && this.cachedBundle) {
+      this.cachedBundle.room = {
+        ...data.room,
+        key: this.record.key,
+        kind: 'remote',
+        hostUrl: this.record.hostUrl,
+        connected: this.connected,
+      };
+      this.emit('event', { type: 'room_updated', room: this.cachedBundle.room });
+    }
+  }
+
+  async postAiReply(payload: {
+    channelId: string;
+    modelId: string;
+    modelLabel: string;
+    content: string;
+    thoughts?: string;
+    toolEvents?: ChatMessage['toolEvents'];
+    tokenUsage?: ChatMessage['tokenUsage'];
+  }): Promise<ChatMessage> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetch(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/ai-reply`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to post AI reply (${resp.status})`);
+    }
+    const data = (await resp.json()) as { message: ChatMessage };
+    this.mergeMessage(data.message);
+    this.emit('event', { type: 'message_created', message: data.message });
+    return data.message;
+  }
+
+  async requestCrossMachineApprovals(payload: {
+    channelId: string;
+    modelLabel: string;
+    toolName: string;
+    toolArgs: Record<string, unknown>;
+    targetUsers?: string[];
+  }): Promise<RoomApproval[]> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetch(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/request`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to request approval (${resp.status})`);
+    }
+    const data = (await resp.json()) as { approvals: RoomApproval[] };
+    return data.approvals || [];
+  }
+
+  async completePeerApproval(
+    approvalId: string,
+    decision: 'approved' | 'denied',
+    result?: {
+      ok?: boolean;
+      output?: string;
+      diff?: string;
+      filePath?: string;
+      oldContent?: string;
+      newContent?: string;
+    },
+  ): Promise<RoomApproval> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetch(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/${encodeURIComponent(approvalId)}/complete`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ decision, result }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to complete approval (${resp.status})`);
+    }
+    const data = (await resp.json()) as { approval: RoomApproval };
+    if (this.cachedBundle) {
+      this.cachedBundle.approvals = this.cachedBundle.approvals.map((a) =>
+        a.id === data.approval.id ? data.approval : a,
+      );
+      this.emit('event', { type: 'approval_updated', approval: data.approval });
+    }
+    return data.approval;
   }
 
   async toggleReaction(messageId: string, emoji: string): Promise<ChatMessage> {
@@ -255,6 +410,18 @@ export class RemoteRoomClient extends EventEmitter {
 
   private mergeMessage(msg: ChatMessage): void {
     if (!this.cachedBundle) return;
+    // Reconcile optimistic message with server-confirmed message via clientMsgId
+    if (msg.clientMsgId) {
+      const optIdx = this.cachedBundle.messages.findIndex(
+        (m) => m.id === msg.clientMsgId || m.clientMsgId === msg.clientMsgId,
+      );
+      if (optIdx >= 0) {
+        const copy = [...this.cachedBundle.messages];
+        copy[optIdx] = msg;
+        this.cachedBundle.messages = copy;
+        return;
+      }
+    }
     if (!this.cachedBundle.messages.some((m) => m.id === msg.id)) {
       this.cachedBundle.messages = [...this.cachedBundle.messages, msg];
     }

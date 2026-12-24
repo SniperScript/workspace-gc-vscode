@@ -11,7 +11,10 @@ import type {
   JoinedRemoteRoomRecord,
   RoomApproval,
   RoomArtifact,
+  RoomChannel,
   RoomSummary,
+  TokenUsageRecord,
+  TokenUsageSummary,
   UserIdentity,
 } from './types';
 
@@ -25,6 +28,7 @@ export interface HostedRoomInternal {
   hostUserId: string;
   members: string[];
   aiModels: AiModelDescriptor[];
+  channels: RoomChannel[];
   folderPath: string;
   branchName: string;
   allowPeerDirectEdit: boolean;
@@ -39,8 +43,11 @@ interface PersistedState {
   hostedRooms: Record<string, HostedRoomInternal>;
   joinedRemoteRooms: Record<string, JoinedRemoteRoomRecord>;
   messages: Record<string, ChatMessage[]>;
+  /** 100% local private Solo AI chat messages keyed by federated roomKey (`local:...` or `remote:...`) */
+  soloMessages: Record<string, ChatMessage[]>;
   approvals: Record<string, RoomApproval[]>;
   artifacts: Record<string, RoomArtifact[]>;
+  tokenUsage: TokenUsageRecord[];
 }
 
 function slugify(input: string): string {
@@ -70,8 +77,10 @@ export class WorkspaceGcStore {
       hostedRooms: {},
       joinedRemoteRooms: {},
       messages: {},
+      soloMessages: {},
       approvals: {},
       artifacts: {},
+      tokenUsage: [],
     };
   }
 
@@ -84,11 +93,39 @@ export class WorkspaceGcStore {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
       const base = this.emptyState();
-      return {
+      const merged: PersistedState = {
         ...base,
         ...parsed,
         masterSecret: parsed.masterSecret || base.masterSecret,
+        soloMessages: parsed.soloMessages || {},
+        tokenUsage: Array.isArray(parsed.tokenUsage) ? parsed.tokenUsage : [],
       };
+      // Backfill channels & channelId on migrated rooms/messages
+      for (const room of Object.values(merged.hostedRooms)) {
+        if (!Array.isArray(room.channels) || room.channels.length === 0) {
+          room.channels = [
+            {
+              id: 'general',
+              name: 'general',
+              kind: 'general',
+              memberIds: [],
+              createdByUserId: room.hostUserId,
+              createdAt: room.createdAt,
+            },
+          ];
+        }
+      }
+      for (const list of Object.values(merged.messages)) {
+        for (const m of list) {
+          if (!m.channelId) m.channelId = 'general';
+        }
+      }
+      for (const list of Object.values(merged.approvals)) {
+        for (const a of list) {
+          if (!a.channelId) a.channelId = 'general';
+        }
+      }
+      return merged;
     } catch {
       return this.emptyState();
     }
@@ -182,6 +219,7 @@ export class WorkspaceGcStore {
     const cleanName = String(input.name || '').trim().slice(0, 80);
     if (!cleanName) throw new Error('Group Chat name is required.');
     const id = makeId('room');
+    const now = new Date().toISOString();
     const room: HostedRoomInternal = {
       id,
       name: cleanName,
@@ -192,11 +230,21 @@ export class WorkspaceGcStore {
       hostUserId: input.hostUserId,
       members: [input.hostUserId],
       aiModels: [],
+      channels: [
+        {
+          id: 'general',
+          name: 'general',
+          kind: 'general',
+          memberIds: [],
+          createdByUserId: input.hostUserId,
+          createdAt: now,
+        },
+      ],
       folderPath: input.folderPath ? path.resolve(input.folderPath) : '',
       branchName: `gc/${slugify(cleanName)}`,
       allowPeerDirectEdit: false,
       notes: '',
-      createdAt: new Date().toISOString(),
+      createdAt: now,
     };
     this.data.hostedRooms[id] = room;
     this.data.messages[id] = [];
@@ -302,14 +350,63 @@ export class WorkspaceGcStore {
     return room;
   }
 
+  createSubgroupChannel(
+    roomId: string,
+    input: { name: string; memberIds: string[]; createdByUserId: string },
+  ): RoomChannel {
+    const room = this.data.hostedRooms[roomId];
+    if (!room) throw new Error('Project Space not found.');
+    const cleanName = String(input.name || '').trim().slice(0, 48);
+    if (!cleanName) throw new Error('Sub-group name is required.');
+    const validMembers = Array.from(
+      new Set([
+        input.createdByUserId,
+        ...input.memberIds.filter((uid) => room.members.includes(uid)),
+      ]),
+    );
+    const ch: RoomChannel = {
+      id: makeId('ch'),
+      name: cleanName,
+      kind: 'subgroup',
+      memberIds: validMembers,
+      createdByUserId: input.createdByUserId,
+      createdAt: new Date().toISOString(),
+    };
+    room.channels.push(ch);
+    this.save();
+    return ch;
+  }
+
+  canUserAccessChannel(roomId: string, channelId: string, userId: string): boolean {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !room.members.includes(userId)) return false;
+    if (!channelId || channelId === 'general') return true;
+    const ch = room.channels.find((c) => c.id === channelId);
+    if (!ch) return false;
+    if (ch.kind === 'general') return true;
+    return ch.memberIds.includes(userId);
+  }
+
+  getVisibleChannelsForUser(roomId: string, userId: string): RoomChannel[] {
+    const room = this.data.hostedRooms[roomId];
+    if (!room) return [];
+    return room.channels.filter((c) => c.kind === 'general' || c.memberIds.includes(userId));
+  }
+
   hydrateHostedRoom(
     roomId: string,
     hostUrl: string,
     onlineUserIds: string[] = [],
+    viewerUserId?: string,
   ): RoomSummary | null {
     const room = this.data.hostedRooms[roomId];
     if (!room) return null;
-    const msgs = this.data.messages[roomId] || [];
+    const effectiveViewer = viewerUserId || room.hostUserId;
+    const visibleChannels = this.getVisibleChannelsForUser(roomId, effectiveViewer);
+    const visibleChIds = new Set(visibleChannels.map((c) => c.id));
+    const msgs = (this.data.messages[roomId] || []).filter((m) =>
+      visibleChIds.has(m.channelId || 'general'),
+    );
     const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
     const memberProfiles = room.members
       .map((uid) => this.data.users[uid])
@@ -329,6 +426,7 @@ export class WorkspaceGcStore {
       memberProfiles,
       onlineUserIds: onlineUserIds.filter((id) => room.members.includes(id)),
       aiModels: [...room.aiModels],
+      channels: visibleChannels,
       folderPath: room.folderPath,
       branchName: room.branchName,
       allowPeerDirectEdit: room.allowPeerDirectEdit,
@@ -365,39 +463,146 @@ export class WorkspaceGcStore {
     return true;
   }
 
-  // --- Messages, Reactions, Pins ---
-
-  listMessages(roomId: string): ChatMessage[] {
-    return this.data.messages[roomId] || [];
+  setRemoteRoomLocalFolder(key: string, folderPath: string): JoinedRemoteRoomRecord | null {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec) return null;
+    rec.localFolderPath = folderPath ? path.resolve(folderPath) : '';
+    this.save();
+    return rec;
   }
 
-  addMessage(
-    roomId: string,
+  // --- Private Local Solo AI Chat (100% private per user per project!) ---
+
+  listSoloMessages(roomKey: string): ChatMessage[] {
+    return this.data.soloMessages[roomKey] || [];
+  }
+
+  addSoloMessage(
+    roomKey: string,
     input: {
       senderType: ChatMessage['senderType'];
       senderId: string | null;
       senderName: string;
       modelId?: string | null;
+      billedToUserId?: string | null;
+      billedToUserName?: string | null;
+      tokenUsage?: ChatMessage['tokenUsage'];
+      content: string;
+      thoughts?: string;
+      toolEvents?: ChatMessage['toolEvents'];
+    },
+  ): ChatMessage {
+    if (!this.data.soloMessages[roomKey]) this.data.soloMessages[roomKey] = [];
+    const entry: ChatMessage = {
+      id: makeId('solo'),
+      roomId: roomKey,
+      channelId: 'solo',
+      senderType: input.senderType,
+      senderId: input.senderId,
+      senderName: input.senderName,
+      modelId: input.modelId || null,
+      billedToUserId: input.billedToUserId || null,
+      billedToUserName: input.billedToUserName || null,
+      tokenUsage: input.tokenUsage || null,
+      content: String(input.content || '').slice(0, 32000),
+      thoughts: input.thoughts || '',
+      toolEvents: input.toolEvents || [],
+      reactions: {},
+      pinned: false,
+      createdAt: new Date().toISOString(),
+    };
+    this.data.soloMessages[roomKey].push(entry);
+    this.save();
+    return entry;
+  }
+
+  // --- Per-User Token Usage Ledger ---
+
+  recordTokenUsage(rec: Omit<TokenUsageRecord, 'timestamp'>): TokenUsageRecord {
+    const entry: TokenUsageRecord = {
+      ...rec,
+      timestamp: new Date().toISOString(),
+    };
+    this.data.tokenUsage.unshift(entry);
+    if (this.data.tokenUsage.length > 300) {
+      this.data.tokenUsage = this.data.tokenUsage.slice(0, 300);
+    }
+    this.save();
+    return entry;
+  }
+
+  getTokenUsageSummary(): TokenUsageSummary {
+    const byModel: TokenUsageSummary['byModel'] = {};
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let totalTokens = 0;
+    for (const r of this.data.tokenUsage) {
+      totalPromptTokens += r.promptTokens;
+      totalCompletionTokens += r.completionTokens;
+      totalTokens += r.totalTokens;
+      const cur = byModel[r.model] || { prompt: 0, completion: 0, total: 0, calls: 0 };
+      cur.prompt += r.promptTokens;
+      cur.completion += r.completionTokens;
+      cur.total += r.totalTokens;
+      cur.calls += 1;
+      byModel[r.model] = cur;
+    }
+    return {
+      totalPromptTokens,
+      totalCompletionTokens,
+      totalTokens,
+      requestCount: this.data.tokenUsage.length,
+      byModel,
+      recent: this.data.tokenUsage.slice(0, 25),
+    };
+  }
+
+  // --- Messages, Reactions, Pins ---
+
+  listMessages(roomId: string, viewerUserId?: string): ChatMessage[] {
+    const all = this.data.messages[roomId] || [];
+    if (!viewerUserId) return all;
+    const visibleIds = new Set(this.getVisibleChannelsForUser(roomId, viewerUserId).map((c) => c.id));
+    return all.filter((m) => visibleIds.has(m.channelId || 'general'));
+  }
+
+  addMessage(
+    roomId: string,
+    input: {
+      channelId?: string;
+      senderType: ChatMessage['senderType'];
+      senderId: string | null;
+      senderName: string;
+      modelId?: string | null;
+      billedToUserId?: string | null;
+      billedToUserName?: string | null;
+      tokenUsage?: ChatMessage['tokenUsage'];
       content: string;
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
       replyToId?: string | null;
+      clientMsgId?: string;
     },
   ): ChatMessage {
     if (!this.data.messages[roomId]) this.data.messages[roomId] = [];
     const entry: ChatMessage = {
       id: makeId('msg'),
       roomId,
+      channelId: input.channelId || 'general',
       senderType: input.senderType,
       senderId: input.senderId,
       senderName: input.senderName,
       modelId: input.modelId || null,
+      billedToUserId: input.billedToUserId || null,
+      billedToUserName: input.billedToUserName || null,
+      tokenUsage: input.tokenUsage || null,
       content: String(input.content || '').slice(0, 32000),
       thoughts: input.thoughts || '',
       toolEvents: input.toolEvents || [],
       replyToId: input.replyToId || null,
       reactions: {},
       pinned: false,
+      clientMsgId: input.clientMsgId,
       createdAt: new Date().toISOString(),
     };
     this.data.messages[roomId].push(entry);
@@ -460,11 +665,13 @@ export class WorkspaceGcStore {
     roomId: string,
     approvalId: string,
     decision: 'approved' | 'denied',
+    executionOutput?: string,
   ): RoomApproval | null {
     const list = this.data.approvals[roomId] || [];
     const entry = list.find((a) => a.id === approvalId);
     if (!entry || entry.status !== 'pending') return null;
     entry.status = decision;
+    if (executionOutput !== undefined) entry.executionOutput = executionOutput;
     entry.decidedAt = new Date().toISOString();
     this.save();
     return entry;

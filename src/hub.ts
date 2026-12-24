@@ -111,7 +111,7 @@ export class CyberproofHostHub extends EventEmitter {
   private readonly roomQueues = new Map<string, Promise<void>>();
   private readonly pendingApprovals = new Map<
     string,
-    { roomId: string; resolve: (decision: 'approved' | 'denied') => void }
+    { roomId: string; resolve: (result: { decision: 'approved' | 'denied'; output?: string }) => void }
   >();
   private readonly joinLimiter = new SlidingWindowRateLimiter(12, 60_000);
   private readonly apiLimiter = new SlidingWindowRateLimiter(180, 60_000);
@@ -239,13 +239,35 @@ export class CyberproofHostHub extends EventEmitter {
                 const msg = JSON.parse(String(raw));
                 if (msg.type === 'typing') {
                   const user = this.opts.store.getUser(claims.userId);
-                  this.broadcastToRoom(claims.roomId, {
+                  const chId = typeof msg.channelId === 'string' ? msg.channelId : 'general';
+                  this.broadcastToChannel(claims.roomId, chId, {
                     type: 'typing',
                     roomId: claims.roomId,
+                    channelId: chId,
                     userId: claims.userId,
                     userName: user?.name || 'Peer',
                     isTyping: Boolean(msg.isTyping),
                   });
+                } else if (msg.type === 'send_message') {
+                  const chId = typeof msg.channelId === 'string' ? msg.channelId : 'general';
+                  const content = String(msg.content || '').trim();
+                  if (content) {
+                    this.postMessageAsUser(
+                      claims.roomId,
+                      claims.userId,
+                      content,
+                      typeof msg.replyToId === 'string' ? msg.replyToId : null,
+                      chId,
+                      typeof msg.clientMsgId === 'string' ? msg.clientMsgId : undefined,
+                    ).catch((err) => {
+                      ws.send(
+                        JSON.stringify({
+                          type: 'error',
+                          detail: err instanceof Error ? err.message : String(err),
+                        }),
+                      );
+                    });
+                  }
                 } else if (msg.type === 'ping') {
                   ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
                 }
@@ -302,6 +324,20 @@ export class CyberproofHostHub extends EventEmitter {
     this.emit('room_event', roomId, payload);
   }
 
+  private broadcastToChannel(roomId: string, channelId: string, payload: Record<string, unknown>): void {
+    const encoded = JSON.stringify(payload);
+    for (const s of this.sockets) {
+      if (
+        s.roomId === roomId &&
+        s.ws.readyState === WebSocket.OPEN &&
+        this.opts.store.canUserAccessChannel(roomId, channelId, s.userId)
+      ) {
+        s.ws.send(encoded);
+      }
+    }
+    this.emit('room_event', roomId, payload);
+  }
+
   private authenticateMemberToken(token: string): MemberTokenClaims | null {
     const claims = verifyMemberToken(this.opts.store.getMasterSecret(), token);
     if (!claims) return null;
@@ -335,24 +371,56 @@ export class CyberproofHostHub extends EventEmitter {
     });
   }
 
-  getHostedRoomSummary(roomId: string): RoomSummary | null {
+  getHostedRoomSummary(roomId: string, viewerUserId?: string): RoomSummary | null {
     return this.opts.store.hydrateHostedRoom(
       roomId,
       this.getShareBaseUrl(),
       this.getOnlineUserIdsForRoom(roomId),
+      viewerUserId,
     );
   }
 
-  getHostedRoomBundle(roomId: string): RoomBundle | null {
-    const summary = this.getHostedRoomSummary(roomId);
+  getHostedRoomBundle(roomId: string, viewerUserId?: string): RoomBundle | null {
+    const summary = this.getHostedRoomSummary(roomId, viewerUserId);
     if (!summary) return null;
+    const visibleChIds = new Set(summary.channels.map((c) => c.id));
     return {
       room: summary,
-      messages: this.opts.store.listMessages(roomId),
-      approvals: this.opts.store.listApprovals(roomId),
-      artifacts: this.opts.store.listArtifacts(roomId),
+      messages: this.opts.store.listMessages(roomId, viewerUserId),
+      approvals: this.opts.store
+        .listApprovals(roomId)
+        .filter((a) => visibleChIds.has(a.channelId || 'general')),
+      artifacts: this.opts.store
+        .listArtifacts(roomId)
+        .filter((a) => !a.channelId || visibleChIds.has(a.channelId)),
       status: this.roomStatuses.get(roomId) || { state: 'idle', detail: '' },
     };
+  }
+
+  createSubgroupChannel(
+    roomId: string,
+    createdByUserId: string,
+    name: string,
+    memberIds: string[],
+  ) {
+    const ch = this.opts.store.createSubgroupChannel(roomId, {
+      name,
+      memberIds,
+      createdByUserId,
+    });
+    // Notify each authorized member with their scoped room view
+    for (const s of this.sockets) {
+      if (
+        s.roomId === roomId &&
+        s.ws.readyState === WebSocket.OPEN &&
+        this.opts.store.canUserAccessChannel(roomId, ch.id, s.userId)
+      ) {
+        const scoped = this.getHostedRoomSummary(roomId, s.userId);
+        if (scoped) s.ws.send(JSON.stringify({ type: 'room_updated', room: scoped }));
+      }
+    }
+    this.emit('room_event', roomId, { type: 'channel_created', channel: ch });
+    return ch;
   }
 
   rotateRoomInvite(roomId: string): RoomSummary | null {
@@ -430,16 +498,130 @@ export class CyberproofHostHub extends EventEmitter {
   }
 
   /**
-   * Host-only approval decision — CANNOT be invoked by remote guests!
+   * Host-only approval decision for approvals targeting the Host's machine.
    */
   decideHostApproval(roomId: string, approvalId: string, decision: 'approved' | 'denied'): RoomApproval | null {
-    const updated = this.opts.store.decideApproval(roomId, approvalId, decision);
+    const list = this.opts.store.listApprovals(roomId);
+    const target = list.find((a) => a.id === approvalId);
+    if (!target || target.status !== 'pending') return null;
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) return null;
+
+    // If this approval targets the Host's machine and was requested by a remote peer's AI, execute it locally now!
+    let execOutput: string | undefined;
+    const hasWaiter = this.pendingApprovals.has(approvalId);
+    if (decision === 'approved' && !hasWaiter && target.targetUserId === room.hostUserId && room.folderPath) {
+      const res = executeRoomTool(room.folderPath, target.toolName, target.toolArgs);
+      execOutput = res.output;
+      if (res.diff || target.toolName === 'run_command') {
+        const art = this.opts.store.addArtifact(roomId, {
+          channelId: target.channelId || 'general',
+          kind: res.diff ? 'diff' : 'terminal',
+          title: `${target.toolName}${res.filePath ? `: ${res.filePath}` : ''} (${target.targetName})`,
+          filePath: res.filePath,
+          oldContent: res.oldContent,
+          newContent: res.newContent,
+          content: res.diff || res.output,
+          createdBy: target.modelLabel,
+        });
+        this.broadcastToChannel(roomId, target.channelId || 'general', {
+          type: 'artifact_created',
+          artifact: art,
+        });
+      }
+      const sysMsg = this.opts.store.addMessage(roomId, {
+        channelId: target.channelId || 'general',
+        senderType: 'system',
+        senderId: null,
+        senderName: 'System',
+        content: `**${target.targetName}** approved & executed \`${target.toolName}\`: ${res.output.slice(0, 320)}`,
+      });
+      this.broadcastToChannel(roomId, target.channelId || 'general', {
+        type: 'message_created',
+        message: sysMsg,
+      });
+    }
+
+    const updated = this.opts.store.decideApproval(roomId, approvalId, decision, execOutput);
     if (!updated) return null;
-    this.broadcastToRoom(roomId, { type: 'approval_updated', approval: updated });
+    this.broadcastToChannel(roomId, updated.channelId || 'general', {
+      type: 'approval_updated',
+      approval: updated,
+    });
     const waiter = this.pendingApprovals.get(approvalId);
     if (waiter && waiter.roomId === roomId) {
       this.pendingApprovals.delete(approvalId);
-      waiter.resolve(decision);
+      waiter.resolve({ decision, output: execOutput });
+    }
+    return updated;
+  }
+
+  /**
+   * Called when a target remote peer approves/denies and locally executes an approval targeting THEIR machine.
+   * Strictly enforced: `verifiedUserId` MUST equal `approval.targetUserId`.
+   */
+  completePeerApproval(
+    roomId: string,
+    approvalId: string,
+    verifiedUserId: string,
+    decision: 'approved' | 'denied',
+    result?: {
+      ok?: boolean;
+      output?: string;
+      diff?: string;
+      filePath?: string;
+      oldContent?: string;
+      newContent?: string;
+    },
+  ): RoomApproval {
+    const list = this.opts.store.listApprovals(roomId);
+    const existing = list.find((a) => a.id === approvalId);
+    if (!existing) throw new Error('Approval not found.');
+    if (existing.targetUserId !== verifiedUserId) {
+      throw new Error('Forbidden: Only the target user can approve or execute on their own system.');
+    }
+    if (existing.status !== 'pending') {
+      throw new Error('Approval has already been decided.');
+    }
+
+    const execOut =
+      decision === 'approved'
+        ? String(result?.output || 'Executed on peer system.')
+        : `${existing.targetName} denied ${existing.toolName}.`;
+    const updated = this.opts.store.decideApproval(roomId, approvalId, decision, execOut)!;
+    const chId = updated.channelId || 'general';
+
+    if (decision === 'approved' && (result?.diff || updated.toolName === 'run_command')) {
+      const art = this.opts.store.addArtifact(roomId, {
+        channelId: chId,
+        kind: result?.diff ? 'diff' : 'terminal',
+        title: `${updated.toolName}${result?.filePath ? `: ${result.filePath}` : ''} (${updated.targetName})`,
+        filePath: result?.filePath,
+        oldContent: result?.oldContent,
+        newContent: result?.newContent,
+        content: result?.diff || execOut,
+        createdBy: `${updated.modelLabel} on ${updated.targetName}`,
+      });
+      this.broadcastToChannel(roomId, chId, { type: 'artifact_created', artifact: art });
+    }
+
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      channelId: chId,
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content:
+        decision === 'approved'
+          ? `**${updated.targetName}** approved & ran \`${updated.toolName}\` on their machine: ${execOut.slice(0, 320)}`
+          : `**${updated.targetName}** denied \`${updated.toolName}\` on their machine.`,
+    });
+    this.broadcastToChannel(roomId, chId, { type: 'approval_updated', approval: updated });
+    this.broadcastToChannel(roomId, chId, { type: 'message_created', message: sysMsg });
+
+    const waiter = this.pendingApprovals.get(approvalId);
+    if (waiter && waiter.roomId === roomId) {
+      this.pendingApprovals.delete(approvalId);
+      waiter.resolve({ decision, output: execOut });
     }
     return updated;
   }
@@ -449,11 +631,16 @@ export class CyberproofHostHub extends EventEmitter {
     verifiedUserId: string,
     content: string,
     replyToId: string | null = null,
+    channelId = 'general',
+    clientMsgId?: string,
   ) {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) throw new Error('Group Chat not found.');
     if (!room.members.includes(verifiedUserId) || room.revokedUserIds.includes(verifiedUserId)) {
       throw new Error('Unauthorized sender for this Group Chat.');
+    }
+    if (!this.opts.store.canUserAccessChannel(roomId, channelId, verifiedUserId)) {
+      throw new Error('Forbidden: You are not a member of this sub-group channel.');
     }
     const cleanText = String(content || '').trim();
     if (!cleanText) throw new Error('Message content cannot be empty.');
@@ -462,22 +649,29 @@ export class CyberproofHostHub extends EventEmitter {
     const senderName = sender?.name || 'Member';
 
     const msg = this.opts.store.addMessage(roomId, {
+      channelId,
       senderType: 'human',
       senderId: verifiedUserId,
       senderName,
       content: cleanText,
       replyToId,
+      clientMsgId,
     });
 
-    const summary = this.getHostedRoomSummary(roomId)!;
-    this.broadcastToRoom(roomId, { type: 'message_created', message: msg });
-    this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
 
     const matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
-    if (matchedAi) {
-      this.enqueueRoomAi(roomId, matchedAi, verifiedUserId, senderName, false);
+    // Per-user billing isolation:
+    // - Host's own messages can invoke any Host-configured AI model.
+    // - Remote teammates' messages ONLY invoke zero-cost local models (`ollama`/`local-openai`) on Host;
+    //   cloud/paid models run on the teammate's OWN VS Code using THEIR own Google/Gemini credentials!
+    const isHostSender = verifiedUserId === room.hostUserId;
+    const isZeroCostLocal =
+      matchedAi && (matchedAi.provider === 'ollama' || matchedAi.provider === 'local-openai');
+    if (matchedAi && (isHostSender || isZeroCostLocal)) {
+      this.enqueueRoomAi(roomId, matchedAi, verifiedUserId, senderName, false, channelId);
     }
-    return { message: msg, aiTriggered: Boolean(matchedAi) };
+    return { message: msg, aiTriggered: Boolean(matchedAi && (isHostSender || isZeroCostLocal)) };
   }
 
   toggleReactionAsUser(roomId: string, verifiedUserId: string, messageId: string, emoji: string) {
@@ -520,20 +714,22 @@ export class CyberproofHostHub extends EventEmitter {
     triggeredByUserId: string,
     triggeredByName: string,
     catchUpMode: boolean,
+    channelId = 'general',
   ): void {
     const prev = this.roomQueues.get(roomId) || Promise.resolve();
     const next = prev
       .then(() =>
-        this.executeAiInRoom(roomId, model, triggeredByUserId, triggeredByName, catchUpMode),
+        this.executeAiInRoom(roomId, model, triggeredByUserId, triggeredByName, catchUpMode, channelId),
       )
       .catch((err) => {
         const errMsg = this.opts.store.addMessage(roomId, {
+          channelId,
           senderType: 'system',
           senderId: null,
           senderName: 'System',
           content: `**${model.label}** error: ${err instanceof Error ? err.message : String(err)}`,
         });
-        this.broadcastToRoom(roomId, { type: 'message_created', message: errMsg });
+        this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: errMsg });
       })
       .finally(() => {
         if (this.roomQueues.get(roomId) === next) {
@@ -544,20 +740,55 @@ export class CyberproofHostHub extends EventEmitter {
     this.roomQueues.set(roomId, next);
   }
 
+  private resolveTargetUsers(roomId: string, rawTargets: unknown, fallbackUserId: string): string[] {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) return [fallbackUserId];
+    if (!Array.isArray(rawTargets) || rawTargets.length === 0) return [fallbackUserId];
+    const resolved = new Set<string>();
+    for (const raw of rawTargets) {
+      const token = String(raw || '').trim().toLowerCase().replace(/^@/, '');
+      if (!token) continue;
+      if (token === 'all' || token === '*') {
+        for (const m of room.members) resolved.add(m);
+      } else if (token === 'host') {
+        resolved.add(room.hostUserId);
+      } else if (token === 'self') {
+        resolved.add(fallbackUserId);
+      } else {
+        for (const uid of room.members) {
+          const u = this.opts.store.getUser(uid);
+          if (uid.toLowerCase() === token || (u && u.name.toLowerCase() === token)) {
+            resolved.add(uid);
+          }
+        }
+      }
+    }
+    return resolved.size > 0 ? Array.from(resolved) : [fallbackUserId];
+  }
+
   private async executeAiInRoom(
     roomId: string,
     model: AiModelDescriptor,
     triggeredByUserId: string,
     triggeredByName: string,
     catchUpMode: boolean,
+    channelId = 'general',
   ): Promise<void> {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) return;
 
     const secrets = await this.opts.getSecrets();
-    const allMessages = this.opts.store.listMessages(roomId);
+    const allMessages = this.opts.store
+      .listMessages(roomId)
+      .filter((m) => (m.channelId || 'general') === channelId);
     const hostUser = this.opts.store.getUser(room.hostUserId) || this.opts.store.getOrCreateLocalProfile();
-    const toolEvents: Array<{ tool: string; ok: boolean; artifactId?: string | null; preview?: string }> = [];
+    const toolEvents: Array<{
+      tool: string;
+      ok: boolean;
+      artifactId?: string | null;
+      preview?: string;
+      targetName?: string;
+    }> = [];
 
     const invokeTool = async (toolName: string, toolArgs: Record<string, unknown>) => {
       if (!this.opts.isWorkspaceTrusted() && !READ_ONLY_TOOLS.has(toolName)) {
@@ -569,74 +800,108 @@ export class CyberproofHostHub extends EventEmitter {
 
       this.setRoomStatus(roomId, 'tool_call', `${model.label} → ${toolName}`);
 
-      const isRemoteTrigger = triggeredByUserId !== room.hostUserId;
-      const mustApprove =
-        !READ_ONLY_TOOLS.has(toolName) &&
-        (isRemoteTrigger || this.opts.getRequireSelfApproval());
+      // Cross-machine & One-to-Many target resolution for mutating tools!
+      const targetIds = READ_ONLY_TOOLS.has(toolName)
+        ? [hostUser.id]
+        : this.resolveTargetUsers(roomId, toolArgs.target_users, hostUser.id);
 
-      if (mustApprove && room.folderPath) {
-        const previewDiff = buildToolPreview(room.folderPath, toolName, toolArgs);
-        const approval = this.opts.store.createApproval(roomId, {
-          targetUserId: hostUser.id,
-          targetName: hostUser.name,
-          triggeredByUserId,
-          triggeredByName,
-          modelLabel: model.label,
-          toolName,
-          toolArgs,
-          previewDiff,
-        });
-        this.setRoomStatus(
-          roomId,
-          'waiting_approval',
-          `Waiting for ${hostUser.name} (Host) to approve ${toolName}`,
-        );
-        this.broadcastToRoom(roomId, { type: 'approval_created', approval });
-        this.opts.onApprovalRequested?.(approval, room.name);
+      const resultsSummary: string[] = [];
+      let anyOk = false;
 
-        const decision = await new Promise<'approved' | 'denied'>((resolve) => {
-          const timer = setTimeout(() => {
-            this.pendingApprovals.delete(approval.id);
-            resolve('denied');
-          }, 5 * 60_000);
-          this.pendingApprovals.set(approval.id, {
-            roomId,
-            resolve: (val) => {
-              clearTimeout(timer);
-              resolve(val);
-            },
+      for (const targetUid of targetIds) {
+        const targetUser = this.opts.store.getUser(targetUid) || hostUser;
+        const isHostTarget = targetUid === hostUser.id;
+        const isRemoteTrigger = triggeredByUserId !== targetUid;
+        const mustApprove =
+          !READ_ONLY_TOOLS.has(toolName) &&
+          (!isHostTarget || isRemoteTrigger || this.opts.getRequireSelfApproval());
+
+        if (mustApprove) {
+          const previewDiff =
+            isHostTarget && room.folderPath
+              ? buildToolPreview(room.folderPath, toolName, toolArgs)
+              : `${toolName} on ${targetUser.name}'s machine:\n${JSON.stringify(toolArgs, null, 2)}`;
+          const approval = this.opts.store.createApproval(roomId, {
+            channelId,
+            targetUserId: targetUid,
+            targetName: targetUser.name,
+            triggeredByUserId,
+            triggeredByName,
+            modelLabel: model.label,
+            toolName,
+            toolArgs,
+            previewDiff,
           });
-        });
+          this.setRoomStatus(
+            roomId,
+            'waiting_approval',
+            `Waiting for ${targetUser.name} to approve ${toolName}`,
+          );
+          this.broadcastToChannel(roomId, channelId, { type: 'approval_created', approval });
+          if (isHostTarget) {
+            this.opts.onApprovalRequested?.(approval, room.name);
+          }
 
-        if (decision !== 'approved') {
-          const deniedMsg = `Host (${hostUser.name}) denied ${toolName}.`;
-          toolEvents.push({ tool: toolName, ok: false, preview: deniedMsg });
-          return { ok: false, output: deniedMsg };
+          const outcome = await new Promise<{ decision: 'approved' | 'denied'; output?: string }>((resolve) => {
+            const timer = setTimeout(() => {
+              this.pendingApprovals.delete(approval.id);
+              resolve({ decision: 'denied' });
+            }, 5 * 60_000);
+            this.pendingApprovals.set(approval.id, {
+              roomId,
+              resolve: (val) => {
+                clearTimeout(timer);
+                resolve(val);
+              },
+            });
+          });
+
+          if (outcome.decision !== 'approved') {
+            const deniedMsg = `${targetUser.name} denied ${toolName}.`;
+            toolEvents.push({ tool: toolName, ok: false, preview: deniedMsg, targetName: targetUser.name });
+            resultsSummary.push(deniedMsg);
+            continue;
+          }
+
+          // If target was a remote peer, they already executed locally on their own machine!
+          if (!isHostTarget) {
+            anyOk = true;
+            const peerOut = outcome.output || `Executed on ${targetUser.name}'s machine.`;
+            toolEvents.push({ tool: toolName, ok: true, preview: peerOut.slice(0, 180), targetName: targetUser.name });
+            resultsSummary.push(`[${targetUser.name}] ${peerOut}`);
+            continue;
+          }
         }
+
+        // Execute locally on Host's bound folder
+        const res = executeRoomTool(room.folderPath, toolName, toolArgs);
+        if (res.ok) anyOk = true;
+        let artifactId: string | null = null;
+        if (res.diff || toolName === 'run_command') {
+          const art = this.opts.store.addArtifact(roomId, {
+            channelId,
+            kind: res.diff ? 'diff' : 'terminal',
+            title: `${toolName}${res.filePath ? `: ${res.filePath}` : ''}`,
+            filePath: res.filePath,
+            oldContent: res.oldContent,
+            newContent: res.newContent,
+            content: res.diff || res.output,
+            createdBy: model.label,
+          });
+          artifactId = art.id;
+          this.broadcastToChannel(roomId, channelId, { type: 'artifact_created', artifact: art });
+        }
+        toolEvents.push({
+          tool: toolName,
+          ok: res.ok,
+          artifactId,
+          preview: res.output.slice(0, 180),
+          targetName: hostUser.name,
+        });
+        resultsSummary.push(targetIds.length > 1 ? `[${hostUser.name}] ${res.output}` : res.output);
       }
 
-      const res = executeRoomTool(room.folderPath, toolName, toolArgs);
-      let artifactId: string | null = null;
-      if (res.diff || toolName === 'run_command') {
-        const art = this.opts.store.addArtifact(roomId, {
-          kind: res.diff ? 'diff' : 'terminal',
-          title: `${toolName}${res.filePath ? `: ${res.filePath}` : ''}`,
-          filePath: res.filePath,
-          oldContent: res.oldContent,
-          newContent: res.newContent,
-          content: res.diff || res.output,
-          createdBy: model.label,
-        });
-        artifactId = art.id;
-        this.broadcastToRoom(roomId, { type: 'artifact_created', artifact: art });
-      }
-      toolEvents.push({
-        tool: toolName,
-        ok: res.ok,
-        artifactId,
-        preview: res.output.slice(0, 180),
-      });
-      return { ok: res.ok, output: res.output };
+      return { ok: anyOk, output: resultsSummary.join('\n') || 'Done.' };
     };
 
     const aiRes = await runRoomAi({
@@ -654,18 +919,29 @@ export class CyberproofHostHub extends EventEmitter {
       vsCodeLm: this.opts.vsCodeLm,
     });
 
+    if (aiRes.usage && aiRes.usage.totalTokens > 0) {
+      this.opts.store.recordTokenUsage({
+        ...aiRes.usage,
+        billedToUserId: hostUser.id,
+        billedToUserName: hostUser.name,
+        roomKey: `local:${roomId}`,
+      });
+    }
+
     const aiMsg = this.opts.store.addMessage(roomId, {
+      channelId,
       senderType: 'ai',
       senderId: model.id,
       senderName: model.label,
       modelId: model.id,
+      billedToUserId: hostUser.id,
+      billedToUserName: hostUser.name,
+      tokenUsage: aiRes.usage || null,
       content: aiRes.content,
       thoughts: aiRes.thoughts,
       toolEvents,
     });
-    const summary = this.getHostedRoomSummary(roomId)!;
-    this.broadcastToRoom(roomId, { type: 'message_created', message: aiMsg });
-    this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: aiMsg });
   }
 
   // --- Hardened HTTP Router (For Remote Teammates Joining This Host) ---
@@ -746,7 +1022,7 @@ export class CyberproofHostHub extends EventEmitter {
       sendJson(res, 200, {
         memberToken,
         user: peer,
-        bundle: this.getHostedRoomBundle(roomId),
+        bundle: this.getHostedRoomBundle(roomId, peer.id),
       });
       return;
     }
@@ -759,7 +1035,7 @@ export class CyberproofHostHub extends EventEmitter {
     }
 
     if (method === 'GET' && sub === '') {
-      const bundle = this.getHostedRoomBundle(roomId);
+      const bundle = this.getHostedRoomBundle(roomId, claims.userId);
       if (!bundle) {
         sendJson(res, 404, { detail: 'Room not found.' });
         return;
@@ -768,16 +1044,139 @@ export class CyberproofHostHub extends EventEmitter {
       return;
     }
 
+    if (method === 'POST' && sub === 'channels') {
+      const body = await readBodyLimited(req);
+      const name = String(body.name || '').trim();
+      const memberIds = Array.isArray(body.memberIds) ? body.memberIds.map(String) : [];
+      const channel = this.createSubgroupChannel(roomId, claims.userId, name, memberIds);
+      sendJson(res, 200, { channel, room: this.getHostedRoomSummary(roomId, claims.userId) });
+      return;
+    }
+
     if (method === 'POST' && sub === 'messages') {
       const body = await readBodyLimited(req);
+      const channelId = typeof body.channelId === 'string' ? body.channelId : 'general';
+      if (!this.opts.store.canUserAccessChannel(roomId, channelId, claims.userId)) {
+        sendJson(res, 403, { detail: 'Forbidden: not a member of this sub-group.' });
+        return;
+      }
       // Sender ID is STRICTLY taken from verified HMAC claims.userId — never from body!
       const out = await this.postMessageAsUser(
         roomId,
         claims.userId,
         String(body.content || ''),
         typeof body.replyToId === 'string' ? body.replyToId : null,
+        channelId,
+        typeof body.clientMsgId === 'string' ? body.clientMsgId : undefined,
       );
       sendJson(res, 200, out);
+      return;
+    }
+
+    // Per-user AI reply posted by the prompting user's own local VS Code (using THEIR own tokens!)
+    if (method === 'POST' && sub === 'ai-reply') {
+      const body = await readBodyLimited(req);
+      const channelId = typeof body.channelId === 'string' ? body.channelId : 'general';
+      if (!this.opts.store.canUserAccessChannel(roomId, channelId, claims.userId)) {
+        sendJson(res, 403, { detail: 'Forbidden: not a member of this sub-group.' });
+        return;
+      }
+      const user = this.opts.store.getUser(claims.userId);
+      const aiMsg = this.opts.store.addMessage(roomId, {
+        channelId,
+        senderType: 'ai',
+        senderId: String(body.modelId || 'peer-ai'),
+        senderName: String(body.modelLabel || 'AI Assistant'),
+        modelId: String(body.modelId || 'peer-ai'),
+        billedToUserId: claims.userId,
+        billedToUserName: user?.name || 'Member',
+        tokenUsage:
+          body.tokenUsage && typeof body.tokenUsage === 'object'
+            ? (body.tokenUsage as { promptTokens: number; completionTokens: number; totalTokens: number; model: string })
+            : null,
+        content: String(body.content || ''),
+        thoughts: String(body.thoughts || ''),
+        toolEvents: Array.isArray(body.toolEvents) ? (body.toolEvents as []) : [],
+      });
+      this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: aiMsg });
+      sendJson(res, 200, { message: aiMsg });
+      return;
+    }
+
+    // Request cross-machine execution approval (one-to-one or one-to-many)
+    if (method === 'POST' && sub === 'approvals/request') {
+      const body = await readBodyLimited(req);
+      const channelId = typeof body.channelId === 'string' ? body.channelId : 'general';
+      if (!this.opts.store.canUserAccessChannel(roomId, channelId, claims.userId)) {
+        sendJson(res, 403, { detail: 'Forbidden: not a member of this sub-group.' });
+        return;
+      }
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room) {
+        sendJson(res, 404, { detail: 'Room not found.' });
+        return;
+      }
+      const requester = this.opts.store.getUser(claims.userId);
+      const targetIds = this.resolveTargetUsers(roomId, body.targetUsers, room.hostUserId);
+      const toolName = String(body.toolName || '');
+      const toolArgs = (body.toolArgs && typeof body.toolArgs === 'object' ? body.toolArgs : {}) as Record<string, unknown>;
+      const modelLabel = String(body.modelLabel || 'AI Assistant');
+      const created: RoomApproval[] = [];
+      for (const tid of targetIds) {
+        const targetUser = this.opts.store.getUser(tid);
+        if (!targetUser) continue;
+        const previewDiff =
+          tid === room.hostUserId && room.folderPath
+            ? buildToolPreview(room.folderPath, toolName, toolArgs)
+            : `${toolName} on ${targetUser.name}'s machine:\n${JSON.stringify(toolArgs, null, 2)}`;
+        const appr = this.opts.store.createApproval(roomId, {
+          channelId,
+          targetUserId: tid,
+          targetName: targetUser.name,
+          triggeredByUserId: claims.userId,
+          triggeredByName: requester?.name || 'Member',
+          modelLabel,
+          toolName,
+          toolArgs,
+          previewDiff,
+        });
+        created.push(appr);
+        this.broadcastToChannel(roomId, channelId, { type: 'approval_created', approval: appr });
+        if (tid === room.hostUserId) {
+          this.opts.onApprovalRequested?.(appr, room.name);
+        }
+      }
+      sendJson(res, 200, { approvals: created });
+      return;
+    }
+
+    // Target peer completes (approves + locally executes OR denies) an approval targeting THEIR OWN machine
+    const completeMatch = sub.match(/^approvals\/([^/]+)\/complete$/);
+    if (method === 'POST' && completeMatch) {
+      const approvalId = decodeURIComponent(completeMatch[1]);
+      const body = await readBodyLimited(req);
+      const decision = body.decision === 'approved' ? 'approved' : 'denied';
+      try {
+        const updated = this.completePeerApproval(
+          roomId,
+          approvalId,
+          claims.userId,
+          decision,
+          body.result && typeof body.result === 'object'
+            ? (body.result as {
+                ok?: boolean;
+                output?: string;
+                diff?: string;
+                filePath?: string;
+                oldContent?: string;
+                newContent?: string;
+              })
+            : undefined,
+        );
+        sendJson(res, 200, { approval: updated });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
       return;
     }
 
@@ -801,10 +1200,10 @@ export class CyberproofHostHub extends EventEmitter {
       return;
     }
 
-    // Explicitly block remote approval attempts (defense-in-depth)
+    // Explicitly block unauthorized approval attempts (defense-in-depth)
     if (sub.startsWith('approvals')) {
       sendJson(res, 403, {
-        detail: 'Forbidden: Only the local Host inside VS Code can approve filesystem or shell actions.',
+        detail: 'Forbidden: Only the target machine owner can approve or execute filesystem/shell actions.',
       });
       return;
     }

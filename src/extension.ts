@@ -4,9 +4,11 @@ import * as vscode from 'vscode';
 import {
   discoverModels,
   runGooglePkceSignIn,
+  runRoomAi,
   type AiRuntimeConfig,
   type VsCodeLmBridge,
 } from './ai';
+import { executeRoomTool, READ_ONLY_TOOLS } from './executor';
 import { FederationManager } from './federation';
 import { CyberproofHostHub } from './hub';
 import { WorkspaceGcStore } from './store';
@@ -199,16 +201,194 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const surfaces = new Set<BoundWebviewSurface>();
 
   let activeRoomKey = federation.listAllRooms()[0]?.key || '';
+  const activeChannelByRoom = new Map<string, string>();
+  const getActiveChannel = (roomKey: string) => activeChannelByRoom.get(roomKey) || 'general';
   treeProvider.setActiveRoomKey(activeRoomKey);
 
-  const pushStateToSurface = async (surface: BoundWebviewSurface, includeModels = false) => {
+  const getLocalFolderForRoom = (roomKey: string): string => {
+    if (roomKey.startsWith('local:')) {
+      const r = store.getHostedRoom(roomKey.slice('local:'.length));
+      if (r?.folderPath) return r.folderPath;
+    } else {
+      const rec = store.getJoinedRemoteRoom(roomKey);
+      if (rec?.localFolderPath) return rec.localFolderPath;
+    }
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+  };
+
+  const matchMentionedLocalModel = (models: AiModelDescriptor[], text: string): AiModelDescriptor | null => {
+    const lower = text.toLowerCase();
+    const ready = models.filter((m) => m.ready);
+    const sorted = [...ready].sort((a, b) => b.mention.length - a.mention.length);
+    for (const m of sorted) {
+      const escaped = m.mention.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`(?:^|\\s)${escaped}(?:\\b|$)`).test(lower)) return m;
+      if (m.provider === 'orchestrator' && /(?:^|\\s)@flash(?:\\b|$)/.test(lower)) return m;
+      if (m.provider === 'antigravity' && /(?:^|\\s)@agy(?:\\b|$)/.test(lower)) return m;
+    }
+    return null;
+  };
+
+  const runLocalUserAi = async (
+    roomKey: string,
+    channelId: string,
+    userText: string,
+    surface: BoundWebviewSurface,
+  ) => {
+    const secrets = await readSecrets();
+    const aiCfg = readAiConfig();
+    const myModels = await discoverModels(secrets, aiCfg, vsCodeLmBridge);
+    const readyModels = myModels.filter((m) => m.ready);
+
+    // In Solo AI chat, default to Flash Orchestrator or first ready model even without @mention!
+    const picked =
+      matchMentionedLocalModel(myModels, userText) ||
+      (channelId === 'solo'
+        ? readyModels.find((m) => m.provider === 'orchestrator') || readyModels[0] || null
+        : null);
+
+    if (!picked) {
+      if (channelId === 'solo') {
+        store.addSoloMessage(roomKey, {
+          senderType: 'system',
+          senderId: null,
+          senderName: 'System',
+          content:
+            'No AI model is connected to **your** account yet. Click **AI Models** in the header to connect your own Google Account, Gemini API Key, or Local LLM (only your tokens are used).',
+        });
+        await broadcastAllSurfaces(false);
+      }
+      return;
+    }
+
+    // In hosted shared channels, Host's hub already runs models added to the room;
+    // only execute here for: (a) Solo AI chat, OR (b) Remote peer's own AI in a remote GC!
+    if (channelId !== 'solo' && roomKey.startsWith('local:')) return;
+
+    // For remote shared channels, skip if it's a zero-cost local model already hosted on Host
+    const bundle = await federation.getRoomBundle(roomKey, false);
+    const me = federation.getLocalUser();
+    const localFolder = getLocalFolderForRoom(roomKey);
+    const roomName = bundle?.room.name || 'Project';
+    const history =
+      channelId === 'solo'
+        ? store.listSoloMessages(roomKey)
+        : (bundle?.messages || []).filter((m) => (m.channelId || 'general') === channelId);
+
+    const toolEvents: Array<{ tool: string; ok: boolean; preview?: string; targetName?: string }> = [];
+
+    try {
+      const aiRes = await runRoomAi({
+        model: picked,
+        roomName: channelId === 'solo' ? `${roomName} (Private Solo)` : roomName,
+        folderPath: localFolder,
+        branchName: bundle?.room.branchName || 'main',
+        notes: bundle?.room.notes || '',
+        messages: history,
+        secrets,
+        cfg: aiCfg,
+        catchUpMode: false,
+        vsCodeLm: vsCodeLmBridge,
+        onStatus: (_st, detail) => {
+          surface.webview.postMessage({ type: 'toast', message: detail });
+        },
+        invokeTool: async (toolName, toolArgs) => {
+          if (READ_ONLY_TOOLS.has(toolName)) {
+            const res = executeRoomTool(localFolder, toolName, toolArgs);
+            toolEvents.push({ tool: toolName, ok: res.ok, preview: res.output.slice(0, 140), targetName: me.name });
+            return { ok: res.ok, output: res.output };
+          }
+
+          // Cross-machine target request in a remote shared channel!
+          const rawTargets = Array.isArray(toolArgs.target_users) ? toolArgs.target_users.map(String) : [];
+          if (channelId !== 'solo' && !roomKey.startsWith('local:') && rawTargets.length > 0 && !rawTargets.every((t) => t.toLowerCase() === 'self')) {
+            const created = await federation.requestRemoteApprovals(roomKey, {
+              channelId,
+              modelLabel: picked.label,
+              toolName,
+              toolArgs,
+              targetUsers: rawTargets,
+            });
+            const names = created.map((a) => a.targetName).join(', ') || 'target peer';
+            const msgOut = `Approval requested on ${names}'s machine for ${toolName}. They will execute it locally upon approval.`;
+            toolEvents.push({ tool: toolName, ok: true, preview: msgOut, targetName: names });
+            return { ok: true, output: msgOut };
+          }
+
+          // Local execution on THIS user's own machine (gated by VS Code confirmation)
+          const confirm = await vscode.window.showWarningMessage(
+            `[${picked.label}] Allow ${toolName} on your local folder?`,
+            'Approve',
+            'Deny',
+          );
+          if (confirm !== 'Approve') {
+            toolEvents.push({ tool: toolName, ok: false, preview: 'Denied by user', targetName: me.name });
+            return { ok: false, output: 'User denied local execution.' };
+          }
+          const res = executeRoomTool(localFolder, toolName, toolArgs);
+          toolEvents.push({ tool: toolName, ok: res.ok, preview: res.output.slice(0, 160), targetName: me.name });
+          return { ok: res.ok, output: res.output };
+        },
+      });
+
+      if (aiRes.usage && aiRes.usage.totalTokens > 0) {
+        store.recordTokenUsage({
+          ...aiRes.usage,
+          billedToUserId: me.id,
+          billedToUserName: me.name,
+          roomKey,
+        });
+      }
+
+      if (channelId === 'solo') {
+        store.addSoloMessage(roomKey, {
+          senderType: 'ai',
+          senderId: picked.id,
+          senderName: picked.label,
+          modelId: picked.id,
+          billedToUserId: me.id,
+          billedToUserName: me.name,
+          tokenUsage: aiRes.usage,
+          content: aiRes.content,
+          thoughts: aiRes.thoughts,
+          toolEvents,
+        });
+      } else {
+        await federation.postRemoteAiReply(roomKey, {
+          channelId,
+          modelId: picked.id,
+          modelLabel: picked.label,
+          content: aiRes.content,
+          thoughts: aiRes.thoughts,
+          toolEvents,
+          tokenUsage: aiRes.usage,
+        });
+      }
+      await broadcastAllSurfaces(false);
+    } catch (err) {
+      const errText = `**${picked.label}** error: ${err instanceof Error ? err.message : String(err)}`;
+      if (channelId === 'solo') {
+        store.addSoloMessage(roomKey, {
+          senderType: 'system',
+          senderId: null,
+          senderName: 'System',
+          content: errText,
+        });
+        await broadcastAllSurfaces(false);
+      } else {
+        surface.webview.postMessage({ type: 'toast', message: errText });
+      }
+    }
+  };
+
+  const pushStateToSurface = async (surface: BoundWebviewSurface, includeModels = false, forceRefresh = false) => {
     const rooms = federation.listAllRooms();
     if (!activeRoomKey && rooms.length > 0) {
       activeRoomKey = rooms[0].key;
       treeProvider.setActiveRoomKey(activeRoomKey);
     }
     const targetKey = surface.pinnedRoomKey || activeRoomKey;
-    const bundle = targetKey ? await federation.getRoomBundle(targetKey) : null;
+    const bundle = targetKey ? await federation.getRoomBundle(targetKey, forceRefresh) : null;
     const secrets = await readSecrets();
     const models = includeModels
       ? await discoverModels(secrets, readAiConfig(), vsCodeLmBridge)
@@ -219,6 +399,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       payload: {
         rooms,
         activeRoomKey: targetKey,
+        activeChannelId: targetKey ? getActiveChannel(targetKey) : 'general',
+        soloMessages: targetKey ? store.listSoloMessages(targetKey) : [],
+        tokenUsage: store.getTokenUsageSummary(),
         myUserId: targetKey ? federation.getMyUserIdForRoom(targetKey) : federation.getLocalUser().id,
         localUser: federation.getLocalUser(),
         bundle,
@@ -287,6 +470,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (surface.pinnedRoomKey) surface.pinnedRoomKey = msg.roomKey;
           else activeRoomKey = msg.roomKey;
           await broadcastAllSurfaces(false);
+        } else if (msg.type === 'selectChannel' && roomKey) {
+          activeChannelByRoom.set(roomKey, String(msg.channelId || 'general'));
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'createChannel' && roomKey) {
+          await federation.createSubgroupChannel(
+            roomKey,
+            String(msg.name || '').trim(),
+            Array.isArray(msg.memberIds) ? msg.memberIds.map(String) : [],
+          );
+          await broadcastAllSurfaces(false);
         } else if (msg.type === 'createRoom') {
           const defaultFolder =
             msg.bindCurrent && vscode.workspace.workspaceFolders?.[0]
@@ -304,8 +497,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           await broadcastAllSurfaces(false);
           vscode.window.showInformationMessage(`Joined Group Chat #${joined.name}`);
         } else if (msg.type === 'sendMessage' && roomKey) {
-          await federation.sendMessage(roomKey, msg.content, msg.replyToId || null);
-          await broadcastAllSurfaces(false);
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          if (chId === 'solo') {
+            const me = federation.getLocalUser();
+            store.addSoloMessage(roomKey, {
+              senderType: 'human',
+              senderId: me.id,
+              senderName: me.name,
+              content: String(msg.content || '').trim(),
+            });
+            await broadcastAllSurfaces(false);
+            runLocalUserAi(roomKey, 'solo', String(msg.content || ''), surface).catch(() => {});
+          } else {
+            await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId);
+            await broadcastAllSurfaces(false);
+            // If this is a remote GC and the user mentioned one of THEIR own AI models, run it locally using THEIR tokens!
+            if (!roomKey.startsWith('local:') && /@[a-zA-Z0-9_-]+/.test(String(msg.content || ''))) {
+              runLocalUserAi(roomKey, chId, String(msg.content || ''), surface).catch(() => {});
+            }
+          }
         } else if (msg.type === 'toggleReaction' && roomKey) {
           await federation.toggleReaction(roomKey, msg.messageId, msg.emoji);
         } else if (msg.type === 'togglePin' && roomKey) {
@@ -374,8 +584,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         } else if (msg.type === 'removeAi' && roomKey.startsWith('local:')) {
           hub.removeAiFromHostedRoom(roomKey.slice('local:'.length), msg.modelId);
           await broadcastAllSurfaces(false);
-        } else if (msg.type === 'decideApproval' && roomKey.startsWith('local:')) {
-          federation.decideApproval(roomKey, msg.approvalId, msg.decision);
+        } else if (msg.type === 'decideApproval' && roomKey) {
+          if (roomKey.startsWith('local:')) {
+            federation.decideApproval(roomKey, msg.approvalId, msg.decision);
+          } else {
+            // Remote peer approving/denying execution on THEIR OWN machine!
+            const bundle = await federation.getRoomBundle(roomKey, false);
+            const appr = bundle?.approvals.find((a) => a.id === msg.approvalId);
+            if (!appr) throw new Error('Approval request not found.');
+            if (msg.decision === 'approved') {
+              const myFolder = getLocalFolderForRoom(roomKey);
+              const execRes = executeRoomTool(myFolder, appr.toolName, appr.toolArgs);
+              await federation.completeRemotePeerApproval(roomKey, appr.id, 'approved', execRes);
+            } else {
+              await federation.completeRemotePeerApproval(roomKey, appr.id, 'denied');
+            }
+          }
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'previewApprovalDiff' && roomKey.startsWith('local:')) {
           const bundle = await federation.getRoomBundle(roomKey);

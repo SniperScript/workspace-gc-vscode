@@ -2,7 +2,7 @@
   "name": "workspace-gc",
   "displayName": "Workspace Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — invite friends seamlessly across any network and invoke Antigravity, Gemini, Local LLMs & VS Code models per project.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -242,7 +242,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.1.0.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.2.0.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

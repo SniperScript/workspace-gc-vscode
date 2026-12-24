@@ -8,7 +8,17 @@ export interface UserIdentity {
 
 export interface AiModelDescriptor {
   id: string;
-  provider: 'gemini' | 'google-oauth' | 'antigravity' | 'ollama' | 'local-openai' | 'vscode-lm' | 'chatgpt' | 'claude' | 'deepseek';
+  provider:
+    | 'gemini'
+    | 'google-oauth'
+    | 'antigravity'
+    | 'orchestrator'
+    | 'ollama'
+    | 'local-openai'
+    | 'vscode-lm'
+    | 'chatgpt'
+    | 'claude'
+    | 'deepseek';
   model: string;
   label: string;
   mention: string;
@@ -16,32 +26,75 @@ export interface AiModelDescriptor {
   note: string;
 }
 
+export interface TokenUsageRecord {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  model: string;
+  billedToUserId: string;
+  billedToUserName: string;
+  roomKey?: string;
+  timestamp: string;
+}
+
+export interface TokenUsageSummary {
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalTokens: number;
+  requestCount: number;
+  byModel: Record<string, { prompt: number; completion: number; total: number; calls: number }>;
+  recent: TokenUsageRecord[];
+}
+
+export interface RoomChannel {
+  id: string;
+  name: string;
+  kind: 'general' | 'subgroup' | 'solo';
+  /** Empty for 'general' (all room members); explicit user IDs for 'subgroup'; [myUserId] for 'solo' */
+  memberIds: string[];
+  createdByUserId: string;
+  createdAt: string;
+}
+
 export interface ToolEventRecord {
   tool: string;
   ok: boolean;
   artifactId?: string | null;
   preview?: string;
+  targetName?: string;
 }
 
 export interface ChatMessage {
   id: string;
   roomId: string;
+  /** Defaults to 'general' for backwards compatibility */
+  channelId: string;
   senderType: 'human' | 'ai' | 'system';
   senderId: string | null;
   senderName: string;
   modelId?: string | null;
+  billedToUserId?: string | null;
+  billedToUserName?: string | null;
+  tokenUsage?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    model: string;
+  } | null;
   content: string;
   thoughts?: string;
   toolEvents?: ToolEventRecord[];
   replyToId?: string | null;
   reactions?: Record<string, string[]>;
   pinned?: boolean;
+  clientMsgId?: string;
   createdAt: string;
 }
 
 export interface RoomApproval {
   id: string;
   roomId: string;
+  channelId: string;
   targetUserId: string;
   targetName: string;
   triggeredByUserId: string;
@@ -51,6 +104,7 @@ export interface RoomApproval {
   toolArgs: Record<string, unknown>;
   previewDiff: string;
   status: 'pending' | 'approved' | 'denied';
+  executionOutput?: string;
   createdAt: string;
   decidedAt?: string | null;
 }
@@ -58,6 +112,7 @@ export interface RoomApproval {
 export interface RoomArtifact {
   id: string;
   roomId: string;
+  channelId?: string;
   kind: 'diff' | 'terminal' | 'file';
   title: string;
   filePath?: string;
@@ -87,6 +142,7 @@ export interface RoomSummary {
   memberProfiles: UserIdentity[];
   onlineUserIds: string[];
   aiModels: AiModelDescriptor[];
+  channels: RoomChannel[];
   folderPath: string;
   branchName: string;
   allowPeerDirectEdit: boolean;
@@ -115,6 +171,8 @@ export interface JoinedRemoteRoomRecord {
   myRemoteUserId: string;
   cachedName: string;
   projectTag: string;
+  /** Optional local VS Code folder bound by this peer for solo AI & approved cross-machine edits */
+  localFolderPath?: string;
   joinedAt: string;
 }
 
@@ -134,7 +192,7 @@ export interface ProviderSecrets {
   chatgptApiKey: string;
   claudeApiKey: string;
   deepseekApiKey: string;
-  customOpenAiKey: string;
+  customOpenAiKey?: string;
 }
 
 export interface ResolvedSyntaxTokens {

@@ -81,17 +81,22 @@ export class FederationManager extends EventEmitter {
     );
   }
 
-  async getRoomBundle(roomKey: string): Promise<RoomBundle | null> {
+  async getRoomBundle(roomKey: string, forceRefresh = false): Promise<RoomBundle | null> {
     if (roomKey.startsWith('local:')) {
       const roomId = roomKey.slice('local:'.length);
       return this.hub.getHostedRoomBundle(roomId);
     }
     const client = this.remoteClients.get(roomKey);
     if (!client) return null;
+    const cached = client.getHydratedBundle();
+    // ZERO-LAG FIX: serve instantly from live WS-hydrated memory unless forceRefresh is explicitly requested!
+    if (!forceRefresh && cached.room.hostUserId) {
+      return cached;
+    }
     try {
       return await client.fetchBundle();
     } catch {
-      return client.getHydratedBundle();
+      return cached;
     }
   }
 
@@ -176,15 +181,87 @@ export class FederationManager extends EventEmitter {
     roomKey: string,
     content: string,
     replyToId: string | null = null,
+    channelId = 'general',
   ): Promise<ChatMessage> {
     if (roomKey.startsWith('local:')) {
       const roomId = roomKey.slice('local:'.length);
-      const res = await this.hub.postMessageAsUser(roomId, this.getLocalUser().id, content, replyToId);
+      const res = await this.hub.postMessageAsUser(
+        roomId,
+        this.getLocalUser().id,
+        content,
+        replyToId,
+        channelId,
+      );
       return res.message;
     }
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Not connected to remote Group Chat.');
-    return client.sendMessage(content, replyToId);
+    return client.sendMessage(content, replyToId, channelId, this.getLocalUser().name);
+  }
+
+  async createSubgroupChannel(
+    roomKey: string,
+    name: string,
+    memberIds: string[],
+  ): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      this.hub.createSubgroupChannel(roomId, this.getLocalUser().id, name, memberIds);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    await client.createSubgroupChannel(name, memberIds);
+  }
+
+  async postRemoteAiReply(
+    roomKey: string,
+    payload: {
+      channelId: string;
+      modelId: string;
+      modelLabel: string;
+      content: string;
+      thoughts?: string;
+      toolEvents?: ChatMessage['toolEvents'];
+      tokenUsage?: ChatMessage['tokenUsage'];
+    },
+  ): Promise<ChatMessage> {
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    return client.postAiReply(payload);
+  }
+
+  async requestRemoteApprovals(
+    roomKey: string,
+    payload: {
+      channelId: string;
+      modelLabel: string;
+      toolName: string;
+      toolArgs: Record<string, unknown>;
+      targetUsers?: string[];
+    },
+  ): Promise<RoomApproval[]> {
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    return client.requestCrossMachineApprovals(payload);
+  }
+
+  async completeRemotePeerApproval(
+    roomKey: string,
+    approvalId: string,
+    decision: 'approved' | 'denied',
+    result?: {
+      ok?: boolean;
+      output?: string;
+      diff?: string;
+      filePath?: string;
+      oldContent?: string;
+      newContent?: string;
+    },
+  ): Promise<RoomApproval> {
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    return client.completePeerApproval(approvalId, decision, result);
   }
 
   async toggleReaction(roomKey: string, messageId: string, emoji: string): Promise<ChatMessage> {

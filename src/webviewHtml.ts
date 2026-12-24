@@ -557,6 +557,41 @@ export function buildChatWebviewHtml(): string {
       color: var(--gc-deleted);
       border-bottom: 1px solid var(--gc-border);
     }
+    .channel-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border-bottom: 1px solid var(--gc-border);
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    .ch-tab {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--gc-muted);
+      border-radius: 4px;
+      padding: 2px 7px;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .ch-tab:hover { background: var(--gc-hover); color: var(--gc-fg); }
+    .ch-tab.active {
+      background: color-mix(in srgb, var(--gc-accent) 18%, var(--gc-input-bg));
+      border-color: color-mix(in srgb, var(--gc-accent) 40%, var(--gc-border));
+      color: var(--gc-fg);
+      font-weight: 600;
+    }
+    .tok-pill {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 99px;
+      border: 1px solid var(--gc-border);
+      color: var(--gc-muted);
+      background: var(--gc-input-bg);
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -568,6 +603,9 @@ export function buildChatWebviewHtml(): string {
     let state = {
       rooms: [],
       activeRoomKey: '',
+      activeChannelId: 'general',
+      soloMessages: [],
+      tokenUsage: { totalPromptTokens: 0, totalCompletionTokens: 0, totalTokens: 0, requestCount: 0, byModel: {}, recent: [] },
       myUserId: '',
       localUser: { id: '', name: 'Developer', email: '', authProvider: 'local' },
       bundle: null,
@@ -577,7 +615,7 @@ export function buildChatWebviewHtml(): string {
       sendWithEnter: true,
       hasGeminiKey: false,
       googleEmail: '',
-      drawer: null, // null | 'invite' | 'models' | 'new' | 'join'
+      drawer: null, // null | 'invite' | 'models' | 'new' | 'join' | 'new-channel'
       replyTo: null,
       expandedTools: {},
       showPins: false,
@@ -762,11 +800,21 @@ export function buildChatWebviewHtml(): string {
       const selStart = prevInput ? prevInput.selectionStart : 0;
 
       const room = state.bundle?.room || null;
-      const messages = state.bundle?.messages || [];
-      const approvals = (state.bundle?.approvals || []).filter((a) => a.status === 'pending');
+      const activeCh = state.activeChannelId || 'general';
+      const isSolo = activeCh === 'solo';
+      const rawMessages = isSolo
+        ? (state.soloMessages || [])
+        : (state.bundle?.messages || []).filter((m) => (m.channelId || 'general') === activeCh);
+      const messages = rawMessages;
+      const approvals = isSolo
+        ? []
+        : (state.bundle?.approvals || []).filter(
+            (a) => a.status === 'pending' && (a.channelId || 'general') === activeCh,
+          );
       const status = state.bundle?.status || { state: 'idle', detail: '' };
       const pinned = messages.filter((m) => m.pinned);
       const msgMap = Object.fromEntries(messages.map((m) => [m.id, m]));
+      const totalTok = state.tokenUsage?.totalTokens || 0;
 
       let html = '';
 
@@ -799,15 +847,17 @@ export function buildChatWebviewHtml(): string {
       html += '<div class="icon-row">';
       if (room) {
         html +=
+          '<button class="tok-pill" data-action="toggle-drawer" data-drawer="models" title="Your Token Usage & AI Models">⚡ ' +
+          totalTok.toLocaleString() +
+          ' tok</button>';
+        html +=
           '<button class="tbtn ' +
           (state.drawer === 'invite' ? 'active' : '') +
           '" data-action="toggle-drawer" data-drawer="invite" title="Invite Friends & Go Public">Invite</button>';
         html +=
           '<button class="tbtn ' +
           (state.drawer === 'models' ? 'active' : '') +
-          '" data-action="toggle-drawer" data-drawer="models" title="AI Models & Google Sign-In">AI' +
-          (room.aiModels.length ? ' (' + room.aiModels.length + ')' : '') +
-          '</button>';
+          '" data-action="toggle-drawer" data-drawer="models" title="AI Models & Google Sign-In">AI</button>';
       }
       html +=
         '<button class="tbtn ' +
@@ -819,8 +869,53 @@ export function buildChatWebviewHtml(): string {
         '" data-action="toggle-drawer" data-drawer="join" title="Join Friend’s Group Chat">Join</button>';
       html += '</div></div>';
 
+      // Project Sub-Group & Private Solo AI Channel Strip
+      if (room) {
+        const channels = Array.isArray(room.channels) && room.channels.length > 0
+          ? room.channels
+          : [{ id: 'general', name: 'general', kind: 'general' }];
+        html += '<div class="channel-bar">';
+        for (const ch of channels) {
+          html +=
+            '<button class="ch-tab ' +
+            (activeCh === ch.id ? 'active' : '') +
+            '" data-action="select-channel" data-cid="' +
+            esc(ch.id) +
+            '">#' +
+            esc(ch.name) +
+            '</button>';
+        }
+        html +=
+          '<button class="ch-tab ' +
+          (isSolo ? 'active' : '') +
+          '" data-action="select-channel" data-cid="solo" title="Private Solo AI Chat (100% local, invisible to teammates)">🔒 Solo AI</button>';
+        html +=
+          '<button class="ch-tab" data-action="toggle-drawer" data-drawer="new-channel" title="Create Sub-Group inside this project">+ Sub-Group</button>';
+        html += '</div>';
+      }
+
       if (state.toast) {
         html += '<div class="toast">' + esc(state.toast) + '</div>';
+      }
+
+      if (state.drawer === 'new-channel' && room) {
+        html +=
+          '<div class="drawer">' +
+          '<div class="drawer-head"><span>New Sub-Group in #' + esc(room.name) + '</span><button class="act-btn" data-action="close-drawer">✕</button></div>' +
+          '<input id="new-ch-name" class="field" placeholder="Sub-group name (e.g. frontend, auth-team)" />' +
+          '<div style="margin-top:8px;font-size:11px;font-weight:600;">Select Project Members:</div>' +
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;">';
+        for (const mp of room.memberProfiles || []) {
+          const isMe = mp.id === state.myUserId;
+          html +=
+            '<label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;">' +
+            '<input type="checkbox" class="new-ch-member" value="' + esc(mp.id) + '" ' + (isMe ? 'checked disabled' : 'checked') + ' /> ' +
+            esc(mp.name) + (isMe ? ' (you)' : '') + '</label>';
+        }
+        html +=
+          '</div><div class="row" style="justify-content:flex-end;margin-top:8px;">' +
+          '<button class="btn-primary" data-action="submit-new-channel">Create Sub-Group</button>' +
+          '</div></div>';
       }
 
       // Drawers
@@ -950,8 +1045,49 @@ export function buildChatWebviewHtml(): string {
           }
           html += '</div>';
         } else if (room) {
-          html += '<div class="muted" style="margin-top:8px;">AI models in this joined GC are hosted by ' + esc(room.hostName) + '. Mention any active model with @.</div>';
+          html +=
+            '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
+            '<div style="font-weight:600;margin-bottom:4px;">Your Personal Models (Your Tokens Only)</div>' +
+            '<div class="muted" style="margin-bottom:6px;">When you @mention a model here or chat in 🔒 Solo AI, it runs locally using YOUR own Google/Gemini/Local credentials — never the Host’s tokens.</div>';
+          for (const m of state.models) {
+            html +=
+              '<div class="model-item">' +
+              '<div style="min-width:0;"><div style="font-weight:600;">' +
+              esc(m.label) +
+              ' <span class="mention-tag">' +
+              esc(m.mention) +
+              '</span></div><div class="muted">' +
+              esc(m.note) +
+              '</div></div>' +
+              (m.ready
+                ? '<span class="muted">Ready ✓</span>'
+                : '<button class="btn-sec" data-action="set-provider-key" data-prov="' + esc(m.provider) + '">Configure</button>') +
+              '</div>';
+          }
+          html += '</div>';
         }
+
+        // Personal Token Usage Dashboard
+        const tu = state.tokenUsage || { totalPromptTokens: 0, totalCompletionTokens: 0, totalTokens: 0, requestCount: 0, byModel: {} };
+        html +=
+          '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
+          '<div class="row-between"><span style="font-weight:600;">Your Token Usage</span><span class="muted">' +
+          tu.totalTokens.toLocaleString() +
+          ' total (' + tu.requestCount + ' calls)</span></div>' +
+          '<div class="muted" style="margin-top:2px;">Input: ' +
+          tu.totalPromptTokens.toLocaleString() +
+          ' · Output: ' +
+          tu.totalCompletionTokens.toLocaleString() +
+          '</div>';
+        for (const [mName, stats] of Object.entries(tu.byModel || {})) {
+          html +=
+            '<div class="row-between muted" style="margin-top:3px;font-size:11px;"><span>' +
+            esc(mName) +
+            ' (' + stats.calls + 'x)</span><span>' +
+            stats.total.toLocaleString() +
+            ' tok</span></div>';
+        }
+        html += '</div>';
         html += '</div>';
       }
 
@@ -1027,6 +1163,16 @@ export function buildChatWebviewHtml(): string {
             const open = Boolean(state.expandedTools[msg.id]);
             const artId = tools.find((t) => t.artifactId)?.artifactId || '';
 
+            const billingBadge =
+              msg.billedToUserName || msg.tokenUsage
+                ? ' · <span class="muted">' +
+                  (msg.billedToUserName ? 'billed: ' + esc(msg.billedToUserName) : '') +
+                  (msg.tokenUsage && msg.tokenUsage.totalTokens
+                    ? (msg.billedToUserName ? ' · ' : '') + msg.tokenUsage.totalTokens.toLocaleString() + ' tok'
+                    : '') +
+                  '</span>'
+                : '';
+
             html += '<div class="msg-ai">';
             if (tools.length > 0) {
               html +=
@@ -1040,17 +1186,18 @@ export function buildChatWebviewHtml(): string {
                 (tools.length === 1 ? 'tool' : 'tools') +
                 ' ' +
                 (open ? '▾' : '▸') +
+                billingBadge +
                 '</span></div>';
               if (open) {
                 html +=
                   '<div class="tool-list">' +
                   tools
-                    .map((t) => '<div>' + (t.ok ? '● ' : '✕ ') + esc(t.tool) + '</div>')
+                    .map((t) => '<div>' + (t.ok ? '● ' : '✕ ') + esc(t.tool) + (t.targetName ? ' [' + esc(t.targetName) + ']' : '') + '</div>')
                     .join('') +
                   '</div>';
               }
             } else {
-              html += '<div class="ai-header"><span>' + esc(msg.senderName) + '</span></div>';
+              html += '<div class="ai-header"><span>' + esc(msg.senderName) + billingBadge + '</span></div>';
             }
 
             html += '<div>' + renderMarkdown(msg.content) + '</div>';
@@ -1114,9 +1261,9 @@ export function buildChatWebviewHtml(): string {
             '</div></div>';
         }
 
-        // Pending Host Approvals
+        // Pending Approvals (Host OR Target Peer on their own machine!)
         for (const appr of approvals) {
-          const canApprove = room.kind === 'hosted';
+          const canApprove = appr.targetUserId === state.myUserId;
           html +=
             '<div class="approval-card">' +
             '<div><strong>' + esc(appr.modelLabel) + '</strong> wants to run <code class="inline-code">' + esc(appr.toolName) + '</code> <span class="muted">(requested by ' + esc(appr.triggeredByName) + ')</span></div>' +
@@ -1237,6 +1384,7 @@ export function buildChatWebviewHtml(): string {
       }
       vscode.postMessage({
         type: 'sendMessage',
+        channelId: state.activeChannelId || 'general',
         content: text,
         replyToId: state.replyTo ? state.replyTo.id : null,
       });
@@ -1310,6 +1458,17 @@ export function buildChatWebviewHtml(): string {
       } else if (act === 'close-drawer') {
         state.drawer = null;
         render();
+      } else if (act === 'select-channel') {
+        state.activeChannelId = btn.dataset.cid || 'general';
+        vscode.postMessage({ type: 'selectChannel', channelId: state.activeChannelId });
+        render();
+      } else if (act === 'submit-new-channel') {
+        const name = document.getElementById('new-ch-name')?.value || '';
+        const memberIds = Array.from(document.querySelectorAll('.new-ch-member:checked')).map((el) => el.value);
+        if (name.trim()) {
+          vscode.postMessage({ type: 'createChannel', name: name.trim(), memberIds });
+          state.drawer = null;
+        }
       } else if (act === 'submit-new-room') {
         const name = document.getElementById('new-room-name')?.value || '';
         const bindCurrent = Boolean(document.getElementById('new-room-bind')?.checked);

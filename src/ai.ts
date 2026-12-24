@@ -62,23 +62,83 @@ export const ROOM_TOOL_SPECS = [
   },
   {
     name: 'write_file',
-    description: 'Create or update a file in the bound project folder (gated by Host approval).',
+    description:
+      'Create or update a file in a bound project folder. Optionally specify target_users (e.g. ["self"], ["host"], ["@Teammate"], or ["all"]) to request execution on specific teammates’ machines (each target must approve).',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Relative file path' },
         content: { type: 'string', description: 'Complete file contents' },
+        target_users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+        },
       },
       required: ['path', 'content'],
     },
   },
   {
+    name: 'delete_file',
+    description: 'Delete a file or directory inside the bound project folder (requires target approval).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file or directory path to delete' },
+        target_users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+        },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'create_directory',
+    description: 'Create a directory (and parents) inside the bound project folder (requires target approval).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative directory path to create' },
+        target_users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+        },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'move_file',
+    description: 'Move or rename a file or directory inside the bound project folder (requires target approval).',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'Relative source path' },
+        to: { type: 'string', description: 'Relative destination path' },
+        target_users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+        },
+      },
+      required: ['from', 'to'],
+    },
+  },
+  {
     name: 'run_command',
-    description: 'Run a shell command in the bound project folder (gated by Host approval).',
+    description: 'Run a shell command in the bound project folder (requires target approval).',
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', description: 'Shell command string' },
+        target_users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+        },
       },
       required: ['command'],
     },
@@ -265,6 +325,71 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 1100): Promise<T
   }
 }
 
+let cachedLiveGeminiModels: { keyHash: string; ts: number; models: string[] } | null = null;
+
+async function fetchLiveGeminiModels(secrets: ProviderSecrets): Promise<string[]> {
+  const apiKey = secrets.geminiApiKey;
+  const oauthToken = secrets.googleAccessToken || (!apiKey ? tryReadGcloudAccessToken() : '');
+  if (!apiKey && !oauthToken) return [];
+
+  const keyHash = crypto
+    .createHash('sha256')
+    .update(apiKey || oauthToken)
+    .digest('hex')
+    .slice(0, 12);
+  if (
+    cachedLiveGeminiModels &&
+    cachedLiveGeminiModels.keyHash === keyHash &&
+    Date.now() - cachedLiveGeminiModels.ts < 300_000
+  ) {
+    return cachedLiveGeminiModels.models;
+  }
+
+  try {
+    const url = apiKey
+      ? `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`
+      : 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100';
+    const headers: Record<string, string> = {};
+    if (!apiKey && oauthToken) headers.Authorization = `Bearer ${oauthToken}`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const resp = await fetch(url, { headers, signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    const ids = (data.models || [])
+      .filter(
+        (m) =>
+          m.name &&
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent'),
+      )
+      .map((m) => String(m.name).replace(/^models\//, ''))
+      .filter((id) => /^gemini-/i.test(id) && !/(embedding|aqa|tts|image|veo|live)/i.test(id));
+
+    // Sort newest & most capable first
+    const score = (id: string) => {
+      let s = 0;
+      if (/gemini-3/i.test(id)) s += 300;
+      else if (/gemini-2\.5/i.test(id)) s += 200;
+      else if (/gemini-2\.0/i.test(id)) s += 100;
+      if (/flash/i.test(id)) s += 40;
+      if (/pro/i.test(id)) s += 30;
+      if (/lite/i.test(id)) s -= 10;
+      if (/exp|preview/i.test(id)) s -= 5;
+      return s;
+    };
+    ids.sort((a, b) => score(b) - score(a));
+    cachedLiveGeminiModels = { keyHash, ts: Date.now(), models: ids };
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
 export async function discoverModels(
   secrets: ProviderSecrets,
   cfg: AiRuntimeConfig,
@@ -280,44 +405,83 @@ export async function discoverModels(
         ? 'Google Cloud ADC'
         : '';
 
+  const liveGemini = hasGoogleAuth ? await fetchLiveGeminiModels(secrets) : [];
+  const bestFlash =
+    liveGemini.find((m) => /flash/i.test(m) && !/lite/i.test(m)) ||
+    liveGemini[0] ||
+    'gemini-3.8-flash';
+  const bestPro =
+    liveGemini.find((m) => /pro/i.test(m)) ||
+    liveGemini.find((m) => m !== bestFlash) ||
+    bestFlash;
+
   const agyBin = findCliBinary('agy');
   const hasAgyLs = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
 
   const list: AiModelDescriptor[] = [
     {
-      id: 'gemini:gemini-2.5-flash',
+      id: `orchestrator:${bestFlash}`,
+      provider: 'orchestrator',
+      model: `${bestFlash}|${bestPro}`,
+      label: `Flash Orchestrator (${bestFlash})`,
+      mention: '@orchestrator',
+      ready: hasGoogleAuth,
+      note: hasGoogleAuth
+        ? `Routes your prompts using YOUR tokens (${bestFlash} → ${bestPro})`
+        : 'Connect your own Google Account or Gemini Key',
+    },
+    {
+      id: `gemini:${bestFlash}`,
       provider: secrets.geminiApiKey ? 'gemini' : 'google-oauth',
-      model: 'gemini-2.5-flash',
-      label: 'Gemini 2.5 Flash',
+      model: bestFlash,
+      label: `Gemini Flash (${bestFlash})`,
       mention: '@gemini',
       ready: hasGoogleAuth,
       note: hasGoogleAuth ? `Ready · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
     },
-    {
-      id: 'gemini:gemini-2.5-pro',
-      provider: secrets.geminiApiKey ? 'gemini' : 'google-oauth',
-      model: 'gemini-2.5-pro',
-      label: 'Gemini 2.5 Pro',
-      mention: '@gemini-pro',
-      ready: hasGoogleAuth,
-      note: hasGoogleAuth ? `Ready · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
-    },
+    ...(bestPro !== bestFlash
+      ? [
+          {
+            id: `gemini:${bestPro}`,
+            provider: (secrets.geminiApiKey ? 'gemini' : 'google-oauth') as 'gemini' | 'google-oauth',
+            model: bestPro,
+            label: `Gemini Pro (${bestPro})`,
+            mention: '@gemini-pro',
+            ready: hasGoogleAuth,
+            note: hasGoogleAuth ? `Ready · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
+          },
+        ]
+      : []),
     {
       id: 'antigravity:agent',
       provider: 'antigravity',
-      model: agyBin || 'agy',
+      model: agyBin || bestPro,
       label: 'Google Antigravity',
       mention: '@antigravity',
       ready: Boolean(agyBin || hasAgyLs || hasGoogleAuth),
       note: agyBin
         ? `Ready · Antigravity CLI (${agyBin})`
-        : hasAgyLs
-          ? 'Ready · Antigravity Language Server'
-          : hasGoogleAuth
-            ? 'Ready · Antigravity Gemini Agent Runtime'
-            : 'Connect Google / Antigravity to enable',
+        : hasGoogleAuth
+          ? `Ready · Agent Runtime (${bestPro}) + → AGY panel handoff`
+          : 'Connect Google / Gemini Key to enable',
     },
   ];
+
+  // Add up to 4 additional live Gemini models discovered on the user's account
+  for (const extraId of liveGemini) {
+    if (extraId === bestFlash || extraId === bestPro) continue;
+    if (list.length >= 8) break;
+    const slug = extraId.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+    list.push({
+      id: `gemini:${extraId}`,
+      provider: secrets.geminiApiKey ? 'gemini' : 'google-oauth',
+      model: extraId,
+      label: `Gemini · ${extraId}`,
+      mention: `@${slug}`,
+      ready: true,
+      note: `Live on your account · ${googleAuthMode}`,
+    });
+  }
 
   // 1. Auto-discover Local Ollama models (:11434)
   const ollamaBase = (cfg.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
@@ -499,6 +663,21 @@ export type ToolInvoker = (
   toolArgs: Record<string, unknown>,
 ) => Promise<{ ok: boolean; output: string }>;
 
+export interface AiRunResult {
+  content: string;
+  thoughts: string;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    model: string;
+  };
+}
+
+function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil((text || '').length / 4));
+}
+
 export async function runRoomAi(params: {
   model: AiModelDescriptor;
   roomName: string;
@@ -512,7 +691,7 @@ export async function runRoomAi(params: {
   invokeTool: ToolInvoker;
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   vsCodeLm?: VsCodeLmBridge;
-}): Promise<{ content: string; thoughts: string }> {
+}): Promise<AiRunResult> {
   const { model, messages, secrets, cfg, catchUpMode, invokeTool, onStatus } = params;
   const thoughts: string[] = [];
   const hasFolder = Boolean(params.folderPath);
@@ -533,7 +712,38 @@ export async function runRoomAi(params: {
       .map((h) => `${h.role.toUpperCase()}: ${h.text}`)
       .join('\n')}`;
     const reply = await params.vsCodeLm.runModel(model.model, flatPrompt);
-    return { content: reply.trim() || 'Done.', thoughts: 'Executed via VS Code Language Model API' };
+    const pTok = estimateTokens(flatPrompt);
+    const cTok = estimateTokens(reply);
+    return {
+      content: reply.trim() || 'Done.',
+      thoughts: 'Executed via VS Code Language Model API',
+      usage: { promptTokens: pTok, completionTokens: cTok, totalTokens: pTok + cTok, model: model.model },
+    };
+  }
+
+  if (model.provider === 'orchestrator') {
+    const [flashModel, heavyModel] = model.model.split('|');
+    const latest = [...messages].reverse().find((m) => m.senderType === 'human');
+    const latestText = latest?.content || '';
+    const needsHeavy =
+      latestText.length > 260 ||
+      /\b(architect|refactor|debug|optimize|security|multi-file|implement|rewrite|migrate)\b/i.test(latestText);
+    const chosen = needsHeavy && heavyModel ? heavyModel : flashModel || 'gemini-3.8-flash';
+    thoughts.push(
+      `Flash Orchestrator routed task -> ${chosen} (${needsHeavy ? 'deep coding' : 'fast response'}) using your own credentials`,
+    );
+    onStatus('thinking', `Flash Orchestrator → ${chosen}...`);
+    return runGeminiLoop({
+      modelId: chosen,
+      secrets,
+      googleCloudProject: cfg.googleCloudProject,
+      systemPrompt,
+      history,
+      hasFolder,
+      invokeTool,
+      thoughts,
+      onStatus,
+    });
   }
 
   if (model.provider === 'antigravity') {
@@ -546,14 +756,21 @@ export async function runRoomAi(params: {
       onStatus('tool_call', 'Antigravity CLI executing...');
       const escaped = promptText.replace(/"/g, '\\"');
       const res = await invokeTool('run_command', { command: `"${agyBin}" "${escaped}"` });
+      const pTok = estimateTokens(promptText);
+      const cTok = estimateTokens(res.output);
       return {
         content: `\`\`\`text\n${res.output.slice(0, 6000)}\n\`\`\``,
         thoughts: 'Delegated to Antigravity CLI',
+        usage: { promptTokens: pTok, completionTokens: cTok, totalTokens: pTok + cTok, model: 'antigravity-cli' },
       };
     }
-    // Otherwise run with Antigravity's Gemini agent tool loop via Google Auth / Gemini Key!
+    const live = await fetchLiveGeminiModels(secrets);
+    const targetModel =
+      (model.model && model.model !== 'agy' && !model.model.includes('/') ? model.model : '') ||
+      live[0] ||
+      'gemini-3.8-flash';
     return runGeminiLoop({
-      modelId: 'gemini-2.5-pro',
+      modelId: targetModel,
       secrets,
       googleCloudProject: cfg.googleCloudProject,
       systemPrompt,
@@ -661,7 +878,7 @@ async function runGeminiLoop(opts: {
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
-}): Promise<{ content: string; thoughts: string }> {
+}): Promise<AiRunResult> {
   const apiKey = opts.secrets.geminiApiKey;
   const oauthToken = opts.secrets.googleAccessToken || (!apiKey ? tryReadGcloudAccessToken() : '');
   if (!apiKey && !oauthToken) {
@@ -671,12 +888,14 @@ async function runGeminiLoop(opts: {
   }
 
   const useVertex = !apiKey && Boolean(oauthToken && opts.googleCloudProject);
-  const url = apiKey
-    ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(opts.modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`
-    : useVertex
-      ? `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(opts.googleCloudProject)}/locations/global/publishers/google/models/${encodeURIComponent(opts.modelId)}:generateContent`
-      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(opts.modelId)}:generateContent`;
+  const buildUrl = (mId: string) =>
+    apiKey
+      ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mId)}:generateContent?key=${encodeURIComponent(apiKey)}`
+      : useVertex
+        ? `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(opts.googleCloudProject)}/locations/global/publishers/google/models/${encodeURIComponent(mId)}:generateContent`
+        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mId)}:generateContent`;
 
+  let activeModelId = opts.modelId;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (!apiKey && oauthToken) {
     headers.Authorization = `Bearer ${oauthToken}`;
@@ -694,10 +913,14 @@ async function runGeminiLoop(opts: {
   if (contents.length === 0) contents.push({ role: 'user', parts: [{ text: 'Hello' }] });
 
   const toolsPayload = opts.hasFolder ? [{ functionDeclarations: ROOM_TOOL_SPECS }] : undefined;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+  let triedFallback = false;
 
   for (let step = 0; step < 8; step += 1) {
-    opts.onStatus('thinking', `${opts.modelId} thinking (step ${step + 1})...`);
-    const resp = await fetch(url, {
+    opts.onStatus('thinking', `${activeModelId} thinking (step ${step + 1})...`);
+    let resp = await fetch(buildUrl(activeModelId), {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -707,25 +930,68 @@ async function runGeminiLoop(opts: {
         ...(toolsPayload ? { tools: toolsPayload } : {}),
       }),
     });
+
+    // Auto-heal 404 deprecated/unavailable model by switching to live account model!
+    if (resp.status === 404 && !triedFallback) {
+      triedFallback = true;
+      cachedLiveGeminiModels = null;
+      const live = await fetchLiveGeminiModels(opts.secrets);
+      const fallback = live.find((m) => m !== activeModelId) || 'gemini-3.8-flash';
+      opts.thoughts.push(`Auto-switched unavailable model ${activeModelId} -> ${fallback}`);
+      activeModelId = fallback;
+      resp = await fetch(buildUrl(activeModelId), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+          contents,
+          generationConfig: { temperature: 0.25 },
+          ...(toolsPayload ? { tools: toolsPayload } : {}),
+        }),
+      });
+    }
+
     if (!resp.ok) {
       const errText = await resp.text();
       throw new Error(`Gemini error (${resp.status}): ${errText.slice(0, 260)}`);
     }
     const data = (await resp.json()) as {
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
       candidates?: Array<{
         content?: { role: string; parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }> };
       }>;
     };
+    if (data.usageMetadata) {
+      const p = Number(data.usageMetadata.promptTokenCount || 0);
+      const c = Number(data.usageMetadata.candidatesTokenCount || 0);
+      const t = Number(data.usageMetadata.totalTokenCount || p + c);
+      promptTokens += p;
+      completionTokens += c;
+      totalTokens += t;
+    }
+
     const content = data.candidates?.[0]?.content;
     if (!content?.parts) {
-      return { content: 'Empty response from Gemini.', thoughts: opts.thoughts.join('\n') };
+      return {
+        content: 'Empty response from Gemini.',
+        thoughts: opts.thoughts.join('\n'),
+        usage: { promptTokens, completionTokens, totalTokens, model: activeModelId },
+      };
     }
     contents.push(content as { role: string; parts: Array<Record<string, unknown>> });
 
     const fnCalls = content.parts.filter((p) => p.functionCall);
     if (fnCalls.length === 0) {
       const text = content.parts.map((p) => p.text || '').join('').trim();
-      return { content: text || 'Done.', thoughts: opts.thoughts.join('\n') };
+      return {
+        content: text || 'Done.',
+        thoughts: opts.thoughts.join('\n'),
+        usage: { promptTokens, completionTokens, totalTokens, model: activeModelId },
+      };
     }
 
     const fnResponses: Array<Record<string, unknown>> = [];
@@ -743,7 +1009,11 @@ async function runGeminiLoop(opts: {
     contents.push({ role: 'user', parts: fnResponses });
   }
 
-  return { content: 'Completed max tool steps.', thoughts: opts.thoughts.join('\n') };
+  return {
+    content: 'Completed max tool steps.',
+    thoughts: opts.thoughts.join('\n'),
+    usage: { promptTokens, completionTokens, totalTokens, model: activeModelId },
+  };
 }
 
 async function runOllamaLoop(opts: {
@@ -755,7 +1025,7 @@ async function runOllamaLoop(opts: {
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
-}): Promise<{ content: string; thoughts: string }> {
+}): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/api/chat`;
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: opts.systemPrompt },
@@ -764,6 +1034,8 @@ async function runOllamaLoop(opts: {
   const tools = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))
     : undefined;
+  let promptTokens = 0;
+  let completionTokens = 0;
 
   for (let step = 0; step < 6; step += 1) {
     opts.onStatus('thinking', `Local ${opts.modelId} thinking...`);
@@ -776,18 +1048,31 @@ async function runOllamaLoop(opts: {
       throw new Error(`Ollama error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
     }
     const data = (await resp.json()) as {
+      prompt_eval_count?: number;
+      eval_count?: number;
       message?: {
         role: string;
         content?: string;
         tool_calls?: Array<{ function?: { name: string; arguments?: unknown } }>;
       };
     };
+    promptTokens += Number(data.prompt_eval_count || 0);
+    completionTokens += Number(data.eval_count || 0);
     const msg = data.message || { role: 'assistant', content: '' };
     messages.push(msg);
 
     const calls = msg.tool_calls || [];
     if (calls.length === 0) {
-      return { content: (msg.content || '').trim() || 'Done.', thoughts: opts.thoughts.join('\n') };
+      return {
+        content: (msg.content || '').trim() || 'Done.',
+        thoughts: opts.thoughts.join('\n'),
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          model: opts.modelId,
+        },
+      };
     }
     for (const tc of calls) {
       const name = tc.function?.name || '';
@@ -809,7 +1094,16 @@ async function runOllamaLoop(opts: {
       });
     }
   }
-  return { content: 'Completed local model steps.', thoughts: opts.thoughts.join('\n') };
+  return {
+    content: 'Completed local model steps.',
+    thoughts: opts.thoughts.join('\n'),
+    usage: {
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      model: opts.modelId,
+    },
+  };
 }
 
 async function runOpenAiCompatLoop(opts: {
@@ -822,7 +1116,7 @@ async function runOpenAiCompatLoop(opts: {
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
-}): Promise<{ content: string; thoughts: string }> {
+}): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: opts.systemPrompt },
@@ -831,6 +1125,9 @@ async function runOpenAiCompatLoop(opts: {
   const tools = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))
     : undefined;
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
 
   for (let step = 0; step < 6; step += 1) {
     opts.onStatus('thinking', `${opts.modelId} thinking...`);
@@ -850,6 +1147,7 @@ async function runOpenAiCompatLoop(opts: {
       throw new Error(`Model server error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
     }
     const data = (await resp.json()) as {
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
       choices?: Array<{
         message?: {
           role: string;
@@ -858,12 +1156,23 @@ async function runOpenAiCompatLoop(opts: {
         };
       }>;
     };
+    if (data.usage) {
+      const p = Number(data.usage.prompt_tokens || 0);
+      const c = Number(data.usage.completion_tokens || 0);
+      promptTokens += p;
+      completionTokens += c;
+      totalTokens += Number(data.usage.total_tokens || p + c);
+    }
     const msg = data.choices?.[0]?.message || { role: 'assistant', content: '' };
     messages.push(msg);
 
     const calls = msg.tool_calls || [];
     if (calls.length === 0) {
-      return { content: (msg.content || '').trim() || 'Done.', thoughts: opts.thoughts.join('\n') };
+      return {
+        content: (msg.content || '').trim() || 'Done.',
+        thoughts: opts.thoughts.join('\n'),
+        usage: { promptTokens, completionTokens, totalTokens, model: opts.modelId },
+      };
     }
     for (const tc of calls) {
       const name = tc.function?.name || '';
@@ -882,7 +1191,11 @@ async function runOpenAiCompatLoop(opts: {
       });
     }
   }
-  return { content: 'Completed steps.', thoughts: opts.thoughts.join('\n') };
+  return {
+    content: 'Completed steps.',
+    thoughts: opts.thoughts.join('\n'),
+    usage: { promptTokens, completionTokens, totalTokens, model: opts.modelId },
+  };
 }
 
 async function runClaudeLoop(opts: {
@@ -894,7 +1207,7 @@ async function runClaudeLoop(opts: {
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
-}): Promise<{ content: string; thoughts: string }> {
+}): Promise<AiRunResult> {
   const messages: Array<{ role: string; content: unknown }> = [];
   for (const h of opts.history) {
     const role = h.role === 'assistant' ? 'assistant' : 'user';
@@ -910,6 +1223,8 @@ async function runClaudeLoop(opts: {
   const tools = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters }))
     : undefined;
+  let promptTokens = 0;
+  let completionTokens = 0;
 
   for (let step = 0; step < 6; step += 1) {
     opts.onStatus('thinking', `Claude thinking...`);
@@ -932,8 +1247,13 @@ async function runClaudeLoop(opts: {
       throw new Error(`Anthropic error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
     }
     const data = (await resp.json()) as {
+      usage?: { input_tokens?: number; output_tokens?: number };
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
     };
+    if (data.usage) {
+      promptTokens += Number(data.usage.input_tokens || 0);
+      completionTokens += Number(data.usage.output_tokens || 0);
+    }
     const blocks = data.content || [];
     messages.push({ role: 'assistant', content: blocks });
     const toolUses = blocks.filter((b) => b.type === 'tool_use');
@@ -943,7 +1263,16 @@ async function runClaudeLoop(opts: {
         .map((b) => b.text || '')
         .join('\n')
         .trim();
-      return { content: text || 'Done.', thoughts: opts.thoughts.join('\n') };
+      return {
+        content: text || 'Done.',
+        thoughts: opts.thoughts.join('\n'),
+        usage: {
+          promptTokens,
+          completionTokens,
+          totalTokens: promptTokens + completionTokens,
+          model: opts.modelId,
+        },
+      };
     }
     const results: Array<Record<string, unknown>> = [];
     for (const tu of toolUses) {
@@ -956,5 +1285,14 @@ async function runClaudeLoop(opts: {
     }
     messages.push({ role: 'user', content: results });
   }
-  return { content: 'Completed steps.', thoughts: opts.thoughts.join('\n') };
+  return {
+    content: 'Completed steps.',
+    thoughts: opts.thoughts.join('\n'),
+    usage: {
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      model: opts.modelId,
+    },
+  };
 }
