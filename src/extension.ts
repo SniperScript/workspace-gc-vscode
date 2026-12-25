@@ -10,6 +10,7 @@ import {
   probeAgyStatus,
 } from './agyBridge';
 import {
+  clearModelDiscoveryCache,
   discoverModels,
   ROOM_TOOL_SPECS,
   runGooglePkceSignIn,
@@ -78,6 +79,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   let cachedSecrets: ProviderSecrets | null = null;
   const invalidateSecretsCache = () => {
     cachedSecrets = null;
+    clearModelDiscoveryCache();
   };
   const readSecrets = async (): Promise<ProviderSecrets> => {
     if (cachedSecrets) return cachedSecrets;
@@ -816,9 +818,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   let agyPollTimer: NodeJS.Timeout | null = null;
   const runSetupAntigravityCli = async () => {
-    const term = vscode.window.createTerminal({ name: 'Antigravity CLI Setup' });
-    term.show(true);
-    term.sendText(getAgyInstallCommand());
+    const term = vscode.window.createTerminal({
+      name: 'Antigravity CLI Setup',
+      ...(process.platform === 'win32'
+        ? { shellPath: 'powershell.exe', shellArgs: ['-NoLogo', '-ExecutionPolicy', 'Bypass'] }
+        : {}),
+    });
+    term.show(false);
+    term.sendText(getAgyInstallCommand(), true);
     vscode.window.showInformationMessage(
       'Follow the sign-in prompt in the Antigravity CLI Setup terminal — Neon, Carbon & live quota % will appear automatically once signed in.',
     );
@@ -1758,15 +1765,33 @@ async function handleGoogleSignIn(
 ): Promise<void> {
   const cfg = readAiConfig();
   if (!cfg.googleOAuthClientId) {
-    const choice = await vscode.window.showInformationMessage(
-      'To use Google models with your Google Account: click "Open Google AI Studio" for an instant key, or set a Desktop OAuth Client ID for browser OAuth.',
-      'Open Google AI Studio (Instant)',
-      'Set OAuth Client ID',
+    const pick = await vscode.window.showQuickPick(
+      [
+        {
+          label: '$(sparkle) Sign in with Google via Antigravity CLI (Recommended)',
+          description: 'Opens Google Sign-In in your browser & unlocks Neon, Carbon, Quota %',
+          id: 'agy',
+        },
+        {
+          label: '$(key) Open Google AI Studio (Instant Free Gemini API Key)',
+          description: 'Opens aistudio.google.com in your browser and stores key in OS Keyring',
+          id: 'aistudio',
+        },
+        {
+          label: '$(settings-gear) Configure Custom Google OAuth Client ID',
+          description: 'Set workspaceGc.googleOAuthClientId in VS Code Settings',
+          id: 'oauth-id',
+        },
+      ],
+      { title: 'Sign in with Google' },
     );
-    if (choice === 'Open Google AI Studio (Instant)') {
+    if (!pick) return;
+    if (pick.id === 'agy') {
+      await vscode.commands.executeCommand('workspaceGc.setupAntigravityCli');
+    } else if (pick.id === 'aistudio') {
       await vscode.env.openExternal(vscode.Uri.parse('https://aistudio.google.com/app/api-keys'));
       await promptAndStoreApiKey(context, 'gemini');
-    } else if (choice === 'Set OAuth Client ID') {
+    } else if (pick.id === 'oauth-id') {
       await vscode.commands.executeCommand(
         'workbench.action.openSettings',
         'workspaceGc.googleOAuthClientId',

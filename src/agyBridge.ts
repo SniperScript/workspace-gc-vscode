@@ -73,10 +73,17 @@ export function findAgyBinary(): string | null {
 }
 
 export function getAgyInstallCommand(): string {
+  const existing = findAgyBinary();
   if (process.platform === 'win32') {
-    return 'powershell -NoExit -Command "irm https://antigravity.google/cli/install.ps1 | iex; & \\"$env:LOCALAPPDATA\\agy\\bin\\agy.exe\\" login"';
+    if (existing) {
+      return `& '${existing.replace(/'/g, "''")}' login`;
+    }
+    return `$p = Join-Path $env:TEMP 'install-agy.ps1'; Invoke-WebRequest -Uri 'https://antigravity.google/cli/install.ps1' -OutFile $p -UseBasicParsing; & $p; $b = @("$env:LOCALAPPDATA\\agy\\bin\\agy.exe", "$env:USERPROFILE\\.local\\bin\\agy.exe", "$env:USERPROFILE\\.gemini\\antigravity\\bin\\agy.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $b) { $b = (Get-Command agy -ErrorAction SilentlyContinue).Source }; if ($b) { & $b login } else { Write-Host 'agy.exe not found after install' -ForegroundColor Red }`;
   }
-  return 'curl -fsSL https://antigravity.google/cli/install.sh | bash && "$HOME/.local/bin/agy" login';
+  if (existing) {
+    return `"${existing}" login`;
+  }
+  return 'curl -fsSL https://antigravity.google/cli/install.sh | bash && (command -v agy >/dev/null 2>&1 && agy login || "$HOME/.local/bin/agy" login)';
 }
 
 function clampPct(n: number): number {

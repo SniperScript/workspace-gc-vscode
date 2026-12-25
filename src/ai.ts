@@ -178,16 +178,27 @@ export function findCliBinary(name: string): string | null {
   }
 }
 
-export function tryReadGcloudAccessToken(): string {
+let cachedGcloudToken: { ts: number; token: string } | null = null;
+
+export function tryReadGcloudAccessToken(force = false): string {
+  if (!force && cachedGcloudToken && Date.now() - cachedGcloudToken.ts < 300_000) {
+    return cachedGcloudToken.token;
+  }
   try {
     const gcloud = findCliBinary('gcloud');
-    if (!gcloud) return '';
-    return execFileSync(gcloud, ['auth', 'application-default', 'print-access-token'], {
+    if (!gcloud) {
+      cachedGcloudToken = { ts: Date.now(), token: '' };
+      return '';
+    }
+    const token = execFileSync(gcloud, ['auth', 'application-default', 'print-access-token'], {
       encoding: 'utf8',
-      timeout: 3500,
+      timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
+    cachedGcloudToken = { ts: Date.now(), token };
+    return token;
   } catch {
+    cachedGcloudToken = { ts: Date.now(), token: '' };
     return '';
   }
 }
@@ -284,7 +295,6 @@ export async function runGooglePkceSignIn(
         'email',
         'profile',
         'https://www.googleapis.com/auth/cloud-platform',
-        'https://www.googleapis.com/auth/generative-language.retriever',
       ].join(' ');
 
       const authUrl =
@@ -329,6 +339,13 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 1100): Promise<T
 }
 
 let cachedLiveGeminiModels: { keyHash: string; ts: number; models: string[] } | null = null;
+let cachedDiscoveredModels: { fp: string; ts: number; models: AiModelDescriptor[] } | null = null;
+
+export function clearModelDiscoveryCache(): void {
+  cachedDiscoveredModels = null;
+  cachedLiveGeminiModels = null;
+  cachedGcloudToken = null;
+}
 
 async function fetchLiveGeminiModels(secrets: ProviderSecrets): Promise<string[]> {
   const apiKey = secrets.geminiApiKey;
@@ -402,7 +419,29 @@ export async function discoverModels(
   vsCodeLm?: VsCodeLmBridge,
   forceRefresh = false,
 ): Promise<AiModelDescriptor[]> {
-  const gcloudToken = !secrets.googleAccessToken ? tryReadGcloudAccessToken() : '';
+  const fp = crypto
+    .createHash('sha1')
+    .update(
+      JSON.stringify({
+        g: Boolean(secrets.geminiApiKey),
+        go: Boolean(secrets.googleAccessToken),
+        c: Boolean(secrets.chatgptApiKey),
+        cl: Boolean(secrets.claudeApiKey),
+        d: Boolean(secrets.deepseekApiKey),
+        la: cfg.localAiUrl,
+        ol: cfg.ollamaUrl,
+        lm: cfg.lmStudioUrl,
+        cu: cfg.customOpenAiUrl,
+        cm: cfg.customOpenAiModel,
+      }),
+    )
+    .digest('hex');
+
+  if (!forceRefresh && cachedDiscoveredModels && cachedDiscoveredModels.fp === fp && Date.now() - cachedDiscoveredModels.ts < 45_000) {
+    return cachedDiscoveredModels.models;
+  }
+
+  const gcloudToken = !secrets.geminiApiKey && !secrets.googleAccessToken ? tryReadGcloudAccessToken(forceRefresh) : '';
   const hasGoogleAuth = Boolean(secrets.geminiApiKey || secrets.googleAccessToken || gcloudToken);
   const googleAuthMode = secrets.geminiApiKey
     ? 'Google AI Studio Key'
@@ -412,9 +451,25 @@ export async function discoverModels(
         ? 'Google Cloud ADC'
         : '';
 
-  const [agyCliModels, liveGemini] = await Promise.all([
+  const localOpenAiCandidates = Array.from(
+    new Set([
+      (cfg.localAiUrl || 'http://127.0.0.1:8080/v1').replace(/\/$/, ''),
+      (cfg.lmStudioUrl || 'http://127.0.0.1:1234/v1').replace(/\/$/, ''),
+    ].filter(Boolean)),
+  );
+  const ollamaBase = (cfg.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
+
+  const [agyCliModels, liveGemini, localOpenAiResults, ollamaTags, vscModels] = await Promise.all([
     discoverAgyCliModels(forceRefresh),
     hasGoogleAuth ? fetchLiveGeminiModels(secrets) : Promise.resolve([]),
+    Promise.all(
+      localOpenAiCandidates.map(async (base) => ({
+        base,
+        res: await fetchJsonWithTimeout<{ data?: Array<{ id: string }> }>(`${base}/models`, 450),
+      })),
+    ),
+    fetchJsonWithTimeout<{ models?: Array<{ name: string }> }>(`${ollamaBase}/api/tags`, 450),
+    vsCodeLm ? vsCodeLm.listModels().catch(() => [] as AiModelDescriptor[]) : Promise.resolve([] as AiModelDescriptor[]),
   ]);
 
   const bestFlash =
@@ -432,19 +487,9 @@ export async function discoverModels(
   const agyAuthed = agyCliModels.some((m) => m.ready);
 
   const localPriorityList: AiModelDescriptor[] = [];
-  const seenLocalBases = new Set<string>();
 
   // PRIORITY #1: Local GPU Coding AI (llama-server :8080, LM Studio :1234, Ollama :11434) — Unlimited, Zero-Latency, Shared!
-  const localOpenAiCandidates = Array.from(
-    new Set([
-      (cfg.localAiUrl || 'http://127.0.0.1:8080/v1').replace(/\/$/, ''),
-      (cfg.lmStudioUrl || 'http://127.0.0.1:1234/v1').replace(/\/$/, ''),
-    ].filter(Boolean)),
-  );
-  for (const base of localOpenAiCandidates) {
-    if (seenLocalBases.has(base)) continue;
-    seenLocalBases.add(base);
-    const res = await fetchJsonWithTimeout<{ data?: Array<{ id: string }> }>(`${base}/models`, 850);
+  for (const { base, res } of localOpenAiResults) {
     if (res?.data?.length) {
       for (const m of res.data.slice(0, 6)) {
         const rawShort = m.id.split('/').pop() || 'local-coder';
@@ -463,10 +508,6 @@ export async function discoverModels(
     }
   }
 
-  const ollamaBase = (cfg.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
-  const ollamaTags = await fetchJsonWithTimeout<{ models?: Array<{ name: string }> }>(
-    `${ollamaBase}/api/tags`,
-  );
   if (ollamaTags?.models) {
     for (const m of ollamaTags.models) {
       const slug = m.name.split(':')[0].replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
@@ -566,13 +607,8 @@ export async function discoverModels(
   }
 
   // VS Code Built-in Language Models (`vscode.lm`)
-  if (vsCodeLm) {
-    try {
-      const vscModels = await vsCodeLm.listModels();
-      list.push(...vscModels);
-    } catch {
-      // ignore if vscode.lm unavailable
-    }
+  if (vscModels.length > 0) {
+    list.push(...vscModels);
   }
 
   // 5. Optional Cloud API keys if user configured them
@@ -610,6 +646,7 @@ export async function discoverModels(
     });
   }
 
+  cachedDiscoveredModels = { fp, ts: Date.now(), models: list };
   return list;
 }
 

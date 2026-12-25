@@ -1648,7 +1648,7 @@ export function buildChatWebviewHtml(): string {
                   : (m.ready
                     ? '<button class="btn-primary" data-add-ai="' + esc(m.id) + '"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Adding...' : '+ Add') + '</button>'
                     : (m.provider === 'agy-cli'
-                      ? '<button class="btn-primary" id="doSetupAgyInline">Sign In</button>'
+                      ? '<button class="btn-primary" data-setup-agy="1">Sign In</button>'
                       : '<button class="btn-sec" data-key-provider="' + esc(m.provider) + '">Connect</button>')))
                 : '<span class="muted">' + (m.ready ? 'Ready for your @mentions' : 'Not configured') + '</span>')
               + '</div>';
@@ -1837,17 +1837,7 @@ export function buildChatWebviewHtml(): string {
           + '</div></div>';
       }
 
-      const activeStreamList = Object.values(liveStreams).filter(
-        (ls) => ls && ls.roomKey === state.activeRoomKey && (ls.channelId || 'general') === chId,
-      );
-      for (const ls of activeStreamList) {
-        html += '<div class="msg-row ai">'
-          + '<div class="avatar" style="background:var(--gc-accent)">✦</div>'
-          + '<div class="msg-col"><div class="bubble">'
-          + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(ls.senderName || 'AI') + '</span><span class="pulse-dot"></span></div>'
-          + '<div class="msg-body">' + renderMarkdown(ls.text || 'Thinking...') + '</div>'
-          + '</div></div></div>';
-      }
+      html += '<div id="liveStreamHost">' + renderLiveStreamsHtml(chId) + '</div>';
 
       for (const a of pendingApprovals) {
         const isForMe = a.targetUserId === state.myUserId;
@@ -1868,7 +1858,62 @@ export function buildChatWebviewHtml(): string {
       return html;
     }
 
+    function renderLiveStreamsHtml(chId) {
+      const activeStreamList = Object.values(liveStreams).filter(
+        (ls) => ls && ls.roomKey === state.activeRoomKey && (ls.channelId || 'general') === chId,
+      );
+      let out = '';
+      for (const ls of activeStreamList) {
+        out += '<div class="msg-row ai">'
+          + '<div class="avatar" style="background:var(--gc-accent)">✦</div>'
+          + '<div class="msg-col"><div class="bubble">'
+          + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(ls.senderName || 'AI') + '</span><span class="pulse-dot"></span></div>'
+          + '<div class="msg-body">' + renderMarkdown(ls.text || 'Thinking...') + '</div>'
+          + '</div></div></div>';
+      }
+      return out;
+    }
+
+    function renderStatusLineHtml() {
+      const bundle = state.bundle;
+      const st = (bundle && bundle.status) || { state: 'idle', detail: '' };
+      const typingNames = Object.values(typingPeers).map((t) => t.name);
+      const statusMsg = typingNames.length
+        ? typingNames.join(', ') + (typingNames.length === 1 ? ' is typing...' : ' are typing...')
+        : (st.state !== 'idle' && st.detail ? st.detail : '');
+      return statusMsg
+        ? '<div class="status-line"><span><span class="pulse-dot"></span> ' + esc(statusMsg) + '</span></div>'
+        : '';
+    }
+
+    function updateStatusLineOnly() {
+      const host = document.getElementById('statusLineHost');
+      if (host) host.innerHTML = renderStatusLineHtml();
+    }
+
+    function updateLiveStreamOnly() {
+      const host = document.getElementById('liveStreamHost');
+      if (!host) return;
+      const chId = state.activeChannelId || 'general';
+      const stream = document.getElementById('stream');
+      const nearBottom = !stream || (stream.scrollHeight - stream.scrollTop - stream.clientHeight < 90);
+      host.innerHTML = renderLiveStreamsHtml(chId);
+      if (stream && nearBottom) stream.scrollTop = stream.scrollHeight;
+    }
+
     function render() {
+      const activeEl = document.activeElement;
+      const activeId = activeEl && activeEl.id ? activeEl.id : '';
+      const isTextInput = activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT');
+      const savedSelStart = isTextInput && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+      const savedSelEnd = isTextInput && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+      const savedInputVal = isTextInput && activeId && activeId !== 'msgInput' ? activeEl.value : null;
+      const prevMsgInput = document.getElementById('msgInput');
+      if (prevMsgInput) draftText = prevMsgInput.value;
+      const prevStream = document.getElementById('stream');
+      const prevScrollTop = prevStream ? prevStream.scrollTop : 0;
+      const wasNearBottom = !prevStream || (prevStream.scrollHeight - prevStream.scrollTop - prevStream.clientHeight < 90);
+
       const root = document.getElementById('root');
       const bundle = state.bundle;
       const room = bundle ? bundle.room : null;
@@ -1877,7 +1922,6 @@ export function buildChatWebviewHtml(): string {
       const pinnedMsgs = bundle && state.activeChannelId !== 'solo'
         ? (bundle.messages || []).filter((m) => m.pinned && (m.channelId || 'general') === state.activeChannelId)
         : [];
-      const typingNames = Object.values(typingPeers).map((t) => t.name);
 
       let html = '';
 
@@ -1954,14 +1998,10 @@ export function buildChatWebviewHtml(): string {
 
       // Floating Curvy Composer
       if (room) {
-        const st = bundle.status || { state: 'idle', detail: '' };
-        const statusMsg = typingNames.length
-          ? typingNames.join(', ') + (typingNames.length === 1 ? ' is typing...' : ' are typing...')
-          : (st.state !== 'idle' && st.detail ? st.detail : '');
         const aiChips = (room.aiModels || []).slice(0, 5);
 
         html += '<div class="composer-wrap">'
-          + (statusMsg ? '<div class="status-line"><span><span class="pulse-dot"></span> ' + esc(statusMsg) + '</span></div>' : '')
+          + '<div id="statusLineHost">' + renderStatusLineHtml() + '</div>'
           + (replyTo
             ? '<div class="reply-banner"><span>Replying to <strong>' + esc(replyTo.senderName) + '</strong>: ' + esc(replyTo.content.slice(0, 60)) + '</span><button class="tbtn" id="clearReply">✕</button></div>'
             : '')
@@ -1994,8 +2034,23 @@ export function buildChatWebviewHtml(): string {
 
       root.innerHTML = html;
       bindEvents();
+      const nextMsgInput = document.getElementById('msgInput');
+      if (nextMsgInput && draftText) {
+        nextMsgInput.style.height = 'auto';
+        nextMsgInput.style.height = Math.min(160, nextMsgInput.scrollHeight) + 'px';
+      }
+      if (activeId) {
+        const restored = document.getElementById(activeId);
+        if (restored) {
+          if (savedInputVal !== null && 'value' in restored) restored.value = savedInputVal;
+          restored.focus();
+          if (savedSelStart !== null && typeof restored.setSelectionRange === 'function') {
+            try { restored.setSelectionRange(savedSelStart, savedSelEnd !== null ? savedSelEnd : savedSelStart); } catch {}
+          }
+        }
+      }
       const stream = document.getElementById('stream');
-      if (stream) stream.scrollTop = stream.scrollHeight;
+      if (stream) stream.scrollTop = wasNearBottom ? stream.scrollHeight : prevScrollTop;
     }
 
     function updateAutocomplete(textarea) {
@@ -2252,8 +2307,9 @@ export function buildChatWebviewHtml(): string {
       const doSetupAgy = document.getElementById('doSetupAgy');
       if (doSetupAgy) doSetupAgy.addEventListener('click', () => vscode.postMessage({ type: 'installOrLoginAgy' }));
 
-      const doSetupAgyInline = document.getElementById('doSetupAgyInline');
-      if (doSetupAgyInline) doSetupAgyInline.addEventListener('click', () => vscode.postMessage({ type: 'installOrLoginAgy' }));
+      document.querySelectorAll('[data-setup-agy]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({ type: 'installOrLoginAgy' }));
+      });
 
       const doViewUsageFromModels = document.getElementById('doViewUsageFromModels');
       if (doViewUsageFromModels) {
@@ -2640,7 +2696,7 @@ export function buildChatWebviewHtml(): string {
         const sid = p.streamId || 'default';
         if (p.done) delete liveStreams[sid];
         else liveStreams[sid] = p;
-        render();
+        updateLiveStreamOnly();
       } else if (msg.type === 'typing') {
         const p = msg.payload || {};
         if (p.userId && p.userId !== state.myUserId && (p.channelId || 'general') === (state.activeChannelId || 'general')) {
@@ -2648,12 +2704,12 @@ export function buildChatWebviewHtml(): string {
           if (p.isTyping) {
             typingPeers[p.userId] = {
               name: p.userName || 'Teammate',
-              timer: setTimeout(() => { delete typingPeers[p.userId]; render(); }, 3500),
+              timer: setTimeout(() => { delete typingPeers[p.userId]; updateStatusLineOnly(); }, 3500),
             };
           } else {
             delete typingPeers[p.userId];
           }
-          render();
+          updateStatusLineOnly();
         }
       } else if (msg.type === 'appendDraft') {
         draftText = (draftText ? draftText + '\\n' : '') + String(msg.text || '');
