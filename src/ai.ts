@@ -16,6 +16,7 @@ import type {
 export interface AiRuntimeConfig {
   ollamaUrl: string;
   lmStudioUrl: string;
+  localAiUrl?: string;
   customOpenAiUrl: string;
   customOpenAiModel: string;
   googleCloudProject: string;
@@ -430,9 +431,76 @@ export async function discoverModels(
   const agyBin = findAgyBinary();
   const agyAuthed = agyCliModels.some((m) => m.ready);
 
+  const localPriorityList: AiModelDescriptor[] = [];
+  const seenLocalBases = new Set<string>();
+
+  // PRIORITY #1: Local GPU Coding AI (llama-server :8080, LM Studio :1234, Ollama :11434) — Unlimited, Zero-Latency, Shared!
+  const localOpenAiCandidates = Array.from(
+    new Set([
+      (cfg.localAiUrl || 'http://127.0.0.1:8080/v1').replace(/\/$/, ''),
+      (cfg.lmStudioUrl || 'http://127.0.0.1:1234/v1').replace(/\/$/, ''),
+    ].filter(Boolean)),
+  );
+  for (const base of localOpenAiCandidates) {
+    if (seenLocalBases.has(base)) continue;
+    seenLocalBases.add(base);
+    const res = await fetchJsonWithTimeout<{ data?: Array<{ id: string }> }>(`${base}/models`, 850);
+    if (res?.data?.length) {
+      for (const m of res.data.slice(0, 6)) {
+        const rawShort = m.id.split('/').pop() || 'local-coder';
+        const cleanSlug = rawShort.replace(/\.gguf$/i, '').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+        const isPrimary = base.includes(':8080') || /coder|local-coder/i.test(cleanSlug);
+        localPriorityList.push({
+          id: `local-openai:${base}|${m.id}`,
+          provider: 'local-openai',
+          model: `${base}|${m.id}`,
+          label: isPrimary ? `⚡ Local GPU · ${rawShort.replace(/\.gguf$/i, '')}` : `Local LM · ${rawShort}`,
+          mention: isPrimary ? '@local-coder' : `@${cleanSlug}`,
+          ready: true,
+          note: `Priority Local GPU · Full Perms · Shared with Teammates (${base})`,
+        });
+      }
+    }
+  }
+
+  const ollamaBase = (cfg.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
+  const ollamaTags = await fetchJsonWithTimeout<{ models?: Array<{ name: string }> }>(
+    `${ollamaBase}/api/tags`,
+  );
+  if (ollamaTags?.models) {
+    for (const m of ollamaTags.models) {
+      const slug = m.name.split(':')[0].replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+      localPriorityList.push({
+        id: `ollama:${m.name}`,
+        provider: 'ollama',
+        model: m.name,
+        label: `⚡ Local Ollama · ${m.name}`,
+        mention: `@${slug}`,
+        ready: true,
+        note: `Priority Local GPU · Shared with Teammates (${ollamaBase})`,
+      });
+    }
+  }
+
+  if (cfg.customOpenAiUrl && cfg.customOpenAiModel) {
+    const base = cfg.customOpenAiUrl.replace(/\/$/, '');
+    localPriorityList.push({
+      id: `local-openai:${base}|${cfg.customOpenAiModel}`,
+      provider: 'local-openai',
+      model: `${base}|${cfg.customOpenAiModel}`,
+      label: `⚡ Local · ${cfg.customOpenAiModel}`,
+      mention: '@local',
+      ready: true,
+      note: `Priority Local/Custom Server (${base})`,
+    });
+  }
+
   const list: AiModelDescriptor[] = [
-    // Official Google Antigravity CLI models (Neon, Carbon, Helium, Hydrogen, Orchestrator)
+    // PRIORITY #1: Host Local Coding AI (always highest authority ahead of shared free Gemini!)
+    ...localPriorityList,
+    // PRIORITY #2: Official Google Antigravity CLI models (Neon, Carbon, Helium, Hydrogen, Orchestrator)
     ...agyCliModels,
+    // PRIORITY #3: Cloud Gemini API models (kept as optional fallback/companion)
     {
       id: `orchestrator:${bestFlash}`,
       provider: 'orchestrator',
@@ -441,7 +509,7 @@ export async function discoverModels(
       mention: '@orchestrator',
       ready: hasGoogleAuth,
       note: hasGoogleAuth
-        ? `Fast streaming + 429 auto-fallback (${bestFlash} → ${bestPro})`
+        ? `Cloud streaming + 429 auto-fallback (${bestFlash} → ${bestPro})`
         : 'Connect your own Google Account or Gemini Key',
     },
     {
@@ -451,7 +519,7 @@ export async function discoverModels(
       label: `Gemini Flash (${bestFlash})`,
       mention: '@gemini',
       ready: hasGoogleAuth,
-      note: hasGoogleAuth ? `Ready · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
+      note: hasGoogleAuth ? `Cloud · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
     },
     ...(bestPro !== bestFlash
       ? [
@@ -462,7 +530,7 @@ export async function discoverModels(
             label: `Gemini Pro (${bestPro})`,
             mention: '@gemini-pro',
             ready: hasGoogleAuth,
-            note: hasGoogleAuth ? `Ready · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
+            note: hasGoogleAuth ? `Cloud · ${googleAuthMode}` : 'Connect Google Account or Gemini Key',
           },
         ]
       : []),
@@ -484,7 +552,7 @@ export async function discoverModels(
   // Add up to 4 additional live Gemini models discovered on the user's account
   for (const extraId of liveGemini) {
     if (extraId === bestFlash || extraId === bestPro) continue;
-    if (list.length >= 12) break;
+    if (list.length >= 16) break;
     const slug = extraId.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
     list.push({
       id: `gemini:${extraId}`,
@@ -493,68 +561,11 @@ export async function discoverModels(
       label: `Gemini · ${extraId}`,
       mention: `@${slug}`,
       ready: true,
-      note: `Live on your account · ${googleAuthMode}`,
+      note: `Cloud · ${googleAuthMode}`,
     });
   }
 
-  // 1. Auto-discover Local Ollama models (:11434)
-  const ollamaBase = (cfg.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
-  const ollamaTags = await fetchJsonWithTimeout<{ models?: Array<{ name: string }> }>(
-    `${ollamaBase}/api/tags`,
-  );
-  if (ollamaTags?.models) {
-    for (const m of ollamaTags.models) {
-      const slug = m.name.split(':')[0].replace(/[^a-zA-Z0-9_-]/g, '-');
-      list.push({
-        id: `ollama:${m.name}`,
-        provider: 'ollama',
-        model: m.name,
-        label: `Local · ${m.name}`,
-        mention: `@${slug}`,
-        ready: true,
-        note: `Ollama (${ollamaBase})`,
-      });
-    }
-  }
-
-  // 2. Auto-discover Local LM Studio / llama.cpp / vLLM servers (:1234, :8080)
-  const localOpenAiEndpoints = [
-    (cfg.lmStudioUrl || 'http://127.0.0.1:1234/v1').replace(/\/$/, ''),
-    'http://127.0.0.1:8080/v1',
-  ];
-  for (const base of localOpenAiEndpoints) {
-    const res = await fetchJsonWithTimeout<{ data?: Array<{ id: string }> }>(`${base}/models`, 850);
-    if (res?.data?.length) {
-      for (const m of res.data.slice(0, 8)) {
-        const cleanSlug = m.id.split('/').pop()?.replace(/[^a-zA-Z0-9_-]/g, '-') || 'local-lm';
-        list.push({
-          id: `local-openai:${base}|${m.id}`,
-          provider: 'local-openai',
-          model: `${base}|${m.id}`,
-          label: `Local LM · ${m.id}`,
-          mention: `@${cleanSlug}`,
-          ready: true,
-          note: `Local Server (${base})`,
-        });
-      }
-    }
-  }
-
-  // 3. Custom OpenAI-compatible endpoint (OpenRouter, Groq, vLLM, etc.)
-  if (cfg.customOpenAiUrl && cfg.customOpenAiModel) {
-    const base = cfg.customOpenAiUrl.replace(/\/$/, '');
-    list.push({
-      id: `local-openai:${base}|${cfg.customOpenAiModel}`,
-      provider: 'local-openai',
-      model: `${base}|${cfg.customOpenAiModel}`,
-      label: `Custom · ${cfg.customOpenAiModel}`,
-      mention: '@local',
-      ready: true,
-      note: `Custom (${base})`,
-    });
-  }
-
-  // 4. VS Code Built-in Language Models (`vscode.lm`)
+  // VS Code Built-in Language Models (`vscode.lm`)
   if (vsCodeLm) {
     try {
       const vscModels = await vsCodeLm.listModels();
@@ -659,8 +670,18 @@ interface ConversationTurn {
   attachments?: ChatAttachment[];
 }
 
-function buildTurns(messages: ChatMessage[], catchUpMode: boolean): ConversationTurn[] {
-  const relevant = messages.filter((m) => m.senderType !== 'system');
+function buildTurns(
+  messages: ChatMessage[],
+  catchUpMode: boolean,
+  triggerMessageId?: string,
+): ConversationTurn[] {
+  let relevant = messages.filter((m) => m.senderType !== 'system');
+  if (triggerMessageId) {
+    const trigIdx = relevant.findIndex((m) => m.id === triggerMessageId);
+    if (trigIdx >= 0) {
+      relevant = relevant.slice(0, trigIdx + 1);
+    }
+  }
   const turns: ConversationTurn[] = relevant.map((m, idx) => {
     const isLast = idx === relevant.length - 1;
     if (m.senderType === 'ai') {
@@ -713,12 +734,13 @@ export async function runRoomAi(params: {
   secrets: ProviderSecrets;
   cfg: AiRuntimeConfig;
   catchUpMode: boolean;
+  triggerMessageId?: string;
   invokeTool: ToolInvoker;
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   onStreamDelta?: (delta: string, fullText: string) => void;
   vsCodeLm?: VsCodeLmBridge;
 }): Promise<AiRunResult> {
-  const { model, messages, secrets, cfg, catchUpMode, invokeTool, onStatus, onStreamDelta } = params;
+  const { model, messages, secrets, cfg, catchUpMode, triggerMessageId, invokeTool, onStatus, onStreamDelta } = params;
   const thoughts: string[] = [];
   const hasFolder = Boolean(params.folderPath);
   const systemPrompt = buildSystemPrompt(
@@ -730,7 +752,7 @@ export async function runRoomAi(params: {
     messages,
     catchUpMode,
   );
-  const history = buildTurns(messages, catchUpMode);
+  const history = buildTurns(messages, catchUpMode, triggerMessageId);
 
   if (model.provider === 'vscode-lm' && params.vsCodeLm) {
     onStatus('thinking', `${model.label} thinking...`);
@@ -877,6 +899,7 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
@@ -892,6 +915,7 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
@@ -906,6 +930,7 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
@@ -920,6 +945,7 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
@@ -1214,6 +1240,7 @@ async function runOllamaLoop(opts: {
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
+  onStreamDelta?: (delta: string, fullText: string) => void;
 }): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/api/chat`;
   const messages: Array<Record<string, unknown>> = [
@@ -1226,8 +1253,8 @@ async function runOllamaLoop(opts: {
   let promptTokens = 0;
   let completionTokens = 0;
 
-  for (let step = 0; step < 6; step += 1) {
-    opts.onStatus('thinking', `Local ${opts.modelId} thinking...`);
+  for (let step = 0; step < 8; step += 1) {
+    opts.onStatus('thinking', `Local ${opts.modelId} streaming...`);
     const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1248,6 +1275,7 @@ async function runOllamaLoop(opts: {
     promptTokens += Number(data.prompt_eval_count || 0);
     completionTokens += Number(data.eval_count || 0);
     const msg = data.message || { role: 'assistant', content: '' };
+    if (msg.content) opts.onStreamDelta?.(msg.content, msg.content);
     messages.push(msg);
 
     const calls = msg.tool_calls || [];
@@ -1295,7 +1323,7 @@ async function runOllamaLoop(opts: {
   };
 }
 
-async function runOpenAiCompatLoop(opts: {
+export async function runOpenAiCompatLoop(opts: {
   baseUrl: string;
   apiKey: string;
   modelId: string;
@@ -1305,6 +1333,7 @@ async function runOpenAiCompatLoop(opts: {
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
+  onStreamDelta?: (delta: string, fullText: string) => void;
 }): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const messages: Array<Record<string, unknown>> = [
@@ -1333,8 +1362,8 @@ async function runOpenAiCompatLoop(opts: {
   let completionTokens = 0;
   let totalTokens = 0;
 
-  for (let step = 0; step < 6; step += 1) {
-    opts.onStatus('thinking', `${opts.modelId} thinking...`);
+  for (let step = 0; step < 8; step += 1) {
+    opts.onStatus('thinking', `${opts.modelId} streaming (step ${step + 1})...`);
     const resp = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -1344,45 +1373,143 @@ async function runOpenAiCompatLoop(opts: {
       body: JSON.stringify({
         model: opts.modelId,
         messages,
-        ...(tools ? { tools } : {}),
+        temperature: 0.2,
+        stream: Boolean(opts.onStreamDelta),
+        ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
+        ...(tools ? { tools, tool_choice: 'auto' } : {}),
       }),
     });
     if (!resp.ok) {
       throw new Error(`Model server error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
     }
-    const data = (await resp.json()) as {
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-      choices?: Array<{
-        message?: {
-          role: string;
-          content?: string;
-          tool_calls?: Array<{ id: string; function?: { name: string; arguments?: string } }>;
-        };
-      }>;
-    };
-    if (data.usage) {
-      const p = Number(data.usage.prompt_tokens || 0);
-      const c = Number(data.usage.completion_tokens || 0);
-      promptTokens += p;
-      completionTokens += c;
-      totalTokens += Number(data.usage.total_tokens || p + c);
-    }
-    const msg = data.choices?.[0]?.message || { role: 'assistant', content: '' };
-    messages.push(msg);
 
-    const calls = msg.tool_calls || [];
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    let msgContent = '';
+    const calls: Array<{ id: string; function: { name: string; arguments: string } }> = [];
+
+    if (contentType.includes('text/event-stream') && resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      const tcMap = new Map<number, { id: string; name: string; arguments: string }>();
+
+      const handleLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === '[DONE]') return;
+        try {
+          const chunk = JSON.parse(jsonStr) as {
+            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+            choices?: Array<{
+              delta?: {
+                content?: string;
+                tool_calls?: Array<{
+                  index?: number;
+                  id?: string;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+          };
+          if (chunk.usage) {
+            const p = Number(chunk.usage.prompt_tokens || 0);
+            const c = Number(chunk.usage.completion_tokens || 0);
+            promptTokens += p;
+            completionTokens += c;
+            totalTokens += Number(chunk.usage.total_tokens || p + c);
+          }
+          const delta = chunk.choices?.[0]?.delta;
+          if (delta?.content) {
+            msgContent += delta.content;
+            opts.onStreamDelta?.(delta.content, msgContent);
+          }
+          if (Array.isArray(delta?.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = Number(tc.index ?? 0);
+              const cur = tcMap.get(idx) || { id: tc.id || `call_${step}_${idx}`, name: '', arguments: '' };
+              if (tc.id) cur.id = tc.id;
+              if (tc.function?.name) cur.name += tc.function.name;
+              if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+              tcMap.set(idx, cur);
+            }
+          }
+        } catch {
+          // ignore partial SSE chunk
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl = buf.indexOf('\n');
+        while (nl >= 0) {
+          handleLine(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf('\n');
+        }
+      }
+      if (buf.trim()) handleLine(buf);
+
+      for (const [, v] of [...tcMap.entries()].sort((a, b) => a[0] - b[0])) {
+        if (v.name) calls.push({ id: v.id, function: { name: v.name, arguments: v.arguments } });
+      }
+      messages.push({
+        role: 'assistant',
+        content: msgContent || null,
+        ...(calls.length > 0 ? { tool_calls: calls.map((c) => ({ id: c.id, type: 'function', function: c.function })) } : {}),
+      });
+    } else {
+      const data = (await resp.json()) as {
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        choices?: Array<{
+          message?: {
+            role: string;
+            content?: string;
+            tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+          };
+        }>;
+      };
+      if (data.usage) {
+        const p = Number(data.usage.prompt_tokens || 0);
+        const c = Number(data.usage.completion_tokens || 0);
+        promptTokens += p;
+        completionTokens += c;
+        totalTokens += Number(data.usage.total_tokens || p + c);
+      }
+      const msg = data.choices?.[0]?.message || { role: 'assistant', content: '' };
+      msgContent = msg.content || '';
+      if (msgContent) opts.onStreamDelta?.(msgContent, msgContent);
+      messages.push(msg);
+      for (const tc of msg.tool_calls || []) {
+        if (tc.function?.name) {
+          calls.push({
+            id: tc.id || `call_${step}_${calls.length}`,
+            function: { name: tc.function.name, arguments: tc.function.arguments || '{}' },
+          });
+        }
+      }
+    }
+
     if (calls.length === 0) {
       return {
-        content: (msg.content || '').trim() || 'Done.',
+        content: msgContent.trim() || 'Done.',
         thoughts: opts.thoughts.join('\n'),
-        usage: { promptTokens, completionTokens, totalTokens, model: opts.modelId },
+        usage: {
+          promptTokens: promptTokens || estimateTokens(opts.systemPrompt),
+          completionTokens: completionTokens || estimateTokens(msgContent),
+          totalTokens: totalTokens || estimateTokens(opts.systemPrompt) + estimateTokens(msgContent),
+          model: opts.modelId,
+        },
       };
     }
+
     for (const tc of calls) {
-      const name = tc.function?.name || '';
+      const name = tc.function.name || '';
       let args: Record<string, unknown> = {};
       try {
-        args = JSON.parse(tc.function?.arguments || '{}');
+        args = JSON.parse(tc.function.arguments || '{}');
       } catch {
         args = {};
       }

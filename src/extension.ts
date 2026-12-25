@@ -11,6 +11,7 @@ import {
 } from './agyBridge';
 import {
   discoverModels,
+  ROOM_TOOL_SPECS,
   runGooglePkceSignIn,
   runRoomAi,
   type AiRuntimeConfig,
@@ -19,15 +20,24 @@ import {
 import { executeRoomTool, READ_ONLY_TOOLS } from './executor';
 import { FederationManager } from './federation';
 import { CyberproofHostHub } from './hub';
+import {
+  ensureLocalAiServerRunning,
+  getLocalAiRuntimeStatus,
+  type LocalAiRuntimeStatus,
+} from './localAiRuntime';
+import { resolveJailedPath } from './security';
 import { WorkspaceGcStore } from './store';
+import { ensureDefaultProjectFolder, runGitAutoSync } from './syncEngine';
 import { buildResolvedTheme } from './themeResolver';
 import { RoomsTreeProvider } from './treeView';
 import type {
   AiModelDescriptor,
   ChatAttachment,
+  ProjectSyncManifest,
   ProviderSecrets,
   ResolvedVsCodeTheme,
   RoomApproval,
+  SyncStatus,
   TunnelProviderName,
 } from './types';
 import { buildChatWebviewHtml } from './webviewHtml';
@@ -89,6 +99,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return {
       ollamaUrl: cfg.get<string>('ollamaUrl', 'http://127.0.0.1:11434'),
       lmStudioUrl: cfg.get<string>('lmStudioUrl', 'http://127.0.0.1:1234/v1'),
+      localAiUrl: cfg.get<string>('localAiUrl', 'http://127.0.0.1:8080/v1'),
       customOpenAiUrl: cfg.get<string>('customOpenAiUrl', ''),
       customOpenAiModel: cfg.get<string>('customOpenAiModel', ''),
       googleCloudProject: cfg.get<string>('googleCloudProject', ''),
@@ -139,6 +150,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     getAiConfig: readAiConfig,
     getRequireSelfApproval: () =>
       vscode.workspace.getConfiguration('workspaceGc').get<boolean>('requireHostApprovalForSelf', true),
+    getLocalAiFullPerms: () =>
+      vscode.workspace.getConfiguration('workspaceGc').get<boolean>('localAiFullPerms', true),
     isWorkspaceTrusted: () => vscode.workspace.isTrusted,
     vsCodeLm: vsCodeLmBridge,
     onApprovalRequested: async (approval: RoomApproval, roomName: string) => {
@@ -163,6 +176,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const federation = new FederationManager(store, hub);
   const defaultOsName = os.userInfo().username || 'Developer';
   await federation.initialize(defaultOsName);
+
+  // Auto-resume public tunnel on reload using persisted subdomain so friends reconnect automatically!
+  if (store.getTunnelAutoResume()) {
+    hub.startTunnel('auto').catch(() => {});
+  }
+
+  // Non-blocking auto-start of Local GPU Coding AI (llama-server on RTX GPU, 4 parallel slots)
+  let cachedLocalAiStatus: LocalAiRuntimeStatus = {
+    running: false,
+    url: readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1',
+    binaryPath: '',
+    modelPath: '',
+    modelName: '',
+    parallelSlots: 4,
+  };
+  const refreshLocalAiBackground = async (autoStart = false) => {
+    const url = readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1';
+    if (autoStart) {
+      await ensureLocalAiServerRunning(url).catch(() => {});
+    }
+    cachedLocalAiStatus = await getLocalAiRuntimeStatus(url);
+    for (const s of surfaces) {
+      s.webview.postMessage({ type: 'localAiStatus', localAiStatus: cachedLocalAiStatus });
+    }
+  };
+  refreshLocalAiBackground(true).catch(() => {});
 
   context.subscriptions.push({
     dispose: () => {
@@ -221,6 +260,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   let activeRoomKey = federation.listAllRooms()[0]?.key || '';
   const activeChannelByRoom = new Map<string, string>();
   const getActiveChannel = (roomKey: string) => activeChannelByRoom.get(roomKey) || 'general';
+  const manifestByRoom = new Map<string, ProjectSyncManifest>();
+  const syncStatusByRoom = new Map<string, SyncStatus>();
+  const syncDebounceTimers = new Map<string, NodeJS.Timeout>();
   treeProvider.setActiveRoomKey(activeRoomKey);
 
   const getLocalFolderForRoom = (roomKey: string): string => {
@@ -234,6 +276,243 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
   };
 
+  const refreshManifestAndSync = async (roomKey: string, allowAutoPull = true): Promise<ProjectSyncManifest | null> => {
+    if (!roomKey) return null;
+    const isRemote = !roomKey.startsWith('local:');
+    const localMirrorPath = getLocalFolderForRoom(roomKey);
+    const autoSync = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('autoSyncFiles', true);
+
+    syncStatusByRoom.set(roomKey, {
+      state: 'syncing',
+      localMirrorPath,
+      fileCount: manifestByRoom.get(roomKey)?.files.filter((f) => f.type === 'file').length || 0,
+      revision: manifestByRoom.get(roomKey)?.revision || 1,
+      lastSyncedAt: syncStatusByRoom.get(roomKey)?.lastSyncedAt || '',
+      detail: isRemote ? 'Syncing offline mirror...' : 'Scanning project files...',
+    });
+
+    try {
+      let detail = 'Up to date';
+      if (isRemote && allowAutoPull && autoSync) {
+        const pullRes = await federation.syncPullRemoteRoom(roomKey);
+        detail =
+          pullRes.pulledCount > 0
+            ? `Pulled ${pullRes.pulledCount} updated file(s) to offline copy`
+            : `Offline copy synced (${pullRes.totalFiles} files)`;
+      }
+      const manifest = await federation.fetchProjectManifest(roomKey);
+      manifestByRoom.set(roomKey, manifest);
+      const status: SyncStatus = {
+        state: 'synced',
+        localMirrorPath: getLocalFolderForRoom(roomKey),
+        fileCount: manifest.files.filter((f) => f.type === 'file').length,
+        revision: manifest.revision,
+        lastSyncedAt: new Date().toISOString(),
+        detail,
+      };
+      syncStatusByRoom.set(roomKey, status);
+      for (const s of surfaces) {
+        if ((s.pinnedRoomKey || activeRoomKey) === roomKey) {
+          s.webview.postMessage({ type: 'projectFiles', roomKey, manifest, syncStatus: status });
+        }
+      }
+      return manifest;
+    } catch (err) {
+      const status: SyncStatus = {
+        state: 'error',
+        localMirrorPath,
+        fileCount: 0,
+        revision: 0,
+        lastSyncedAt: new Date().toISOString(),
+        detail: err instanceof Error ? err.message : 'Sync failed',
+      };
+      syncStatusByRoom.set(roomKey, status);
+      for (const s of surfaces) {
+        if ((s.pinnedRoomKey || activeRoomKey) === roomKey) {
+          s.webview.postMessage({ type: 'projectFiles', roomKey, manifest: manifestByRoom.get(roomKey) || null, syncStatus: status });
+        }
+      }
+      return null;
+    }
+  };
+
+  // Initial offline pull for all joined remote rooms on startup
+  for (const rec of store.listJoinedRemoteRooms()) {
+    refreshManifestAndSync(rec.key, true).catch(() => {});
+  }
+
+  // Auto Push/Pull on VS Code File Save! (Host save -> notify peers; Remote save -> push to Host!)
+  context.subscriptions.push(
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      if (doc.uri.scheme !== 'file') return;
+      const savedPath = path.resolve(doc.uri.fsPath);
+      const autoSync = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('autoSyncFiles', true);
+      const autoGit = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('autoGitSync', false);
+      if (!autoSync) return;
+
+      for (const r of store.listHostedRooms()) {
+        if (r.folderPath && savedPath.startsWith(path.resolve(r.folderPath) + path.sep)) {
+          const rel = path.relative(r.folderPath, savedPath).split(path.sep).join('/');
+          hub.notifyHostedFilesChanged(r.id, [rel]);
+          if (autoGit) {
+            setTimeout(() => runGitAutoSync(r.folderPath, 'push'), 500);
+          }
+          return;
+        }
+      }
+
+      for (const rec of store.listJoinedRemoteRooms()) {
+        if (rec.localFolderPath && savedPath.startsWith(path.resolve(rec.localFolderPath) + path.sep)) {
+          const rel = path.relative(rec.localFolderPath, savedPath).split(path.sep).join('/');
+          federation
+            .syncPushRemoteRoom(rec.key, [rel])
+            .then((res) => {
+              if (res.pushedCount > 0) {
+                refreshManifestAndSync(rec.key, false).catch(() => {});
+              }
+            })
+            .catch(() => {});
+          return;
+        }
+      }
+    }),
+  );
+
+  // Run a private Solo AI agentic loop using Host's shared Local GPU AI (100% private to this teammate!)
+  const runHostSharedLocalAiSolo = async (
+    roomKey: string,
+    model: AiModelDescriptor,
+    roomName: string,
+    localFolder: string,
+    history: ReturnType<typeof store.listSoloMessages>,
+    surface: BoundWebviewSurface,
+  ) => {
+    const me = federation.getLocalUser();
+    const localFullPerms = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('localAiFullPerms', true);
+    const toolEvents: Array<{ tool: string; ok: boolean; preview?: string; targetName?: string }> = [];
+    const thoughts: string[] = [`Using Host's shared Local GPU AI (${model.label}) privately in Solo AI`];
+    const hasFolder = Boolean(localFolder && fs.existsSync(localFolder));
+
+    const systemPrompt = [
+      `You are **${model.label}**, assisting ${me.name} privately inside Solo AI for project "${roomName}".`,
+      hasFolder
+        ? `User's local project mirror folder: \`${localFolder}\`. Read real files via tools before answering or editing.`
+        : 'No local folder bound yet.',
+      'Be concise, practical, and write clean production code.',
+    ].join('\n\n');
+
+    const messages: Array<Record<string, unknown>> = [
+      { role: 'system', content: systemPrompt },
+      ...history
+        .filter((m) => m.senderType !== 'system')
+        .slice(-16)
+        .map((m) => ({
+          role: m.senderType === 'ai' ? 'assistant' : 'user',
+          content: m.content,
+        })),
+    ];
+    const tools = hasFolder
+      ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))
+      : undefined;
+
+    let finalText = '';
+    for (let step = 0; step < 8; step += 1) {
+      surface.webview.postMessage({
+        type: 'streamDelta',
+        payload: {
+          roomKey,
+          channelId: 'solo',
+          streamId: `solo_host_local_${roomKey}`,
+          senderName: `${model.label} (Host GPU · Private)`,
+          text: step === 0 ? 'Thinking on Host RTX GPU...' : `Running coding step ${step + 1}...`,
+          done: false,
+        },
+      });
+
+      const data = await federation.proxyHostLocalAiChat(roomKey, {
+        modelId: model.id,
+        messages,
+        tools,
+        temperature: 0.2,
+      });
+
+      const choices = (data.choices as Array<{
+        message?: {
+          role?: string;
+          content?: string;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+        };
+      }>) || [];
+      const msg = choices[0]?.message || { role: 'assistant', content: '' };
+      messages.push(msg as Record<string, unknown>);
+      const calls = msg.tool_calls || [];
+
+      if (calls.length === 0) {
+        finalText = String(msg.content || '').trim() || 'Done.';
+        break;
+      }
+
+      for (const tc of calls) {
+        const name = tc.function?.name || '';
+        let args: Record<string, unknown> = {};
+        try {
+          args = JSON.parse(tc.function?.arguments || '{}');
+        } catch {
+          args = {};
+        }
+        thoughts.push(name);
+        if (!READ_ONLY_TOOLS.has(name) && !localFullPerms) {
+          const confirm = await vscode.window.showWarningMessage(
+            `[${model.label}] Allow ${name} on your local offline mirror?`,
+            'Approve',
+            'Deny',
+          );
+          if (confirm !== 'Approve') {
+            toolEvents.push({ tool: name, ok: false, preview: 'Denied by user', targetName: me.name });
+            messages.push({
+              role: 'tool',
+              tool_call_id: tc.id || `call_${step}`,
+              content: JSON.stringify({ ok: false, output: 'Denied by user.' }),
+            });
+            continue;
+          }
+        }
+        const execRes = executeRoomTool(localFolder, name, args);
+        toolEvents.push({ tool: name, ok: execRes.ok, preview: execRes.output.slice(0, 160), targetName: me.name });
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id || `call_${step}`,
+          content: JSON.stringify({ ok: execRes.ok, output: execRes.output.slice(0, 6000) }),
+        });
+      }
+    }
+
+    surface.webview.postMessage({
+      type: 'streamDelta',
+      payload: {
+        roomKey,
+        channelId: 'solo',
+        streamId: `solo_host_local_${roomKey}`,
+        senderName: `${model.label} (Host GPU · Private)`,
+        text: finalText,
+        done: true,
+      },
+    });
+
+    store.addSoloMessage(roomKey, {
+      senderType: 'ai',
+      senderId: model.id,
+      senderName: `${model.label} (Host GPU)`,
+      modelId: model.id,
+      billedToUserId: me.id,
+      billedToUserName: 'Host Local GPU (Free)',
+      content: finalText || 'Done.',
+      thoughts: thoughts.join('\n'),
+      toolEvents,
+    });
+    await broadcastAllSurfaces(false);
+  };
+
   const matchMentionedLocalModel = (models: AiModelDescriptor[], text: string): AiModelDescriptor | null => {
     const lower = text.toLowerCase();
     const ready = models.filter((m) => m.ready);
@@ -243,6 +522,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (new RegExp(`(?:^|\\s)${escaped}(?:\\b|$)`).test(lower)) return m;
       if (m.provider === 'orchestrator' && /(?:^|\s)@flash(?:\b|$)/.test(lower)) return m;
       if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
+      if ((m.provider === 'local-openai' || m.provider === 'ollama') && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/.test(lower)) return m;
     }
     return null;
   };
@@ -257,13 +537,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const aiCfg = readAiConfig();
     const myModels = await discoverModels(secrets, aiCfg, vsCodeLmBridge);
     const readyModels = myModels.filter((m) => m.ready);
+    const isRemoteRoom = !roomKey.startsWith('local:');
+    const hostSharedLocals = isRemoteRoom ? await federation.fetchHostSharedLocalModels(roomKey).catch(() => []) : [];
 
-    // In Solo AI chat, default to Flash Orchestrator or first ready model even without @mention!
-    const picked =
-      matchMentionedLocalModel(myModels, userText) ||
-      (channelId === 'solo'
-        ? readyModels.find((m) => m.provider === 'orchestrator') || readyModels[0] || null
-        : null);
+    // PRIORITY #1 in Solo AI: Local GPU Coding AI (either my own local GPU OR Host's shared RTX GPU!), then Antigravity/Gemini!
+    let picked = matchMentionedLocalModel(myModels, userText);
+    let useHostSharedLocal = false;
+
+    if (channelId === 'solo' && !picked) {
+      const matchedHostLocal = matchMentionedLocalModel(hostSharedLocals, userText);
+      if (matchedHostLocal) {
+        picked = matchedHostLocal;
+        useHostSharedLocal = true;
+      } else {
+        const myLocalGpu = readyModels.find((m) => m.provider === 'local-openai' || m.provider === 'ollama');
+        if (myLocalGpu) {
+          picked = myLocalGpu;
+        } else if (hostSharedLocals.length > 0) {
+          picked = hostSharedLocals[0];
+          useHostSharedLocal = true;
+        } else {
+          picked = readyModels.find((m) => m.provider === 'agy-cli') || readyModels.find((m) => m.provider === 'orchestrator') || readyModels[0] || null;
+        }
+      }
+    } else if (channelId === 'solo' && picked && isRemoteRoom && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/i.test(userText) && hostSharedLocals.length > 0 && picked.provider !== 'local-openai' && picked.provider !== 'ollama') {
+      picked = hostSharedLocals[0];
+      useHostSharedLocal = true;
+    }
 
     if (!picked) {
       if (channelId === 'solo') {
@@ -272,7 +572,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           senderId: null,
           senderName: 'System',
           content:
-            'No AI model is connected to **your** account yet. Click **AI Models** in the header to connect your own Google Account, Gemini API Key, or Local LLM (only your tokens are used).',
+            'No AI model is connected yet. Start **Local GPU AI** (free & unlimited) or click **AI** to connect your Google Antigravity account.',
         });
         await broadcastAllSurfaces(false);
       }
@@ -280,10 +580,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     // In hosted shared channels, Host's hub already runs models added to the room;
-    // only execute here for: (a) Solo AI chat, OR (b) Remote peer's own AI in a remote GC!
+    // in remote shared channels, Host's hub runs shared local GPU models (@local-coder / @local) concurrently!
     if (channelId !== 'solo' && roomKey.startsWith('local:')) return;
+    if (channelId !== 'solo' && isRemoteRoom && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/i.test(userText)) return;
 
-    // For remote shared channels, skip if it's a zero-cost local model already hosted on Host
     const bundle = await federation.getRoomBundle(roomKey, false);
     const me = federation.getLocalUser();
     const localFolder = getLocalFolderForRoom(roomKey);
@@ -293,10 +593,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         ? store.listSoloMessages(roomKey)
         : (bundle?.messages || []).filter((m) => (m.channelId || 'general') === channelId);
 
+    // Private Solo AI powered by Host's RTX GPU (zero latency, 100% private to this teammate!)
+    if (channelId === 'solo' && useHostSharedLocal) {
+      try {
+        await runHostSharedLocalAiSolo(roomKey, picked, roomName, localFolder, history, surface);
+      } catch (err) {
+        store.addSoloMessage(roomKey, {
+          senderType: 'system',
+          senderId: null,
+          senderName: 'System',
+          content: `**Host Local AI** error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        await broadcastAllSurfaces(false);
+      }
+      return;
+    }
+
     const toolEvents: Array<{ tool: string; ok: boolean; preview?: string; targetName?: string }> = [];
+    const localFullPerms = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('localAiFullPerms', true);
+    const isLocalGpuPicked = picked.provider === 'local-openai' || picked.provider === 'ollama';
 
     try {
-      const streamId = `local_stream_${Date.now()}`;
+      const streamId = `local_stream_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       let lastEmit = 0;
       const aiRes = await runRoomAi({
         model: picked,
@@ -318,7 +636,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             lastEmit = now;
             surface.webview.postMessage({
               type: 'streamDelta',
-              payload: { roomKey, channelId, streamId, senderName: picked.label, text: fullText, done: false },
+              payload: { roomKey, channelId, streamId, senderName: picked!.label, text: fullText, done: false },
             });
           }
         },
@@ -334,7 +652,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (channelId !== 'solo' && !roomKey.startsWith('local:') && rawTargets.length > 0 && !rawTargets.every((t) => t.toLowerCase() === 'self')) {
             const created = await federation.requestRemoteApprovals(roomKey, {
               channelId,
-              modelLabel: picked.label,
+              modelLabel: picked!.label,
               toolName,
               toolArgs,
               targetUsers: rawTargets,
@@ -345,20 +663,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             return { ok: true, output: msgOut };
           }
 
-          // Local execution on THIS user's own machine (gated by VS Code confirmation)
-          const confirm = await vscode.window.showWarningMessage(
-            `[${picked.label}] Allow ${toolName} on your local folder?`,
-            'Approve',
-            'Deny',
-          );
-          if (confirm !== 'Approve') {
-            toolEvents.push({ tool: toolName, ok: false, preview: 'Denied by user', targetName: me.name });
-            return { ok: false, output: 'User denied local execution.' };
+          // Local GPU Coding AI gets full jailed read/write/shell permissions when enabled!
+          if (!(isLocalGpuPicked && localFullPerms)) {
+            const confirm = await vscode.window.showWarningMessage(
+              `[${picked!.label}] Allow ${toolName} on your local folder?`,
+              'Approve',
+              'Deny',
+            );
+            if (confirm !== 'Approve') {
+              toolEvents.push({ tool: toolName, ok: false, preview: 'Denied by user', targetName: me.name });
+              return { ok: false, output: 'User denied local execution.' };
+            }
           }
           const res = executeRoomTool(localFolder, toolName, toolArgs);
           toolEvents.push({ tool: toolName, ok: res.ok, preview: res.output.slice(0, 160), targetName: me.name });
+          if (res.ok && roomKey.startsWith('local:')) {
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), res.filePath ? [res.filePath] : []);
+          }
           return { ok: res.ok, output: res.output };
         },
+      });
+      surface.webview.postMessage({
+        type: 'streamDelta',
+        payload: { roomKey, channelId, streamId, senderName: picked.label, text: aiRes.content, done: true },
       });
 
       if (aiRes.usage && aiRes.usage.totalTokens > 0) {
@@ -438,6 +765,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         soloMessages: targetKey ? store.listSoloMessages(targetKey) : [],
         tokenUsage: store.getTokenUsageSummary(tokenBudget),
         agyStatus,
+        localAiStatus: cachedLocalAiStatus,
+        projectManifest: targetKey ? manifestByRoom.get(targetKey) || null : null,
+        syncStatus: targetKey ? syncStatusByRoom.get(targetKey) || null : null,
+        localMirrorPath: targetKey ? getLocalFolderForRoom(targetKey) : '',
         myUserId: targetKey ? federation.getMyUserIdForRoom(targetKey) : federation.getLocalUser().id,
         localUser: federation.getLocalUser(),
         bundle,
@@ -536,6 +867,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       return;
     }
+    if (ev && ev.type === 'files_changed') {
+      const prevTimer = syncDebounceTimers.get(roomKey);
+      if (prevTimer) clearTimeout(prevTimer);
+      syncDebounceTimers.set(
+        roomKey,
+        setTimeout(() => {
+          syncDebounceTimers.delete(roomKey);
+          refreshManifestAndSync(roomKey, true).catch(() => {});
+        }, 700),
+      );
+      return;
+    }
     broadcastAllSurfaces(false).catch(() => {});
   });
   federation.on('tunnel_changed', () => {
@@ -572,6 +915,120 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           surface.webview.postMessage({ type: 'theme', theme: resolveCurrentVsCodeTheme() });
           await pushStateToSurface(surface, true);
           refreshAgyQuotaBackground(false);
+          refreshLocalAiBackground(false).catch(() => {});
+          if (getTargetKey()) refreshManifestAndSync(getTargetKey(), true).catch(() => {});
+        } else if (msg.type === 'refreshFiles' && roomKey) {
+          await refreshManifestAndSync(roomKey, true);
+        } else if (msg.type === 'openProjectFile' && roomKey) {
+          const relPath = String(msg.path || '');
+          if (!relPath) return;
+          let localDir = getLocalFolderForRoom(roomKey);
+          if (!roomKey.startsWith('local:')) {
+            if (!localDir) {
+              const pull = await federation.syncPullRemoteRoom(roomKey);
+              localDir = pull.localMirrorPath;
+            } else {
+              const targetLocal = resolveJailedPath(localDir, relPath);
+              if (!fs.existsSync(targetLocal)) {
+                await federation.syncPullRemoteRoom(roomKey);
+              }
+            }
+          }
+          if (!localDir || !fs.existsSync(localDir)) {
+            surface.webview.postMessage({ type: 'toast', message: 'No project folder bound yet.' });
+            return;
+          }
+          const fullPath = resolveJailedPath(localDir, relPath);
+          if (!fs.existsSync(fullPath)) {
+            surface.webview.postMessage({ type: 'toast', message: `File not found locally: ${relPath}` });
+            return;
+          }
+          await vscode.window.showTextDocument(vscode.Uri.file(fullPath), { preview: false });
+        } else if (msg.type === 'createProjectFile' && roomKey) {
+          const relPath = await vscode.window.showInputBox({
+            title: 'Create File in Shared Project',
+            prompt: 'Relative path inside project folder (e.g. src/utils.ts)',
+            placeHolder: 'src/index.ts',
+          });
+          if (!relPath?.trim()) return;
+          await federation.writeProjectFile(roomKey, relPath.trim(), '');
+          await refreshManifestAndSync(roomKey, true);
+          const localDir = getLocalFolderForRoom(roomKey);
+          if (localDir) {
+            const fullPath = resolveJailedPath(localDir, relPath.trim());
+            if (fs.existsSync(fullPath)) {
+              await vscode.window.showTextDocument(vscode.Uri.file(fullPath), { preview: false });
+            }
+          }
+        } else if (msg.type === 'syncPullNow' && roomKey) {
+          if (roomKey.startsWith('local:')) {
+            const r = store.getHostedRoom(roomKey.slice('local:'.length));
+            if (r?.folderPath) {
+              const g = runGitAutoSync(r.folderPath, 'pull');
+              surface.webview.postMessage({ type: 'toast', message: g.output.slice(0, 140) });
+            }
+            await refreshManifestAndSync(roomKey, false);
+          } else {
+            const res = await federation.syncPullRemoteRoom(roomKey);
+            await refreshManifestAndSync(roomKey, false);
+            surface.webview.postMessage({
+              type: 'toast',
+              message: `Synced offline mirror (${res.pulledCount} updated, ${res.totalFiles} total files).`,
+            });
+          }
+        } else if (msg.type === 'syncPushNow' && roomKey) {
+          if (roomKey.startsWith('local:')) {
+            const r = store.getHostedRoom(roomKey.slice('local:'.length));
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length));
+            if (r?.folderPath) {
+              const g = runGitAutoSync(r.folderPath, 'push');
+              surface.webview.postMessage({
+                type: 'toast',
+                message: g.ok ? `Broadcast to peers + ${g.output.slice(0, 100)}` : 'Broadcast latest files to all connected peers!',
+              });
+            }
+          } else {
+            const res = await federation.syncPushRemoteRoom(roomKey);
+            await refreshManifestAndSync(roomKey, false);
+            surface.webview.postMessage({
+              type: 'toast',
+              message: res.pushedCount > 0 ? `Pushed ${res.pushedCount} file(s) to Host & team!` : 'All local files are already synced.',
+            });
+          }
+        } else if (msg.type === 'gitSyncNow' && roomKey) {
+          const folder = getLocalFolderForRoom(roomKey);
+          const g = runGitAutoSync(folder, 'both');
+          surface.webview.postMessage({ type: 'toast', message: g.output.slice(0, 180) });
+          await refreshManifestAndSync(roomKey, false);
+        } else if (msg.type === 'changeMirrorFolder' && roomKey) {
+          const chosen = await vscode.window.showOpenDialog({
+            canSelectFolders: true,
+            canSelectFiles: false,
+            canSelectMany: false,
+            openLabel: 'Bind Project Folder (Zero Reload)',
+          });
+          if (!chosen?.[0]) return;
+          if (roomKey.startsWith('local:')) {
+            store.updateHostedRoom(roomKey.slice('local:'.length), { folderPath: chosen[0].fsPath });
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length));
+          } else {
+            store.setRemoteRoomLocalFolder(roomKey, chosen[0].fsPath);
+          }
+          await refreshManifestAndSync(roomKey, true);
+          await broadcastAllSurfaces(false);
+          surface.webview.postMessage({
+            type: 'toast',
+            message: `Bound ${path.basename(chosen[0].fsPath)} live (zero VS Code reload, nobody disconnected!).`,
+          });
+        } else if (msg.type === 'startLocalAi') {
+          surface.webview.postMessage({ type: 'toast', message: 'Starting Local GPU Coding AI (RTX 4070)...' });
+          const res = await ensureLocalAiServerRunning(readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1');
+          await refreshLocalAiBackground(false);
+          surface.webview.postMessage({ type: 'toast', message: res.detail });
+          await broadcastAllSurfaces(true);
+        } else if (msg.type === 'toggleLocalAiFullPerms' && roomKey) {
+          await federation.setAutoApproveLocalAi(roomKey, Boolean(msg.enabled));
+          await broadcastAllSurfaces(false);
         } else if (msg.type === 'refreshModels') {
           await pushStateToSurface(surface, true, false);
         } else if (msg.type === 'refreshQuota') {
@@ -626,6 +1083,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (surface.pinnedRoomKey) surface.pinnedRoomKey = msg.roomKey;
           else activeRoomKey = msg.roomKey;
           await broadcastAllSurfaces(false);
+          refreshManifestAndSync(msg.roomKey, true).catch(() => {});
         } else if (msg.type === 'selectChannel' && roomKey) {
           activeChannelByRoom.set(roomKey, String(msg.channelId || 'general'));
           await broadcastAllSurfaces(false);
@@ -637,21 +1095,31 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           );
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'createRoom') {
+          const baseDir = vscode.workspace.getConfiguration('workspaceGc').get<string>('defaultProjectsDir', '');
           const defaultFolder =
             msg.bindCurrent && vscode.workspace.workspaceFolders?.[0]
               ? vscode.workspace.workspaceFolders[0].uri.fsPath
-              : '';
+              : ensureDefaultProjectFolder(String(msg.name || 'project'), '', baseDir);
           const created = federation.createHostedRoom({
             name: msg.name,
             folderPath: defaultFolder,
           });
+          // Automatically attach Host's ready Local GPU Coding AI to every new GC!
+          const hostLocals = await hub.getHostSharedLocalModels().catch(() => []);
+          if (hostLocals.length > 0) {
+            store.addAiModelToRoom(created.id, hostLocals[0]);
+          }
           activeRoomKey = created.key;
           await broadcastAllSurfaces(true);
+          refreshManifestAndSync(created.key, false).catch(() => {});
         } else if (msg.type === 'joinRoom') {
           const joined = await federation.joinRemoteRoomByToken(msg.token, msg.displayName);
           activeRoomKey = joined.key;
           await broadcastAllSurfaces(false);
-          vscode.window.showInformationMessage(`Joined Group Chat #${joined.name}`);
+          refreshManifestAndSync(joined.key, true).catch(() => {});
+          vscode.window.showInformationMessage(
+            `Joined Group Chat #${joined.name} & syncing offline mirror folder!`,
+          );
         } else if (msg.type === 'sendMessage' && roomKey) {
           const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
           const attachments = Array.isArray(msg.attachments) ? (msg.attachments as ChatAttachment[]) : [];
@@ -986,9 +1454,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         folderPath = chosen?.[0]?.fsPath || '';
       }
 
-      const created = federation.createHostedRoom({ name: name.trim(), folderPath });
+      const baseDir = vscode.workspace.getConfiguration('workspaceGc').get<string>('defaultProjectsDir', '');
+      const finalFolder = folderPath || ensureDefaultProjectFolder(name.trim(), '', baseDir);
+      const created = federation.createHostedRoom({ name: name.trim(), folderPath: finalFolder });
+      const hostLocals = await hub.getHostSharedLocalModels().catch(() => []);
+      if (hostLocals.length > 0) {
+        store.addAiModelToRoom(created.id, hostLocals[0]);
+      }
       activeRoomKey = created.key;
       await broadcastAllSurfaces(true);
+      refreshManifestAndSync(created.key, false).catch(() => {});
       await vscode.commands.executeCommand('workspaceGc.chatView.focus');
     }),
 
@@ -1181,6 +1656,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     vscode.commands.registerCommand('workspaceGc.setupAntigravityCli', async () => {
       await runSetupAntigravityCli();
+    }),
+
+    vscode.commands.registerCommand('workspaceGc.startLocalAi', async () => {
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'Starting Local GPU Coding AI (llama-server on RTX GPU)...',
+        },
+        async () => {
+          const res = await ensureLocalAiServerRunning(readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1');
+          await refreshLocalAiBackground(false);
+          if (res.ok) vscode.window.showInformationMessage(res.detail);
+          else vscode.window.showWarningMessage(res.detail);
+          await broadcastAllSurfaces(true);
+        },
+      );
     }),
   );
 }

@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -37,12 +38,16 @@ export interface HostedRoomInternal {
   folderPath: string;
   branchName: string;
   allowPeerDirectEdit: boolean;
+  autoApproveLocalAi: boolean;
+  filesRevision: number;
   notes: string;
   createdAt: string;
 }
 
 interface PersistedState {
   masterSecret: string;
+  tunnelSubdomain: string;
+  tunnelAutoResume: boolean;
   localProfile: UserIdentity | null;
   users: Record<string, UserIdentity>;
   hostedRooms: Record<string, HostedRoomInternal>;
@@ -79,6 +84,8 @@ export class WorkspaceGcStore {
   private emptyState(): PersistedState {
     return {
       masterSecret: generateServerMasterSecret(),
+      tunnelSubdomain: `wsgc-${crypto.randomBytes(5).toString('hex')}`,
+      tunnelAutoResume: false,
       localProfile: null,
       users: {},
       hostedRooms: {},
@@ -106,6 +113,8 @@ export class WorkspaceGcStore {
         ...base,
         ...parsed,
         masterSecret: parsed.masterSecret || base.masterSecret,
+        tunnelSubdomain: parsed.tunnelSubdomain || base.tunnelSubdomain,
+        tunnelAutoResume: Boolean(parsed.tunnelAutoResume),
         soloMessages: parsed.soloMessages || {},
         nameRequests: parsed.nameRequests || {},
         schedules: parsed.schedules || {},
@@ -120,6 +129,12 @@ export class WorkspaceGcStore {
         }
         if (!Array.isArray(room.nameLockedUserIds)) {
           room.nameLockedUserIds = [];
+        }
+        if (room.autoApproveLocalAi === undefined) {
+          room.autoApproveLocalAi = true;
+        }
+        if (!room.filesRevision || room.filesRevision < 1) {
+          room.filesRevision = 1;
         }
         if (!Array.isArray(room.channels) || room.channels.length === 0) {
           room.channels = [
@@ -162,6 +177,23 @@ export class WorkspaceGcStore {
 
   getMasterSecret(): string {
     return this.data.masterSecret;
+  }
+
+  getTunnelSubdomain(): string {
+    if (!this.data.tunnelSubdomain) {
+      this.data.tunnelSubdomain = `wsgc-${crypto.randomBytes(5).toString('hex')}`;
+      this.save();
+    }
+    return this.data.tunnelSubdomain;
+  }
+
+  getTunnelAutoResume(): boolean {
+    return Boolean(this.data.tunnelAutoResume);
+  }
+
+  setTunnelAutoResume(enabled: boolean): void {
+    this.data.tunnelAutoResume = Boolean(enabled);
+    this.save();
   }
 
   getOrCreateLocalProfile(defaultName = 'Developer'): UserIdentity {
@@ -264,6 +296,8 @@ export class WorkspaceGcStore {
       folderPath: input.folderPath ? path.resolve(input.folderPath) : '',
       branchName: `gc/${slugify(cleanName)}`,
       allowPeerDirectEdit: false,
+      autoApproveLocalAi: true,
+      filesRevision: 1,
       notes: '',
       createdAt: now,
     };
@@ -304,6 +338,7 @@ export class WorkspaceGcStore {
       projectTag?: string;
       folderPath?: string;
       allowPeerDirectEdit?: boolean;
+      autoApproveLocalAi?: boolean;
       notes?: string;
     },
   ): HostedRoomInternal | null {
@@ -315,13 +350,25 @@ export class WorkspaceGcStore {
     }
     if (patch.folderPath !== undefined) {
       room.folderPath = patch.folderPath ? path.resolve(patch.folderPath) : '';
+      room.filesRevision = (room.filesRevision || 1) + 1;
     }
     if (patch.allowPeerDirectEdit !== undefined) {
       room.allowPeerDirectEdit = Boolean(patch.allowPeerDirectEdit);
     }
+    if (patch.autoApproveLocalAi !== undefined) {
+      room.autoApproveLocalAi = Boolean(patch.autoApproveLocalAi);
+    }
     if (patch.notes !== undefined) room.notes = String(patch.notes).slice(0, 8000);
     this.save();
     return room;
+  }
+
+  bumpFilesRevision(roomId: string): number {
+    const room = this.data.hostedRooms[roomId];
+    if (!room) return 0;
+    room.filesRevision = (room.filesRevision || 1) + 1;
+    this.save();
+    return room.filesRevision;
   }
 
   rotateRoomSecret(roomId: string): HostedRoomInternal | null {
@@ -632,6 +679,8 @@ export class WorkspaceGcStore {
       folderPath: room.folderPath,
       branchName: room.branchName,
       allowPeerDirectEdit: room.allowPeerDirectEdit,
+      autoApproveLocalAi: room.autoApproveLocalAi !== false,
+      filesRevision: room.filesRevision || 1,
       notes: room.notes,
       messageCount: msgs.length,
       lastMessagePreview: lastMsg

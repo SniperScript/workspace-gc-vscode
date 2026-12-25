@@ -19,6 +19,11 @@ import {
   verifyMemberToken,
   type MemberTokenClaims,
 } from './security';
+import {
+  buildProjectManifest,
+  readJailedFileForSync,
+  writeJailedSyncPayloads,
+} from './syncEngine';
 import { WorkspaceGcStore } from './store';
 import { TunnelController } from './tunnel';
 import type {
@@ -27,12 +32,14 @@ import type {
   ChatMessage,
   ChatPoll,
   NameChangeRequest,
+  ProjectSyncManifest,
   ProviderSecrets,
   RoomApproval,
   RoomBundle,
   RoomStatus,
   RoomSummary,
   ScheduledPrompt,
+  SyncFilePayload,
   TunnelProviderName,
   TunnelStatus,
 } from './types';
@@ -127,6 +134,8 @@ export interface HostHubOptions {
   getSecrets: () => Promise<ProviderSecrets>;
   getAiConfig: () => AiRuntimeConfig;
   getRequireSelfApproval: () => boolean;
+  /** When true, Host's local GPU models (local-openai / ollama) get full read/write/shell perms inside the room jail */
+  getLocalAiFullPerms?: () => boolean;
   isWorkspaceTrusted: () => boolean;
   vsCodeLm?: VsCodeLmBridge;
   onApprovalRequested?: (approval: RoomApproval, roomName: string) => void;
@@ -136,22 +145,45 @@ export class CyberproofHostHub extends EventEmitter {
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private boundPort = 0;
-  private readonly tunnel = new TunnelController();
+  private readonly tunnel: TunnelController;
   private readonly sockets = new Set<AuthedSocket>();
   private readonly roomStatuses = new Map<string, RoomStatus>();
-  private readonly roomQueues = new Map<string, Promise<void>>();
+  /** True multi-user concurrency: tracks all simultaneously running AI tasks per room (NO sequential room bottleneck!) */
+  private readonly activeAiRuns = new Map<string, Map<string, string>>();
+  /** Fine-grained per-file write mutex so concurrent edits to DIFFERENT files run in parallel without race conditions */
+  private readonly fileLocks = new Map<string, Promise<void>>();
   private readonly pendingApprovals = new Map<
     string,
     { roomId: string; resolve: (result: { decision: 'approved' | 'denied'; output?: string }) => void }
   >();
-  private readonly joinLimiter = new SlidingWindowRateLimiter(12, 60_000);
-  private readonly apiLimiter = new SlidingWindowRateLimiter(180, 60_000);
+  private readonly joinLimiter = new SlidingWindowRateLimiter(80, 60_000);
+  private readonly apiLimiter = new SlidingWindowRateLimiter(2400, 60_000);
   private scheduleTimer: NodeJS.Timeout | null = null;
   /** In-memory unguessable token exclusively held by the local Host process */
   private readonly hostAdminToken = crypto.randomBytes(32).toString('hex');
 
   constructor(private readonly opts: HostHubOptions) {
     super();
+    this.tunnel = new TunnelController(opts.store.getTunnelSubdomain());
+  }
+
+  private async withFileLock<T>(lockKey: string, fn: () => Promise<T> | T): Promise<T> {
+    const prev = this.fileLocks.get(lockKey) || Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const chained = prev.then(() => next);
+    this.fileLocks.set(lockKey, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.fileLocks.get(lockKey) === chained) {
+        this.fileLocks.delete(lockKey);
+      }
+    }
   }
 
   getPort(): number {
@@ -179,14 +211,19 @@ export class CyberproofHostHub extends EventEmitter {
   async startTunnel(
     provider: TunnelProviderName = 'auto',
   ): Promise<TunnelStatus> {
-    return this.tunnel.start(
+    const st = await this.tunnel.start(
       this.boundPort,
-      (st) => this.emit('tunnel_changed', st),
+      (s) => this.emit('tunnel_changed', s),
       provider,
     );
+    if (st.status === 'running') {
+      this.opts.store.setTunnelAutoResume(true);
+    }
+    return st;
   }
 
   stopTunnel(): TunnelStatus {
+    this.opts.store.setTunnelAutoResume(false);
     const st = this.tunnel.stop();
     this.emit('tunnel_changed', st);
     return st;
@@ -812,6 +849,41 @@ export class CyberproofHostHub extends EventEmitter {
     return ok;
   }
 
+  notifyHostedFilesChanged(roomId: string, changedPaths: string[] = []): number {
+    const rev = this.opts.store.bumpFilesRevision(roomId);
+    this.broadcastToRoom(roomId, {
+      type: 'files_changed',
+      roomId,
+      revision: rev,
+      changedPaths,
+    });
+    const summary = this.getHostedRoomSummary(roomId);
+    if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    return rev;
+  }
+
+  getHostedRoomFilesManifest(roomId: string): ProjectSyncManifest {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) throw new Error('Group Chat not found.');
+    return buildProjectManifest(room.folderPath, roomId, room.filesRevision || 1);
+  }
+
+  async getHostSharedLocalModels(): Promise<AiModelDescriptor[]> {
+    const secrets = await this.opts.getSecrets();
+    const models = await discoverModels(secrets, this.opts.getAiConfig(), undefined, false);
+    return models.filter((m) => m.ready && (m.provider === 'local-openai' || m.provider === 'ollama'));
+  }
+
+  setAutoApproveLocalAiAsActor(roomId: string, actorUserId: string, enabled: boolean): RoomSummary {
+    if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
+      throw new Error('Forbidden: Only Group Chat admins can change Local AI permissions.');
+    }
+    this.opts.store.updateHostedRoom(roomId, { autoApproveLocalAi: enabled });
+    const summary = this.getHostedRoomSummary(roomId)!;
+    this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    return summary;
+  }
+
   async addAiToHostedRoom(
     roomId: string,
     modelId: string,
@@ -1021,18 +1093,28 @@ export class CyberproofHostHub extends EventEmitter {
 
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
 
-    const matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
-    // Per-user billing isolation:
-    // - Host's own messages can invoke any Host-configured AI model.
-    // - Remote teammates' messages ONLY invoke zero-cost local models (`ollama`/`local-openai`) on Host;
-    //   cloud/paid models run on the teammate's OWN VS Code using THEIR own Google/Gemini credentials!
-    const isHostSender = verifiedUserId === room.hostUserId;
-    const isZeroCostLocal =
-      matchedAi && (matchedAi.provider === 'ollama' || matchedAi.provider === 'local-openai');
-    if (matchedAi && (isHostSender || isZeroCostLocal)) {
-      this.enqueueRoomAi(roomId, matchedAi, verifiedUserId, senderName, false, channelId);
+    let matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
+    // If someone mentions @local / @local-coder / @coder and Host has a ready Local GPU AI, auto-match it!
+    if (!matchedAi && /(?:^|\s)@(local-coder|local|coder)(?:\b|$)/i.test(cleanText)) {
+      const hostLocals = await this.getHostSharedLocalModels().catch(() => []);
+      if (hostLocals.length > 0) {
+        matchedAi = hostLocals[0];
+        this.opts.store.addAiModelToRoom(roomId, matchedAi);
+        const summary = this.getHostedRoomSummary(roomId);
+        if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+      }
     }
-    return { message: msg, aiTriggered: Boolean(matchedAi && (isHostSender || isZeroCostLocal)) };
+    // Per-user billing & shared Host Local AI:
+    // - Host's own messages can invoke any Host-configured AI model.
+    // - Remote teammates' messages invoke Host's shared zero-cost Local GPU models (`ollama`/`local-openai`)
+    //   concurrently on Host's GPU; cloud/paid models run on the teammate's OWN VS Code using THEIR own account!
+    const isHostSender = verifiedUserId === room.hostUserId;
+    const isSharedLocalGpu =
+      matchedAi && (matchedAi.provider === 'ollama' || matchedAi.provider === 'local-openai');
+    if (matchedAi && (isHostSender || isSharedLocalGpu)) {
+      this.enqueueRoomAi(roomId, matchedAi, verifiedUserId, senderName, false, channelId, msg.id);
+    }
+    return { message: msg, aiTriggered: Boolean(matchedAi && (isHostSender || isSharedLocalGpu)) };
   }
 
   toggleReactionAsUser(roomId: string, verifiedUserId: string, messageId: string, emoji: string) {
@@ -1060,16 +1142,35 @@ export class CyberproofHostHub extends EventEmitter {
       }
       if (m.provider === 'orchestrator' && /(?:^|\s)@flash(?:\b|$)/.test(lower)) return m;
       if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
+      if ((m.provider === 'local-openai' || m.provider === 'ollama') && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/.test(lower)) return m;
     }
     return null;
   }
 
   private setRoomStatus(roomId: string, state: RoomStatus['state'], detail: string): void {
-    const st: RoomStatus = { state, detail };
+    const activeMap = this.activeAiRuns.get(roomId);
+    const activeRuns = activeMap ? activeMap.size : 0;
+    const effectiveDetail =
+      activeRuns > 1 && state !== 'idle'
+        ? `${activeRuns} AI tasks running concurrently · ${detail}`
+        : detail;
+    const st: RoomStatus = { state, detail: effectiveDetail, activeRuns };
     this.roomStatuses.set(roomId, st);
-    this.broadcastToRoom(roomId, { type: 'status', roomId, state, detail });
+    this.broadcastToRoom(roomId, {
+      type: 'status',
+      roomId,
+      state,
+      detail: effectiveDetail,
+      activeRuns,
+    });
   }
 
+  /**
+   * TRUE CONCURRENT AI DISPATCH:
+   * Every user's AI turn launches immediately in parallel (zero sequential room lock!).
+   * Backed by llama-server `--parallel 4` + per-file write mutexes so multiple teammates
+   * can collaborate and run AI agents at the exact same time!
+   */
   private enqueueRoomAi(
     roomId: string,
     model: AiModelDescriptor,
@@ -1077,12 +1178,24 @@ export class CyberproofHostHub extends EventEmitter {
     triggeredByName: string,
     catchUpMode: boolean,
     channelId = 'general',
+    triggerMessageId?: string,
   ): void {
-    const prev = this.roomQueues.get(roomId) || Promise.resolve();
-    const next = prev
-      .then(() =>
-        this.executeAiInRoom(roomId, model, triggeredByUserId, triggeredByName, catchUpMode, channelId),
-      )
+    const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (!this.activeAiRuns.has(roomId)) {
+      this.activeAiRuns.set(roomId, new Map());
+    }
+    this.activeAiRuns.get(roomId)!.set(runId, `${model.label} (${triggeredByName})`);
+
+    void this.executeAiInRoom(
+      roomId,
+      model,
+      triggeredByUserId,
+      triggeredByName,
+      catchUpMode,
+      channelId,
+      runId,
+      triggerMessageId,
+    )
       .catch((err) => {
         const errMsg = this.opts.store.addMessage(roomId, {
           channelId,
@@ -1094,12 +1207,18 @@ export class CyberproofHostHub extends EventEmitter {
         this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: errMsg });
       })
       .finally(() => {
-        if (this.roomQueues.get(roomId) === next) {
-          this.roomQueues.delete(roomId);
-          this.setRoomStatus(roomId, 'idle', '');
+        const active = this.activeAiRuns.get(roomId);
+        if (active) {
+          active.delete(runId);
+          if (active.size === 0) {
+            this.activeAiRuns.delete(roomId);
+            this.setRoomStatus(roomId, 'idle', '');
+          } else {
+            const firstDetail = active.values().next().value || 'AI working...';
+            this.setRoomStatus(roomId, 'thinking', firstDetail);
+          }
         }
       });
-    this.roomQueues.set(roomId, next);
   }
 
   private resolveTargetUsers(roomId: string, rawTargets: unknown, fallbackUserId: string): string[] {
@@ -1135,6 +1254,8 @@ export class CyberproofHostHub extends EventEmitter {
     triggeredByName: string,
     catchUpMode: boolean,
     channelId = 'general',
+    runId = `run_${Date.now()}`,
+    triggerMessageId?: string,
   ): Promise<void> {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) return;
@@ -1174,8 +1295,15 @@ export class CyberproofHostHub extends EventEmitter {
         const targetUser = this.opts.store.getUser(targetUid) || hostUser;
         const isHostTarget = targetUid === hostUser.id;
         const isRemoteTrigger = triggeredByUserId !== targetUid;
+        const isLocalGpuModel = model.provider === 'local-openai' || model.provider === 'ollama';
+        const grantLocalFullPerms =
+          isLocalGpuModel &&
+          isHostTarget &&
+          room.autoApproveLocalAi !== false &&
+          Boolean(this.opts.getLocalAiFullPerms?.());
         const mustApprove =
           !READ_ONLY_TOOLS.has(toolName) &&
+          !grantLocalFullPerms &&
           (!isHostTarget || isRemoteTrigger || this.opts.getRequireSelfApproval());
 
         if (mustApprove) {
@@ -1235,9 +1363,15 @@ export class CyberproofHostHub extends EventEmitter {
           }
         }
 
-        // Execute locally on Host's bound folder
-        const res = executeRoomTool(room.folderPath, toolName, toolArgs);
+        // Execute locally on Host's bound folder (serialized per-file via fine-grained mutex!)
+        const lockKey = `${roomId}:${String(toolArgs.path || toolArgs.to || toolName)}`;
+        const res = await this.withFileLock(lockKey, () =>
+          executeRoomTool(room.folderPath, toolName, toolArgs),
+        );
         if (res.ok) anyOk = true;
+        if (res.ok && !READ_ONLY_TOOLS.has(toolName)) {
+          this.notifyHostedFilesChanged(roomId, res.filePath ? [res.filePath] : []);
+        }
         let artifactId: string | null = null;
         if (res.diff || toolName === 'run_command') {
           const art = this.opts.store.addArtifact(roomId, {
@@ -1266,7 +1400,7 @@ export class CyberproofHostHub extends EventEmitter {
       return { ok: anyOk, output: resultsSummary.join('\n') || 'Done.' };
     };
 
-    const streamId = `stream_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const streamId = `stream_${runId}`;
     let lastStreamEmit = 0;
     const aiRes = await runRoomAi({
       model,
@@ -1278,6 +1412,7 @@ export class CyberproofHostHub extends EventEmitter {
       secrets,
       cfg: this.opts.getAiConfig(),
       catchUpMode,
+      triggerMessageId,
       invokeTool,
       onStatus: (st, detail) => this.setRoomStatus(roomId, st, detail),
       onStreamDelta: (_delta, fullText) => {
@@ -1326,6 +1461,7 @@ export class CyberproofHostHub extends EventEmitter {
       billedToUserName: hostUser.name,
       tokenUsage: aiRes.usage || null,
       content: aiRes.content,
+      replyToId: triggerMessageId || null,
       thoughts: aiRes.thoughts,
       toolEvents,
     });
@@ -1340,11 +1476,6 @@ export class CyberproofHostHub extends EventEmitter {
 
     if (method === 'OPTIONS') {
       sendJson(res, 204, {});
-      return;
-    }
-
-    if (!this.apiLimiter.allow(ip)) {
-      sendJson(res, 429, { detail: 'Rate limit exceeded. Try again shortly.' });
       return;
     }
 
@@ -1428,6 +1559,11 @@ export class CyberproofHostHub extends EventEmitter {
     const claims = this.verifyRequestForRoom(req, roomId);
     if (!claims) {
       sendJson(res, 403, { detail: 'Forbidden: missing, expired, or cross-room token.' });
+      return;
+    }
+    // Rate-limit per authenticated userId (NOT proxy IP) so multiple teammates behind a tunnel NEVER block each other!
+    if (!this.apiLimiter.allow(`${claims.roomId}:${claims.userId}`)) {
+      sendJson(res, 429, { detail: 'Rate limit exceeded. Try again shortly.' });
       return;
     }
 
@@ -1736,6 +1872,181 @@ export class CyberproofHostHub extends EventEmitter {
         sendJson(res, 200, { deleted });
       } catch (err) {
         sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    // --- Shared Project File Explorer, Offline Auto Push/Pull Sync & Shared Host Local GPU AI ---
+
+    if (method === 'GET' && sub === 'files') {
+      try {
+        const manifest = this.getHostedRoomFilesManifest(roomId);
+        sendJson(res, 200, manifest);
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Failed to list files.' });
+      }
+      return;
+    }
+
+    if (method === 'GET' && sub === 'files/content') {
+      const relPath = u.searchParams.get('path') || '';
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room || !room.folderPath) {
+        sendJson(res, 400, { detail: 'No project folder bound on Host.' });
+        return;
+      }
+      try {
+        const file = readJailedFileForSync(room.folderPath, relPath);
+        sendJson(res, 200, file);
+      } catch (err) {
+        sendJson(res, 404, { detail: err instanceof Error ? err.message : 'File not found.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'files/write') {
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room || !room.folderPath) {
+        sendJson(res, 400, { detail: 'No project folder bound on Host.' });
+        return;
+      }
+      const body = await readBodyLimited(req);
+      const relPath = String(body.path || '');
+      const content = String(body.content || '');
+      const encoding = body.encoding === 'base64' ? 'base64' : 'utf8';
+      try {
+        const result = await this.withFileLock(`${roomId}:${relPath}`, () =>
+          writeJailedSyncPayloads(room.folderPath, [{ path: relPath, content, encoding }]),
+        );
+        const rev = this.notifyHostedFilesChanged(roomId, result.written);
+        sendJson(res, 200, { ok: true, revision: rev, written: result.written });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Failed to write file.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'sync/pull') {
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room || !room.folderPath) {
+        sendJson(res, 200, { revision: room?.filesRevision || 1, files: [] });
+        return;
+      }
+      const body = await readBodyLimited(req);
+      const paths = Array.isArray(body.paths) ? body.paths.map(String).slice(0, 120) : [];
+      const files: SyncFilePayload[] = [];
+      for (const rel of paths) {
+        try {
+          files.push(readJailedFileForSync(room.folderPath, rel));
+        } catch {
+          // skip missing or oversized file
+        }
+      }
+      sendJson(res, 200, { revision: room.filesRevision || 1, files });
+      return;
+    }
+
+    if (method === 'POST' && sub === 'sync/push') {
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room || !room.folderPath) {
+        sendJson(res, 400, { detail: 'No project folder bound on Host.' });
+        return;
+      }
+      const body = await readBodyLimited(req);
+      const rawFiles = Array.isArray(body.files) ? (body.files as SyncFilePayload[]) : [];
+      try {
+        const result = await this.withFileLock(`${roomId}:__sync_batch__`, () =>
+          writeJailedSyncPayloads(room.folderPath, rawFiles),
+        );
+        const changed = [...result.written, ...result.deleted];
+        const rev = changed.length > 0 ? this.notifyHostedFilesChanged(roomId, changed) : (room.filesRevision || 1);
+        sendJson(res, 200, { ok: true, revision: rev, ...result });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Sync push failed.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'settings') {
+      const body = await readBodyLimited(req);
+      try {
+        const updatedRoom = this.setAutoApproveLocalAiAsActor(
+          roomId,
+          claims.userId,
+          Boolean(body.autoApproveLocalAi),
+        );
+        sendJson(res, 200, { room: updatedRoom });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    // List Host's ready Local GPU AI models so teammates can use them in Main GC AND private Solo AI chats!
+    if (method === 'GET' && sub === 'local-ai/models') {
+      const locals = await this.getHostSharedLocalModels();
+      sendJson(res, 200, { models: locals });
+      return;
+    }
+
+    // Concurrent Private Solo AI Proxy -> forwards directly to Host's Local GPU llama-server / Ollama (ZERO logging on Host!)
+    if (method === 'POST' && sub === 'local-ai/chat') {
+      const locals = await this.getHostSharedLocalModels();
+      if (locals.length === 0) {
+        sendJson(res, 503, {
+          detail: 'Host Local GPU AI server is not running right now. Ask the Host to click "Start Local GPU AI".',
+        });
+        return;
+      }
+      const body = await readBodyLimited(req);
+      const requestedId = String(body.modelId || '');
+      const target = locals.find((m) => m.id === requestedId || m.model === requestedId) || locals[0];
+
+      try {
+        if (target.provider === 'local-openai') {
+          const [baseUrl, actualModel] = target.model.split('|');
+          const upstream = await fetch(`${baseUrl.replace(/\/$/, '')}/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: actualModel,
+              messages: Array.isArray(body.messages) ? body.messages : [],
+              temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
+              stream: false,
+              ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools, tool_choice: 'auto' } : {}),
+            }),
+          });
+          const rawText = await upstream.text();
+          res.writeHead(upstream.status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(rawText);
+          return;
+        }
+        // Ollama provider fallback
+        const ollamaBase = (this.opts.getAiConfig().ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
+        const upstream = await fetch(`${ollamaBase}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: target.model,
+            messages: Array.isArray(body.messages) ? body.messages : [],
+            temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
+            stream: false,
+            ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
+          }),
+        });
+        const rawText = await upstream.text();
+        res.writeHead(upstream.status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(rawText);
+      } catch (err) {
+        sendJson(res, 502, {
+          detail: `Host Local GPU AI proxy error: ${err instanceof Error ? err.message : String(err)}`,
+        });
       }
       return;
     }

@@ -1,15 +1,27 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { EventEmitter } from 'events';
 import { CyberproofHostHub } from './hub';
 import { performRemoteJoin, RemoteRoomClient } from './remoteClient';
 import { decodeInviteToken, encodeInviteToken } from './security';
 import { WorkspaceGcStore } from './store';
+import {
+  collectLocalPayloadsForPush,
+  computePathsToPull,
+  ensureDefaultProjectFolder,
+  readJailedFileForSync,
+  writeJailedSyncPayloads,
+} from './syncEngine';
 import type {
+  AiModelDescriptor,
   ChatAttachment,
   ChatMessage,
   JoinedRemoteRoomRecord,
+  ProjectSyncManifest,
   RoomApproval,
   RoomBundle,
   RoomSummary,
+  SyncFilePayload,
   TunnelStatus,
   UserIdentity,
 } from './types';
@@ -143,6 +155,12 @@ export class FederationManager extends EventEmitter {
       myRemoteUserId: joined.user.id,
       cachedName: joined.bundle.room.name || decoded.n || 'Group Chat',
       projectTag: joined.bundle.room.projectTag || 'Remote',
+      localFolderPath:
+        existing?.localFolderPath ||
+        ensureDefaultProjectFolder(
+          joined.bundle.room.name || decoded.n || 'project',
+          decoded.r.slice(-5),
+        ),
       joinedAt: new Date().toISOString(),
     };
     this.store.saveJoinedRemoteRoom(rec);
@@ -427,6 +445,159 @@ export class FederationManager extends EventEmitter {
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Remote Group Chat unavailable.');
     await client.directRenameMember(targetUserId, newName);
+  }
+
+  async setAutoApproveLocalAi(roomKey: string, enabled: boolean): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.setAutoApproveLocalAiAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, enabled);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.setAutoApproveLocalAi(enabled);
+  }
+
+  // --- Shared File Explorer, Offline Auto Pull/Push Mirror & Host Shared Local AI ---
+
+  async fetchProjectManifest(roomKey: string): Promise<ProjectSyncManifest> {
+    if (roomKey.startsWith('local:')) {
+      return this.hub.getHostedRoomFilesManifest(roomKey.slice('local:'.length));
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.fetchFilesManifest();
+  }
+
+  async readProjectFile(roomKey: string, relPath: string): Promise<SyncFilePayload> {
+    if (roomKey.startsWith('local:')) {
+      const room = this.store.getHostedRoom(roomKey.slice('local:'.length));
+      if (!room || !room.folderPath) throw new Error('No folder bound to this Group Chat.');
+      return readJailedFileForSync(room.folderPath, relPath);
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.readFileContent(relPath);
+  }
+
+  async writeProjectFile(roomKey: string, relPath: string, content: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      const room = this.store.getHostedRoom(roomId);
+      if (!room || !room.folderPath) throw new Error('No folder bound to this Group Chat.');
+      writeJailedSyncPayloads(room.folderPath, [{ path: relPath, content, encoding: 'utf8' }]);
+      this.hub.notifyHostedFilesChanged(roomId, [relPath]);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.writeFileContent(relPath, content, 'utf8');
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (rec?.localFolderPath) {
+      writeJailedSyncPayloads(rec.localFolderPath, [{ path: relPath, content, encoding: 'utf8' }]);
+    }
+  }
+
+  async syncPullRemoteRoom(
+    roomKey: string,
+    overrideLocalFolder?: string,
+  ): Promise<{ localMirrorPath: string; pulledCount: number; totalFiles: number; revision: number }> {
+    if (roomKey.startsWith('local:')) {
+      const manifest = await this.fetchProjectManifest(roomKey);
+      const room = this.store.getHostedRoom(roomKey.slice('local:'.length));
+      return {
+        localMirrorPath: room?.folderPath || '',
+        pulledCount: 0,
+        totalFiles: manifest.files.filter((f) => f.type === 'file').length,
+        revision: manifest.revision,
+      };
+    }
+    const client = this.remoteClients.get(roomKey);
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!client || !rec) throw new Error('Remote Group Chat unavailable.');
+
+    let localDir = overrideLocalFolder || rec.localFolderPath || '';
+    if (!localDir) {
+      localDir = ensureDefaultProjectFolder(rec.cachedName || 'project', rec.remoteRoomId.slice(-5));
+      this.store.setRemoteRoomLocalFolder(roomKey, localDir);
+    }
+    fs.mkdirSync(localDir, { recursive: true });
+
+    const manifest = await client.fetchFilesManifest();
+    const { pathsToPull, dirsToEnsure } = computePathsToPull(manifest, localDir);
+    for (const d of dirsToEnsure) {
+      try {
+        fs.mkdirSync(path.join(localDir, d), { recursive: true });
+      } catch {
+        // ignore invalid dir
+      }
+    }
+
+    let pulledCount = 0;
+    for (let i = 0; i < pathsToPull.length; i += 40) {
+      const chunk = pathsToPull.slice(i, i + 40);
+      const batch = await client.pullSyncBatch(chunk);
+      const res = writeJailedSyncPayloads(localDir, batch.files || []);
+      pulledCount += res.written.length;
+    }
+
+    return {
+      localMirrorPath: localDir,
+      pulledCount,
+      totalFiles: manifest.files.filter((f) => f.type === 'file').length,
+      revision: manifest.revision,
+    };
+  }
+
+  async syncPushRemoteRoom(
+    roomKey: string,
+    specificRelPaths?: string[],
+    overrideLocalFolder?: string,
+  ): Promise<{ pushedCount: number; deletedCount: number; revision: number }> {
+    if (roomKey.startsWith('local:')) {
+      const rev = this.hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), specificRelPaths || []);
+      return { pushedCount: specificRelPaths?.length || 0, deletedCount: 0, revision: rev };
+    }
+    const client = this.remoteClients.get(roomKey);
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!client || !rec) throw new Error('Remote Group Chat unavailable.');
+    const localDir = overrideLocalFolder || rec.localFolderPath || '';
+    if (!localDir || !fs.existsSync(localDir)) {
+      return { pushedCount: 0, deletedCount: 0, revision: 0 };
+    }
+    const manifest = await client.fetchFilesManifest().catch(() => null);
+    const payloads = collectLocalPayloadsForPush(localDir, manifest, specificRelPaths);
+    if (payloads.length === 0) {
+      return { pushedCount: 0, deletedCount: 0, revision: manifest?.revision || 0 };
+    }
+    const res = await client.pushSyncBatch(payloads);
+    return {
+      pushedCount: res.written.length,
+      deletedCount: res.deleted.length,
+      revision: res.revision,
+    };
+  }
+
+  async fetchHostSharedLocalModels(roomKey: string): Promise<AiModelDescriptor[]> {
+    if (roomKey.startsWith('local:')) {
+      return this.hub.getHostSharedLocalModels();
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) return [];
+    return client.fetchSharedLocalModels();
+  }
+
+  async proxyHostLocalAiChat(
+    roomKey: string,
+    payload: {
+      modelId?: string;
+      messages: Array<Record<string, unknown>>;
+      tools?: Array<Record<string, unknown>>;
+      temperature?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.proxyLocalAiChat(payload);
   }
 
   decideApproval(roomKey: string, approvalId: string, decision: 'approved' | 'denied'): RoomApproval | null {

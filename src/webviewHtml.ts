@@ -936,6 +936,52 @@ export function buildChatWebviewHtml(): string {
       user-select: none;
     }
 
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .file-row:hover {
+      background: var(--gc-hover);
+      border-color: var(--gc-border);
+    }
+    .file-list {
+      max-height: 230px;
+      overflow-y: auto;
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .gpu-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 13px;
+      border-radius: var(--gc-radius-md);
+      background: color-mix(in srgb, var(--gc-added) 11%, var(--gc-bg));
+      border: 1px solid color-mix(in srgb, var(--gc-added) 38%, var(--gc-border));
+      margin-bottom: 8px;
+    }
+    .sync-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.78em;
+      padding: 2px 9px;
+      border-radius: var(--gc-radius-pill);
+      background: color-mix(in srgb, var(--gc-added) 14%, transparent);
+      color: var(--gc-added);
+      font-weight: 600;
+    }
+
     @keyframes pulseDot {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.35; }
@@ -961,6 +1007,10 @@ export function buildChatWebviewHtml(): string {
       soloMessages: [],
       tokenUsage: null,
       agyStatus: { installed: false, binaryPath: '', authenticated: false, groups: [], quotas: [], checkedAt: '' },
+      localAiStatus: { running: false, url: 'http://127.0.0.1:8080/v1', binaryPath: '', modelPath: '', modelName: '', parallelSlots: 4 },
+      projectManifest: null,
+      syncStatus: null,
+      localMirrorPath: '',
       myUserId: '',
       localUser: { id: '', name: 'Developer' },
       bundle: null,
@@ -971,11 +1021,13 @@ export function buildChatWebviewHtml(): string {
       googleEmail: '',
     };
 
-    let drawer = null; // null | 'info' | 'invite' | 'models' | 'usage' | 'poll' | 'schedule' | 'create' | 'join' | 'channel'
+    let drawer = null; // null | 'files' | 'info' | 'invite' | 'models' | 'usage' | 'poll' | 'schedule' | 'create' | 'join' | 'channel'
     let replyTo = null;
     let draftText = '';
+    let fileFilterText = '';
     let pendingAttachments = [];
-    let liveStream = null;
+    /** Supports multiple concurrent AI streams simultaneously (zero blocking!) */
+    let liveStreams = {}; // streamId -> { roomKey, channelId, streamId, senderName, text }
     let typingPeers = {}; // userId -> { name, timer }
     let lightboxSrc = null;
     let toastMsg = '';
@@ -1231,10 +1283,53 @@ export function buildChatWebviewHtml(): string {
       if (drawer === 'create') {
         return '<div class="drawer">'
           + '<div class="drawer-head"><span>✨ New Group Chat</span><button class="tbtn" data-close-drawer>✕</button></div>'
-          + '<div class="drawer-desc">Create an isolated coding Group Chat with its own folder sandbox, channels, polls, and AI assistants. You become the permanent Owner & Admin.</div>'
+          + '<div class="drawer-desc">Creates an isolated coding Group Chat with its own dedicated project folder (auto-provisioned in <code>~/WorkspaceXC-Projects</code> if none is open — <strong>zero VS Code reload</strong>), auto-attached Local GPU AI, channels, polls &amp; offline sync.</div>'
           + '<input id="newRoomName" class="field" placeholder="e.g. proximity-mesh, hackathon-squad" />'
-          + '<label class="row muted"><input id="bindCurrentChk" type="checkbox" checked /> Bind current VS Code folder (so AI can read/edit project files with your approval)</label>'
+          + '<label class="row muted"><input id="bindCurrentChk" type="checkbox" checked /> Bind current VS Code folder (otherwise auto-create a dedicated folder with zero reload)</label>'
           + '<div class="row"><button class="btn-primary" id="doCreateRoom">Create Group Chat</button></div>'
+          + '</div>';
+      }
+
+      if (drawer === 'files' && room) {
+        const mf = state.projectManifest;
+        const ss = state.syncStatus;
+        const allFiles = (mf && mf.files ? mf.files : []).filter((f) => f.type === 'file');
+        const q = fileFilterText.trim().toLowerCase();
+        const filtered = q ? allFiles.filter((f) => f.path.toLowerCase().includes(q)) : allFiles;
+        const fmtSize = (b) => b >= 1024 * 1024 ? (b / (1024 * 1024)).toFixed(1) + ' MB' : b >= 1024 ? (b / 1024).toFixed(1) + ' KB' : b + ' B';
+        return '<div class="drawer">'
+          + '<div class="drawer-head">'
+          + '<span>📁 Project Files &amp; Offline Sync (' + allFiles.length + ')</span>'
+          + '<div style="display:flex;gap:4px;align-items:center;">'
+          + (ss ? '<span class="sync-pill">' + (ss.state === 'syncing' ? '↻ Syncing' : ss.state === 'error' ? '⚠ Error' : '✓ Synced') + '</span>' : '')
+          + '<button class="tbtn" data-close-drawer>✕</button></div></div>'
+          + '<div class="drawer-desc">Every member automatically keeps a synced offline copy on disk. Click any file to edit it directly in VS Code — saving (<code>Ctrl+S</code>) auto-pushes changes to the Host and auto-pulls to teammates!</div>'
+          + '<div class="card-row">'
+          + '<div style="min-width:0;">'
+          + '<div style="font-weight:600;">' + (isHosted ? 'Host Project Folder' : 'Your Offline Mirror Folder') + (mf && mf.branchName ? ' · <span class="mono">' + esc(mf.branchName) + '</span>' : '') + '</div>'
+          + '<div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;">' + esc(state.localMirrorPath || room.folderPath || 'Auto-provisioning...') + '</div>'
+          + (ss && ss.detail ? '<div class="muted">' + esc(ss.detail) + '</div>' : '')
+          + '</div>'
+          + '<button class="btn-sec" id="doChangeMirrorFolder" title="Switch folder live without reloading VS Code">Change Folder</button>'
+          + '</div>'
+          + '<div class="row">'
+          + '<button class="btn-primary" id="doCreateFile">+ New File</button>'
+          + '<button class="btn-sec" id="doSyncPull">⬇ Pull Now</button>'
+          + '<button class="btn-sec" id="doSyncPush">⬆ Push Now</button>'
+          + (mf && mf.hasGitRemote ? '<button class="btn-sec" id="doGitSync">🔀 Git Pull/Push</button>' : '')
+          + '<button class="btn-sec" id="doRefreshFiles">↻</button>'
+          + '</div>'
+          + '<div class="row"><input id="fileFilterInput" class="field" value="' + esc(fileFilterText) + '" placeholder="Filter files (e.g. src/, .ts, .py)..." /></div>'
+          + '<div class="file-list">'
+          + (filtered.length
+            ? filtered.slice(0, 120).map((f) =>
+                '<div class="file-row" data-open-file="' + esc(f.path) + '" title="Open in VS Code Editor (auto-syncs on save)">'
+                + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ' + esc(f.path) + '</span>'
+                + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
+                + '</div>'
+              ).join('')
+            : '<div class="muted" style="padding:12px 4px;text-align:center;">' + (allFiles.length ? 'No matching files.' : 'Folder is empty — click + New File or ask @local-coder to scaffold your project!') + '</div>')
+          + '</div>'
           + '</div>';
       }
 
@@ -1278,9 +1373,15 @@ export function buildChatWebviewHtml(): string {
           + '<div class="stat-card"><div class="stat-val">' + (room.channels || []).length + '</div><div class="stat-lbl">Channels</div></div>'
           + '</div>'
           + '<div class="card-row">'
-          + '<div><div style="font-weight:600;">Project Folder Sandbox</div><div class="muted mono">' + esc(room.folderPath || 'No folder bound yet') + '</div></div>'
-          + (isHosted ? '<button class="btn-sec" id="doBindFolder">Change Folder</button>' : '')
+          + '<div><div style="font-weight:600;">Project Folder Sandbox (Zero-Reload Binding)</div><div class="muted mono">' + esc(state.localMirrorPath || room.folderPath || 'Auto-provisioned on disk') + '</div></div>'
+          + '<button class="btn-sec" id="doChangeMirrorFolder">Change Folder</button>'
           + '</div>'
+          + (amAdmin
+            ? '<div class="card-row">'
+              + '<div><div style="font-weight:600;">⚡ Local GPU AI Full Permissions</div><div class="muted">Allow Host&#39;s Local Coding AI to read, write, create, delete &amp; run commands inside this project folder automatically.</div></div>'
+              + '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="chkLocalFullPerms" ' + (room.autoApproveLocalAi !== false ? 'checked' : '') + ' /> <strong>Full</strong></label>'
+              + '</div>'
+            : '')
           + '<div style="font-weight:700;margin-top:12px;">Connected AI Models (' + (room.aiModels || []).length + ')</div>'
           + ((room.aiModels || []).length
             ? '<div class="row">' + room.aiModels.map((m) => '<span class="badge">' + esc(m.label) + ' (' + esc(m.mention) + ')</span>').join('') + '</div>'
@@ -1426,9 +1527,17 @@ export function buildChatWebviewHtml(): string {
       if (drawer === 'models') {
         const addedIds = new Set((room && room.aiModels || []).map((m) => m.id));
         const agy = state.agyStatus || {};
+        const lAi = state.localAiStatus || {};
         return '<div class="drawer">'
-          + '<div class="drawer-head"><span>✦ AI Models &amp; Google Account</span><button class="tbtn" data-close-drawer>✕</button></div>'
-          + '<div class="drawer-desc">Add AI assistants to <strong>#' + esc(room ? room.name : 'Group Chat') + '</strong> and mention them with <code>@neon</code>, <code>@carbon</code>, <code>@flash</code>, etc. Every member bills ONLY their own signed-in account.</div>'
+          + '<div class="drawer-head"><span>✦ AI Models (Local GPU Priority + Cloud)</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-desc"><strong>Local GPU Coding AI</strong> runs first with full read/write/shell permissions and <strong>4 concurrent slots</strong> — shared with all teammates in Main GC AND their private <code>🔒 Solo AI</code> chats (zero cloud queue lag!). Mention <code>@local-coder</code>, <code>@neon</code>, <code>@carbon</code>, etc.</div>'
+          + '<div class="gpu-banner">'
+          + '<div style="min-width:0;">'
+          + '<div style="font-weight:700;">' + (lAi.running ? '⚡ Local GPU Coding AI Active ✓' : '⚡ Local GPU Coding AI (RTX 4070)') + '</div>'
+          + '<div class="muted">' + (lAi.running ? esc(lAi.modelName || 'Qwen2.5-Coder-7B') + ' · 4 concurrent slots · Shared with team' : 'Start local llama-server to replace slow free cloud models with instant GPU coding AI.') + '</div>'
+          + '</div>'
+          + '<button class="' + (lAi.running ? 'btn-sec' : 'btn-primary') + '" id="doStartLocalAi">' + (lAi.running ? '↻ Check GPU' : '▶ Start Local GPU') + '</button>'
+          + '</div>'
           + '<div class="card-row">'
           + '<div>'
           + '<div style="font-weight:700;">' + (agy.authenticated ? '✦ Google Antigravity Connected ✓' : '✦ Google Antigravity Sign-In') + '</div>'
@@ -1646,12 +1755,15 @@ export function buildChatWebviewHtml(): string {
           + '</div></div>';
       }
 
-      if (liveStream && liveStream.roomKey === state.activeRoomKey && (liveStream.channelId || 'general') === chId) {
+      const activeStreamList = Object.values(liveStreams).filter(
+        (ls) => ls && ls.roomKey === state.activeRoomKey && (ls.channelId || 'general') === chId,
+      );
+      for (const ls of activeStreamList) {
         html += '<div class="msg-row ai">'
           + '<div class="avatar" style="background:var(--gc-accent)">✦</div>'
           + '<div class="msg-col"><div class="bubble">'
-          + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(liveStream.senderName || 'AI') + '</span><span class="pulse-dot"></span></div>'
-          + '<div class="msg-body">' + renderMarkdown(liveStream.text || 'Thinking...') + '</div>'
+          + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(ls.senderName || 'AI') + '</span><span class="pulse-dot"></span></div>'
+          + '<div class="msg-body">' + renderMarkdown(ls.text || 'Thinking...') + '</div>'
           + '</div></div></div>';
       }
 
@@ -1704,6 +1816,7 @@ export function buildChatWebviewHtml(): string {
           : '')
         + '</div>'
         + '<div class="icon-row">'
+        + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" title="Shared Project Files &amp; Offline Mirror Sync">📁 Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
         + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" title="Live Cross-Platform Antigravity Usage">'
         + ringSvg(quotaBadge.pct, quotaBadge.disabled, 16)
         + '<span>' + esc(quotaBadge.text) + '</span></button>'
@@ -1878,6 +1991,7 @@ export function buildChatWebviewHtml(): string {
           drawer = drawer === target ? null : target;
           if (drawer === 'models') vscode.postMessage({ type: 'refreshModels' });
           if (drawer === 'usage') vscode.postMessage({ type: 'refreshQuota' });
+          if (drawer === 'files') vscode.postMessage({ type: 'refreshFiles' });
           render();
         });
       });
@@ -1953,7 +2067,51 @@ export function buildChatWebviewHtml(): string {
       if (doRotateInvite) doRotateInvite.addEventListener('click', () => vscode.postMessage({ type: 'rotateInvite' }));
 
       const doBindFolder = document.getElementById('doBindFolder');
-      if (doBindFolder) doBindFolder.addEventListener('click', () => vscode.postMessage({ type: 'bindFolder' }));
+      if (doBindFolder) doBindFolder.addEventListener('click', () => vscode.postMessage({ type: 'changeMirrorFolder' }));
+
+      const doChangeMirrorFolder = document.getElementById('doChangeMirrorFolder');
+      if (doChangeMirrorFolder) doChangeMirrorFolder.addEventListener('click', () => vscode.postMessage({ type: 'changeMirrorFolder' }));
+
+      const doCreateFile = document.getElementById('doCreateFile');
+      if (doCreateFile) doCreateFile.addEventListener('click', () => vscode.postMessage({ type: 'createProjectFile' }));
+
+      const doSyncPull = document.getElementById('doSyncPull');
+      if (doSyncPull) doSyncPull.addEventListener('click', () => vscode.postMessage({ type: 'syncPullNow' }));
+
+      const doSyncPush = document.getElementById('doSyncPush');
+      if (doSyncPush) doSyncPush.addEventListener('click', () => vscode.postMessage({ type: 'syncPushNow' }));
+
+      const doGitSync = document.getElementById('doGitSync');
+      if (doGitSync) doGitSync.addEventListener('click', () => vscode.postMessage({ type: 'gitSyncNow' }));
+
+      const doRefreshFiles = document.getElementById('doRefreshFiles');
+      if (doRefreshFiles) doRefreshFiles.addEventListener('click', () => vscode.postMessage({ type: 'refreshFiles' }));
+
+      const fileFilterInput = document.getElementById('fileFilterInput');
+      if (fileFilterInput) {
+        fileFilterInput.addEventListener('input', () => {
+          fileFilterText = fileFilterInput.value;
+          render();
+          const re = document.getElementById('fileFilterInput');
+          if (re) { re.focus(); re.setSelectionRange(fileFilterText.length, fileFilterText.length); }
+        });
+      }
+
+      document.querySelectorAll('[data-open-file]').forEach((row) => {
+        row.addEventListener('click', () => {
+          vscode.postMessage({ type: 'openProjectFile', path: row.getAttribute('data-open-file') });
+        });
+      });
+
+      const doStartLocalAi = document.getElementById('doStartLocalAi');
+      if (doStartLocalAi) doStartLocalAi.addEventListener('click', () => vscode.postMessage({ type: 'startLocalAi' }));
+
+      const chkLocalFullPerms = document.getElementById('chkLocalFullPerms');
+      if (chkLocalFullPerms) {
+        chkLocalFullPerms.addEventListener('change', () => {
+          vscode.postMessage({ type: 'toggleLocalAiFullPerms', enabled: Boolean(chkLocalFullPerms.checked) });
+        });
+      }
 
       const doRefreshQuota = document.getElementById('doRefreshQuota');
       if (doRefreshQuota) doRefreshQuota.addEventListener('click', () => vscode.postMessage({ type: 'refreshQuota' }));
@@ -2314,13 +2472,25 @@ export function buildChatWebviewHtml(): string {
         state = { ...state, ...msg.payload };
         busyAddModels.clear();
         if (prevKey !== state.activeRoomKey) {
-          liveStream = null;
+          liveStreams = {};
           typingPeers = {};
         }
         render();
       } else if (msg.type === 'agyStatus') {
         state.agyStatus = msg.agyStatus;
         render();
+      } else if (msg.type === 'localAiStatus') {
+        state.localAiStatus = msg.localAiStatus;
+        render();
+      } else if (msg.type === 'projectFiles') {
+        if (!msg.roomKey || msg.roomKey === state.activeRoomKey) {
+          state.projectManifest = msg.manifest;
+          state.syncStatus = msg.syncStatus;
+          if (msg.syncStatus && msg.syncStatus.localMirrorPath) {
+            state.localMirrorPath = msg.syncStatus.localMirrorPath;
+          }
+          render();
+        }
       } else if (msg.type === 'pickedImages' && Array.isArray(msg.images)) {
         for (const item of msg.images.slice(0, 4 - pendingAttachments.length)) {
           const dataUrl = 'data:' + item.mimeType + ';base64,' + item.dataBase64;
@@ -2330,7 +2500,9 @@ export function buildChatWebviewHtml(): string {
         render();
       } else if (msg.type === 'streamDelta') {
         const p = msg.payload || {};
-        liveStream = p.done ? null : p;
+        const sid = p.streamId || 'default';
+        if (p.done) delete liveStreams[sid];
+        else liveStreams[sid] = p;
         render();
       } else if (msg.type === 'typing') {
         const p = msg.payload || {};

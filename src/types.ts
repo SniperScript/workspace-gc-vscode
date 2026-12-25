@@ -217,9 +217,45 @@ export interface RoomArtifact {
   createdAt: string;
 }
 
+export interface ProjectFileEntry {
+  path: string;
+  type: 'file' | 'dir';
+  size: number;
+  mtimeMs: number;
+  sha256?: string;
+}
+
+export interface ProjectSyncManifest {
+  roomId: string;
+  folderName: string;
+  branchName: string;
+  revision: number;
+  hasGitRemote: boolean;
+  files: ProjectFileEntry[];
+  generatedAt: string;
+}
+
+export interface SyncFilePayload {
+  path: string;
+  content: string;
+  encoding: 'utf8' | 'base64';
+  deleted?: boolean;
+  sha256?: string;
+}
+
+export interface SyncStatus {
+  state: 'idle' | 'syncing' | 'synced' | 'error';
+  localMirrorPath: string;
+  fileCount: number;
+  revision: number;
+  lastSyncedAt: string;
+  detail: string;
+}
+
 export interface RoomStatus {
   state: 'idle' | 'thinking' | 'tool_call' | 'waiting_approval';
   detail: string;
+  activeRuns?: number;
 }
 
 export interface RoomSummary {
@@ -242,6 +278,9 @@ export interface RoomSummary {
   folderPath: string;
   branchName: string;
   allowPeerDirectEdit: boolean;
+  autoApproveLocalAi: boolean;
+  filesRevision: number;
+  sharedLocalModels?: AiModelDescriptor[];
   notes: string;
   messageCount: number;
   lastMessagePreview: string;

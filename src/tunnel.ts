@@ -24,7 +24,7 @@ export async function verifyTunnelHealth(baseUrl: string, retries = 3): Promise<
       const res = await fetch(`${clean}/api/health`, {
         headers: {
           'bypass-tunnel-reminder': 'true',
-          'User-Agent': 'workspace-gc-vscode/0.3.0',
+          'User-Agent': 'workspace-gc-vscode/0.5.0',
         },
         signal: ctrl.signal,
       });
@@ -50,7 +50,7 @@ export class TunnelController {
   private lastPort = 0;
   private lastPreferred: TunnelProviderName = 'auto';
   private lastOnUpdate?: (st: TunnelStatus) => void;
-  private readonly preferredSubdomain = `wsgc-${crypto.randomBytes(5).toString('hex')}`;
+  private readonly preferredSubdomain: string;
   private state: TunnelStatus = {
     status: 'stopped',
     publicUrl: '',
@@ -58,6 +58,13 @@ export class TunnelController {
     verified: false,
     error: '',
   };
+
+  constructor(persistedSubdomain?: string) {
+    this.preferredSubdomain =
+      persistedSubdomain && /^[a-z0-9-]+$/i.test(persistedSubdomain)
+        ? persistedSubdomain
+        : `wsgc-${crypto.randomBytes(5).toString('hex')}`;
+  }
 
   getState(): TunnelStatus {
     return { ...this.state };

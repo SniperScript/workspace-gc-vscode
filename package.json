@@ -1,8 +1,8 @@
 {
   "name": "workspace-gc",
   "displayName": "Workspace (XC) — Group Chat",
-  "description": "Cyberproof multiplayer coding group chats inside VS Code — WhatsApp-style rooms, polls, scheduled AI prompts, real Antigravity quota, and multi-user collaboration.",
-  "version": "0.4.0",
+  "description": "Cyberproof multiplayer coding group chats inside VS Code — shared Local GPU AI, live file explorer, offline auto push/pull sync, concurrent multi-user rooms, WhatsApp admin, polls & Antigravity quota.",
+  "version": "0.5.0",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -116,6 +116,11 @@
         "command": "workspaceGc.setupAntigravityCli",
         "title": "Group Chat: Install & Sign In Antigravity CLI (Neon / Carbon / Quota %)",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "workspaceGc.startLocalAi",
+        "title": "Group Chat: Start / Check Local GPU Coding AI (llama-server)",
+        "icon": "$(server-process)"
       }
     ],
     "menus": {
@@ -217,6 +222,31 @@
           "default": "http://127.0.0.1:1234/v1",
           "description": "Local LM Studio / OpenAI-compatible server URL."
         },
+        "workspaceGc.localAiUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8080/v1",
+          "description": "Primary Local GPU Coding AI (llama-server) OpenAI-compatible URL. Prioritized ahead of free cloud models and shared with teammates."
+        },
+        "workspaceGc.localAiFullPerms": {
+          "type": "boolean",
+          "default": true,
+          "description": "Grant the Host's Local Coding AI full read/write/create/delete/shell permissions inside each GC's jailed project folder (diff artifacts still logged)."
+        },
+        "workspaceGc.autoSyncFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically pull & push project files between Host and teammates so everyone keeps an offline copy on disk."
+        },
+        "workspaceGc.autoGitSync": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also automatically run git pull --rebase and git push when the bound project folder has a configured Git remote."
+        },
+        "workspaceGc.defaultProjectsDir": {
+          "type": "string",
+          "default": "",
+          "description": "Base folder for auto-provisioned Group Chat directories & offline mirrors (defaults to ~/WorkspaceXC-Projects)."
+        },
         "workspaceGc.customOpenAiUrl": {
           "type": "string",
           "default": "",
@@ -259,7 +289,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.4.0.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.5.0.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

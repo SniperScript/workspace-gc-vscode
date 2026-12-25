@@ -1005,3 +1005,240 @@ test('7. v0.4.0: Real Agy Quota Parser, WhatsApp Admin 403s, Locked Names, Polls
     fs.rmSync(f2Dir, { recursive: true, force: true });
   }
 });
+
+test('8. v0.5.0: Shared File Explorer, Offline Auto Pull/Push Mirror, True Multi-User AI Concurrency, Full Perms Local AI & Private Solo Proxy', async () => {
+  const { discoverModels } = require('../out/ai.js');
+
+  // Concurrent local OpenAI-compatible mock GPU server (records max in-flight concurrency + supports SSE + tool calls!)
+  let currentInFlight = 0;
+  let maxInFlight = 0;
+  const mockGpuServer = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'Qwen2.5-Coder-7B-Instruct-OBLITERATED' }] }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      currentInFlight += 1;
+      if (currentInFlight > maxInFlight) maxInFlight = currentInFlight;
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const msgs = body.messages || [];
+      const lastUser = [...msgs].reverse().find((m) => m.role === 'user')?.content || '';
+      const hasTool = msgs.some((m) => m.role === 'tool');
+
+      setTimeout(() => {
+        currentInFlight -= 1;
+        if (!hasTool && String(lastUser).includes('CREATE_AUTO_FILE')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_auto_1',
+                        type: 'function',
+                        function: {
+                          name: 'write_file',
+                          arguments: JSON.stringify({
+                            path: 'auto_created.ts',
+                            content: 'export const power = "local-gpu-full-perms";\n',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+
+        if (body.stream) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(
+            'data: ' +
+              JSON.stringify({ choices: [{ delta: { content: 'Parallel GPU reply: ' } }] }) +
+              '\n\n',
+          );
+          res.write(
+            'data: ' +
+              JSON.stringify({
+                choices: [{ delta: { content: String(lastUser).slice(0, 140) } }],
+                usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+              }) +
+              '\n\n',
+          );
+          res.write('data: [DONE]\n\n');
+          res.end();
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: `Private Solo GPU reply for: ${String(lastUser).slice(0, 40)}`,
+                  },
+                },
+              ],
+            }),
+          );
+        }
+      }, 280);
+    });
+  });
+
+  await new Promise((r) => mockGpuServer.listen(0, '127.0.0.1', r));
+  const gpuPort = mockGpuServer.address().port;
+  const gpuBaseUrl = `http://127.0.0.1:${gpuPort}/v1`;
+
+  const hostProj = mkTempDir('v5-host-proj');
+  const f1Mirror = mkTempDir('v5-f1-mirror');
+  const f2Mirror = mkTempDir('v5-f2-mirror');
+  const hostStoreDir = mkTempDir('v5-host-store');
+  const f1StoreDir = mkTempDir('v5-f1-store');
+  const f2StoreDir = mkTempDir('v5-f2-store');
+
+  const mkNode = (storeDir, withLocalGpu) => {
+    const s = new WorkspaceGcStore(storeDir);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: () => ({
+        ollamaUrl: 'http://127.0.0.1:65530',
+        lmStudioUrl: 'http://127.0.0.1:65530/v1',
+        localAiUrl: withLocalGpu ? gpuBaseUrl : 'http://127.0.0.1:65530/v1',
+        customOpenAiUrl: '',
+        customOpenAiModel: '',
+        googleCloudProject: '',
+        googleOAuthClientId: '',
+      }),
+      getRequireSelfApproval: () => true,
+      getLocalAiFullPerms: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+
+  const host = mkNode(hostStoreDir, true);
+  const f1 = mkNode(f1StoreDir, false);
+  const f2 = mkNode(f2StoreDir, false);
+
+  try {
+    // 1. Local GPU model is prioritized #1 ahead of cloud Gemini!
+    const discovered = await discoverModels(
+      { ...emptySecrets(), geminiApiKey: 'dummy' },
+      {
+        ollamaUrl: 'http://127.0.0.1:65530',
+        lmStudioUrl: 'http://127.0.0.1:65530/v1',
+        localAiUrl: gpuBaseUrl,
+        customOpenAiUrl: '',
+        customOpenAiModel: '',
+        googleCloudProject: '',
+        googleOAuthClientId: '',
+      },
+    );
+    assert.equal(discovered[0].provider, 'local-openai');
+    assert.equal(discovered[0].mention, '@local-coder');
+
+    // 2. Persistent tunnel subdomain survives reload (same WorkspaceGcStore path!)
+    const sub1 = host.store.getTunnelSubdomain();
+    const reopenedStore = new WorkspaceGcStore(hostStoreDir);
+    assert.equal(reopenedStore.getTunnelSubdomain(), sub1);
+
+    // 3. Seed Host project folder + join FriendOne & FriendTwo simultaneously
+    fs.writeFileSync(path.join(hostProj, 'README.md'), '# Shared Project\n');
+    fs.mkdirSync(path.join(hostProj, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(hostProj, 'src/app.ts'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(hostProj, '.env'), 'SECRET=never-synced\n');
+
+    await host.fed.initialize('HostOwner');
+    await f1.fed.initialize('PeerOne');
+    await f2.fed.initialize('PeerTwo');
+
+    const room = host.fed.createHostedRoom({ name: 'TeamCode', folderPath: hostProj });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const j1 = await f1.fed.joinRemoteRoomByToken(invite, 'PeerOne');
+    const j2 = await f2.fed.joinRemoteRoomByToken(invite, 'PeerTwo');
+    f1.store.setRemoteRoomLocalFolder(j1.key, f1Mirror);
+    f2.store.setRemoteRoomLocalFolder(j2.key, f2Mirror);
+    await waitFor(async () => host.hub.getOnlineUserIdsForRoom(room.id).length >= 3);
+
+    // 4. Shared File Explorer + Offline Auto Pull & Push Mirror (sensitive .env excluded!)
+    const manifest = await f1.fed.fetchProjectManifest(j1.key);
+    assert.ok(manifest.files.some((f) => f.path === 'src/app.ts'));
+    assert.equal(manifest.files.some((f) => f.path === '.env'), false);
+
+    const pull1 = await f1.fed.syncPullRemoteRoom(j1.key, f1Mirror);
+    assert.equal(pull1.pulledCount, 2);
+    assert.equal(fs.readFileSync(path.join(f1Mirror, 'src/app.ts'), 'utf8'), 'export const v = 1;\n');
+
+    // FriendOne edits offline mirror and pushes -> Host & FriendTwo receive update!
+    fs.writeFileSync(path.join(f1Mirror, 'src/app.ts'), 'export const v = 2;\n');
+    const push1 = await f1.fed.syncPushRemoteRoom(j1.key, ['src/app.ts'], f1Mirror);
+    assert.equal(push1.pushedCount, 1);
+    assert.equal(fs.readFileSync(path.join(hostProj, 'src/app.ts'), 'utf8'), 'export const v = 2;\n');
+
+    const pull2 = await f2.fed.syncPullRemoteRoom(j2.key, f2Mirror);
+    assert.equal(fs.readFileSync(path.join(f2Mirror, 'src/app.ts'), 'utf8'), 'export const v = 2;\n');
+    assert.ok(pull2.pulledCount >= 2);
+
+    // 5. Local AI Full Permissions: @local-coder writes file directly with zero approval stall!
+    await f1.fed.sendMessage(j1.key, '@local-coder please CREATE_AUTO_FILE now');
+    await waitFor(async () => fs.existsSync(path.join(hostProj, 'auto_created.ts')));
+    assert.equal(
+      fs.readFileSync(path.join(hostProj, 'auto_created.ts'), 'utf8'),
+      'export const power = "local-gpu-full-perms";\n',
+    );
+
+    // 6. TRUE MULTI-USER CONCURRENCY: Host, FriendOne, FriendTwo trigger @local-coder simultaneously!
+    maxInFlight = 0;
+    await Promise.all([
+      host.fed.sendMessage(room.key, '@local-coder task-alpha'),
+      f1.fed.sendMessage(j1.key, '@local-coder task-beta'),
+      f2.fed.sendMessage(j2.key, '@local-coder task-gamma'),
+    ]);
+    await waitFor(async () => {
+      const msgs = host.store.listMessages(room.id).filter((m) => m.senderType === 'ai');
+      return (
+        msgs.some((m) => m.content.includes('task-alpha')) &&
+        msgs.some((m) => m.content.includes('task-beta')) &&
+        msgs.some((m) => m.content.includes('task-gamma'))
+      );
+    }, 6000);
+    assert.ok(maxInFlight >= 2, `Expected concurrent AI calls (maxInFlight >= 2), got ${maxInFlight}`);
+
+    // 7. Shared Host Local AI accessible privately in FriendOne's Solo AI (ZERO leak to Host's room!)
+    const sharedModels = await f1.fed.fetchHostSharedLocalModels(j1.key);
+    assert.equal(sharedModels.length, 1);
+    const soloResp = await f1.fed.proxyHostLocalAiChat(j1.key, {
+      modelId: sharedModels[0].id,
+      messages: [{ role: 'user', content: 'TOP_SECRET_SOLO_QUESTION' }],
+    });
+    assert.match(JSON.stringify(soloResp), /Private Solo GPU reply/);
+    assert.equal(
+      host.store.listMessages(room.id).some((m) => m.content.includes('TOP_SECRET_SOLO_QUESTION')),
+      false,
+    );
+  } finally {
+    await f2.fed.shutdown();
+    await f1.fed.shutdown();
+    await host.fed.shutdown();
+    await new Promise((r) => mockGpuServer.close(r));
+    fs.rmSync(hostProj, { recursive: true, force: true });
+    fs.rmSync(f1Mirror, { recursive: true, force: true });
+    fs.rmSync(f2Mirror, { recursive: true, force: true });
+    fs.rmSync(hostStoreDir, { recursive: true, force: true });
+    fs.rmSync(f1StoreDir, { recursive: true, force: true });
+    fs.rmSync(f2StoreDir, { recursive: true, force: true });
+  }
+});

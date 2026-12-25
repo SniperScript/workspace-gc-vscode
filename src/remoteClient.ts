@@ -1,16 +1,19 @@
 import { EventEmitter } from 'events';
 import { WebSocket } from 'ws';
 import type {
+  AiModelDescriptor,
   ChatAttachment,
   ChatMessage,
   JoinedRemoteRoomRecord,
   NameChangeRequest,
+  ProjectSyncManifest,
   RoomApproval,
   RoomArtifact,
   RoomBundle,
   RoomStatus,
   RoomSummary,
   ScheduledPrompt,
+  SyncFilePayload,
   UserIdentity,
 } from './types';
 
@@ -18,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.4.0',
+    'User-Agent': 'workspace-gc-vscode/0.5.0',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -156,6 +159,8 @@ export class RemoteRoomClient extends EventEmitter {
       folderPath: this.record.localFolderPath || '',
       branchName: '',
       allowPeerDirectEdit: false,
+      autoApproveLocalAi: true,
+      filesRevision: 1,
       notes: '',
       messageCount: 0,
       lastMessagePreview: this.connected ? 'Connected' : 'Reconnecting to host...',
@@ -617,6 +622,133 @@ export class RemoteRoomClient extends EventEmitter {
     }
   }
 
+  async fetchFilesManifest(): Promise<ProjectSyncManifest> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/files`,
+      { headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to list files (${resp.status})`);
+    }
+    return (await resp.json()) as ProjectSyncManifest;
+  }
+
+  async readFileContent(relPath: string): Promise<SyncFilePayload> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/files/content?path=${encodeURIComponent(relPath)}`,
+      { headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to read file (${resp.status})`);
+    }
+    return (await resp.json()) as SyncFilePayload;
+  }
+
+  async writeFileContent(relPath: string, content: string, encoding: 'utf8' | 'base64' = 'utf8'): Promise<{ revision: number }> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/files/write`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ path: relPath, content, encoding }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to write file (${resp.status})`);
+    }
+    return (await resp.json()) as { revision: number };
+  }
+
+  async pullSyncBatch(paths: string[]): Promise<{ revision: number; files: SyncFilePayload[] }> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/sync/pull`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ paths }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Pull sync failed (${resp.status})`);
+    }
+    return (await resp.json()) as { revision: number; files: SyncFilePayload[] };
+  }
+
+  async pushSyncBatch(files: SyncFilePayload[]): Promise<{ revision: number; written: string[]; deleted: string[] }> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/sync/push`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ files }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Push sync failed (${resp.status})`);
+    }
+    return (await resp.json()) as { revision: number; written: string[]; deleted: string[] };
+  }
+
+  async setAutoApproveLocalAi(enabled: boolean): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/settings`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ autoApproveLocalAi: enabled }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Settings update failed (${resp.status})`);
+    }
+  }
+
+  async fetchSharedLocalModels(): Promise<AiModelDescriptor[]> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/local-ai/models`,
+      { headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { models?: AiModelDescriptor[] };
+    return data.models || [];
+  }
+
+  async proxyLocalAiChat(payload: {
+    modelId?: string;
+    messages: Array<Record<string, unknown>>;
+    tools?: Array<Record<string, unknown>>;
+    temperature?: number;
+  }): Promise<Record<string, unknown>> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/local-ai/chat`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(payload),
+      },
+      2,
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Host Local AI proxy error (${resp.status})`);
+    }
+    return (await resp.json()) as Record<string, unknown>;
+  }
+
   private applyBundle(bundle: RoomBundle): void {
     this.cachedBundle = {
       ...bundle,
@@ -670,7 +802,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.4.0',
+        'User-Agent': 'workspace-gc-vscode/0.5.0',
       },
     });
     this.ws = ws;
@@ -711,7 +843,11 @@ export class RemoteRoomClient extends EventEmitter {
         } else if (ev.type === 'presence' && this.cachedBundle) {
           this.cachedBundle.room.onlineUserIds = ev.onlineUserIds || [];
         } else if (ev.type === 'status' && this.cachedBundle) {
-          this.cachedBundle.status = { state: ev.state, detail: ev.detail || '' } as RoomStatus;
+          this.cachedBundle.status = {
+            state: ev.state,
+            detail: ev.detail || '',
+            activeRuns: typeof ev.activeRuns === 'number' ? ev.activeRuns : undefined,
+          } as RoomStatus;
         } else if (ev.type === 'approval_created' && ev.approval && this.cachedBundle) {
           const appr = ev.approval as RoomApproval;
           if (!this.cachedBundle.approvals.some((a) => a.id === appr.id)) {
