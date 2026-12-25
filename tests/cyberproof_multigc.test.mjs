@@ -1946,3 +1946,78 @@ test('11. v0.8.0: Enter Autocomplete Selection, Antigravity Model+Usage Dropdown
   // 5. Double-escaped regex in data-pick-model-id handler (no broken \s* in template literal)
   assert.match(scriptSrc, /cur\.replace\(\/\^@\[a-zA-Z0-9\._-\]\+\\s\*\/,\s*''\)/);
 });
+
+test('12. v0.9.0: No Popover Blink (Zero backdrop-filter), Composer Snow Drift, Smart Code Picker & Avatar Sync', async () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const { sanitizeAvatarDataUrl, sanitizeAvatarUrl } = require('../out/store.js');
+
+  const html = buildChatWebviewHtml();
+
+  // 1. Popover blink fix: NO backdrop-filter anywhere in webview CSS + one-shot .pop-open-anim
+  assert.equal(html.includes('backdrop-filter'), false, 'backdrop-filter must be removed to prevent compositor blinking over snow canvas');
+  assert.ok(html.includes('pop-open-anim'), 'Expected one-shot pop-open-anim class');
+  assert.ok(html.includes('lastAgySig'), 'Expected agyStatus dedupe signature');
+
+  // 2. Accumulating snow drift on composer box
+  for (const tok of ['id="gc-snow-pile"', 'addSnowAt', 'relaxDrift', 'drawSnowPile', 'seedInitialDrift']) {
+    assert.ok(html.includes(tok), `Expected "${tok}" for composer snow accumulation`);
+  }
+
+  // 3. Profile picture UI + avatar sanitizer security
+  for (const tok of ['btnSyncGoogleAvatar', 'btnUploadAvatar', 'renderUserAvatar', 'avatar-img']) {
+    assert.ok(html.includes(tok), `Expected "${tok}" for Google/custom PFP sync`);
+  }
+  assert.equal(sanitizeAvatarUrl('javascript:alert(1)'), undefined);
+  assert.equal(sanitizeAvatarUrl('http://insecure.example.com/a.png'), undefined);
+  assert.equal(sanitizeAvatarUrl('https://lh3.googleusercontent.com/a/foo=s96-c'), 'https://lh3.googleusercontent.com/a/foo=s96-c');
+  assert.equal(sanitizeAvatarDataUrl('data:image/svg+xml;base64,AAAA'), undefined);
+  const validPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  assert.equal(sanitizeAvatarDataUrl(validPng), validPng);
+
+  // 4. Live avatar sync over HTTP + WebSocket between peer & host
+  const hostDir = mkTempDir('v9-host');
+  const f1Dir = mkTempDir('v9-f1');
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiUrl: '',
+    customOpenAiModel: '',
+    googleCloudProject: '',
+  });
+  const mkFed = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+  const host = mkFed(hostDir);
+  const f1 = mkFed(f1Dir);
+  try {
+    await host.fed.initialize('OwnerV9');
+    await f1.fed.initialize('PeerV9');
+    const room = host.fed.createHostedRoom({ name: 'AvatarGC' });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const j1 = await f1.fed.joinRemoteRoomByToken(invite, 'PeerV9');
+    const rec1 = f1.store.getJoinedRemoteRoom(j1.key);
+
+    await f1.fed.syncMyAvatarToAllRooms({ avatarDataUrl: validPng });
+    await waitFor(async () => {
+      const u = host.store.getUser(rec1.myRemoteUserId);
+      return u && u.avatarDataUrl === validPng;
+    });
+    const hostSummary = host.hub.getHostedRoomSummary(room.id);
+    const peerProf = hostSummary.memberProfiles.find((p) => p.id === rec1.myRemoteUserId);
+    assert.equal(peerProf.avatarDataUrl, validPng);
+  } finally {
+    await f1.fed.shutdown();
+    await host.fed.shutdown();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(f1Dir, { recursive: true, force: true });
+  }
+});

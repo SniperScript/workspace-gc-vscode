@@ -264,7 +264,7 @@ export function tryReadGcloudAccessToken(force = false): string {
 export async function runGooglePkceSignIn(
   clientId: string,
   openExternalUrl: (url: string) => Promise<void>,
-): Promise<{ accessToken: string; refreshToken: string; email: string; name: string }> {
+): Promise<{ accessToken: string; refreshToken: string; email: string; name: string; picture: string }> {
   if (!clientId.trim()) {
     throw new Error(
       'Set "workspaceGc.googleOAuthClientId" in VS Code Settings first, or click "Get Free Gemini Key (Google Account)" for 1-click Google AI Studio setup.',
@@ -319,7 +319,7 @@ export async function runGooglePkceSignIn(
           headers: { Authorization: `Bearer ${tokens.access_token}` },
         });
         const profile = profileResp.ok
-          ? ((await profileResp.json()) as { email?: string; name?: string })
+          ? ((await profileResp.json()) as { email?: string; name?: string; picture?: string })
           : {};
 
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -332,6 +332,7 @@ export async function runGooglePkceSignIn(
           refreshToken: tokens.refresh_token || '',
           email: profile.email || '',
           name: profile.name || profile.email?.split('@')[0] || 'Google User',
+          picture: typeof profile.picture === 'string' ? profile.picture : '',
         });
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'text/plain' });

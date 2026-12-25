@@ -542,6 +542,22 @@ export class FederationManager extends EventEmitter {
     return ok;
   }
 
+  async syncMyAvatarToAllRooms(patch: { avatarUrl?: string; avatarDataUrl?: string }): Promise<void> {
+    const me = this.getLocalUser();
+    this.store.updateLocalProfile({
+      avatarUrl: patch.avatarUrl || '',
+      avatarDataUrl: patch.avatarDataUrl || '',
+    });
+    for (const room of this.store.listHostedRooms()) {
+      this.hub.notifyRoomSummaryUpdated(room.id);
+      this.emit('changed', `local:${room.id}`, { type: 'avatar_updated', userId: me.id });
+    }
+    for (const [roomKey, client] of this.remoteClients.entries()) {
+      client.updateAvatar(patch).catch(() => {});
+      this.emit('changed', roomKey, { type: 'avatar_updated', userId: me.id });
+    }
+  }
+
   async requestNameChange(roomKey: string, requestedName: string): Promise<void> {
     if (roomKey.startsWith('local:')) {
       this.hub.requestNameChangeAsUser(roomKey.slice('local:'.length), this.getLocalUser().id, requestedName);

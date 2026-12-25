@@ -22,6 +22,24 @@ import type {
   UserIdentity,
 } from './types';
 
+export function sanitizeAvatarUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (!/^https:\/\/[a-zA-Z0-9.-]+\//i.test(s) || s.length > 512) return undefined;
+  return s;
+}
+
+export function sanitizeAvatarDataUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return undefined;
+  // Cap avatars at ~140 KB encoded so WS/JSON payloads stay ultra-fast
+  if (s.length > 140_000) return undefined;
+  return s;
+}
+
 export interface HostedRoomInternal {
   id: string;
   name: string;
@@ -230,11 +248,19 @@ export class WorkspaceGcStore {
   updateLocalProfile(patch: {
     name?: string;
     email?: string;
+    avatarUrl?: string;
+    avatarDataUrl?: string;
     authProvider?: UserIdentity['authProvider'];
   }): UserIdentity {
     const cur = this.getOrCreateLocalProfile();
     if (patch.name && patch.name.trim()) cur.name = patch.name.trim().slice(0, 60);
     if (patch.email !== undefined) cur.email = patch.email;
+    if (patch.avatarUrl !== undefined) {
+      cur.avatarUrl = sanitizeAvatarUrl(patch.avatarUrl);
+    }
+    if (patch.avatarDataUrl !== undefined) {
+      cur.avatarDataUrl = sanitizeAvatarDataUrl(patch.avatarDataUrl);
+    }
     if (patch.authProvider) cur.authProvider = patch.authProvider;
     this.data.localProfile = cur;
     this.data.users[cur.id] = cur;
@@ -247,13 +273,19 @@ export class WorkspaceGcStore {
     deviceId?: string;
     name: string;
     email?: string;
+    avatarUrl?: string;
+    avatarDataUrl?: string;
     authProvider?: UserIdentity['authProvider'];
   }): UserIdentity {
     const cleanName = String(input.name || '').trim().slice(0, 60);
     if (!cleanName) throw new Error('Display name is required.');
+    const safeUrl = input.avatarUrl !== undefined ? sanitizeAvatarUrl(input.avatarUrl) : undefined;
+    const safeData = input.avatarDataUrl !== undefined ? sanitizeAvatarDataUrl(input.avatarDataUrl) : undefined;
     if (input.id && this.data.users[input.id]) {
       this.data.users[input.id].name = cleanName;
       if (input.email) this.data.users[input.id].email = input.email;
+      if (safeUrl !== undefined) this.data.users[input.id].avatarUrl = safeUrl;
+      if (safeData !== undefined) this.data.users[input.id].avatarDataUrl = safeData;
       if (input.deviceId) this.data.users[input.id].deviceId = input.deviceId;
       if (input.authProvider) this.data.users[input.id].authProvider = input.authProvider;
       this.save();
@@ -263,6 +295,8 @@ export class WorkspaceGcStore {
       id: makeId('peer'),
       name: cleanName,
       email: input.email,
+      avatarUrl: safeUrl,
+      avatarDataUrl: safeData,
       deviceId: input.deviceId,
       authProvider: input.authProvider || 'local',
       createdAt: new Date().toISOString(),
@@ -270,6 +304,19 @@ export class WorkspaceGcStore {
     this.data.users[user.id] = user;
     this.save();
     return { ...user };
+  }
+
+  updateUserAvatar(userId: string, patch: { avatarUrl?: string; avatarDataUrl?: string }): UserIdentity | null {
+    const u = this.data.users[userId];
+    if (!u) return null;
+    if (patch.avatarUrl !== undefined) u.avatarUrl = sanitizeAvatarUrl(patch.avatarUrl);
+    if (patch.avatarDataUrl !== undefined) u.avatarDataUrl = sanitizeAvatarDataUrl(patch.avatarDataUrl);
+    if (this.data.localProfile && this.data.localProfile.id === userId) {
+      this.data.localProfile.avatarUrl = u.avatarUrl;
+      this.data.localProfile.avatarDataUrl = u.avatarDataUrl;
+    }
+    this.save();
+    return { ...u };
   }
 
   /**

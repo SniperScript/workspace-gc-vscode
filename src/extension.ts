@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -78,6 +79,10 @@ class VirtualDiffProvider implements vscode.TextDocumentContentProvider {
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const diffScheme = 'workspace-gc-diff';
   const diffProvider = new VirtualDiffProvider();
+  let lastActiveTextEditor: vscode.TextEditor | undefined =
+    vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri.scheme === 'file'
+      ? vscode.window.activeTextEditor
+      : undefined;
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(diffScheme, diffProvider),
   );
@@ -1188,6 +1193,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     vscode.window.onDidChangeActiveColorTheme(() => broadcastTheme()),
+    vscode.window.onDidChangeActiveTextEditor((ed) => {
+      if (ed && ed.document.uri.scheme === 'file') {
+        lastActiveTextEditor = ed;
+      }
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (
         e.affectsConfiguration('workbench') ||
@@ -1650,8 +1660,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         } else if (msg.type === 'refreshQuota') {
           clearAgyCaches();
           refreshAgyQuotaBackground(true);
-          surface.webview.postMessage({ type: 'toast', message: 'Syncing live Antigravity quota...' });
-          await pushStateToSurface(surface, true, false);
+          if (msg.silent !== true) {
+            surface.webview.postMessage({ type: 'toast', message: 'Syncing live Antigravity quota...' });
+          }
         } else if (msg.type === 'pickImageFiles') {
           const uris = await vscode.window.showOpenDialog({
             canSelectFiles: true,
@@ -1929,8 +1940,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           }
           store.updateLocalProfile({ name: msg.name });
           await broadcastAllSurfaces(false);
+        } else if (msg.type === 'syncGoogleAvatar') {
+          const updated = await handleAvatarSyncPicker(context, federation, store, readAiConfig);
+          if (updated) {
+            invalidateSecretsCache();
+            await broadcastAllSurfaces(false);
+          }
+        } else if (msg.type === 'setAvatarDataUrl') {
+          const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
+          if (dataUrl) {
+            await federation.syncMyAvatarToAllRooms({ avatarDataUrl: dataUrl });
+            surface.webview.postMessage({ type: 'toast', message: 'Profile picture updated & synced to teammates.' });
+            await broadcastAllSurfaces(false);
+          }
+        } else if (msg.type === 'clearAvatar') {
+          await federation.syncMyAvatarToAllRooms({ avatarUrl: '', avatarDataUrl: '' });
+          surface.webview.postMessage({ type: 'toast', message: 'Profile picture removed.' });
+          await broadcastAllSurfaces(false);
         } else if (msg.type === 'googleSignIn') {
-          await handleGoogleSignIn(context, store, readAiConfig);
+          await handleGoogleSignIn(context, federation, store, readAiConfig);
           invalidateSecretsCache();
           await broadcastAllSurfaces(true);
         } else if (msg.type === 'githubSignIn') {
@@ -1938,11 +1966,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             createIfNone: true,
           });
           if (session) {
+            const ghAvatar = await fetchGitHubAvatarDataUrl(session.accessToken);
             store.updateLocalProfile({
               name: session.account.label,
               authProvider: 'github',
+              ...(ghAvatar ? { avatarDataUrl: ghAvatar.dataUrl, avatarUrl: ghAvatar.url } : {}),
             });
-            vscode.window.showInformationMessage(`Signed in as ${session.account.label} (GitHub)`);
+            if (ghAvatar) {
+              await federation.syncMyAvatarToAllRooms({
+                avatarUrl: ghAvatar.url,
+                avatarDataUrl: ghAvatar.dataUrl,
+              });
+            }
+            vscode.window.showInformationMessage(`Signed in as ${session.account.label} (GitHub)${ghAvatar ? ' with profile photo!' : ''}`);
             await broadcastAllSurfaces(false);
           }
         } else if (msg.type === 'promptApiKey') {
@@ -2002,15 +2038,76 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
           }
         } else if (msg.type === 'requestEditorSelection') {
-          const ed = vscode.window.activeTextEditor;
-          if (!ed) {
-            surface.webview.postMessage({ type: 'toast', message: 'Open a file in the editor first.' });
+          const ed =
+            (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri.scheme === 'file'
+              ? vscode.window.activeTextEditor
+              : undefined) ||
+            (lastActiveTextEditor && !lastActiveTextEditor.document.isClosed
+              ? lastActiveTextEditor
+              : undefined);
+          if (ed && !ed.selection.isEmpty) {
+            const sel = ed.document.getText(ed.selection);
+            const rel = vscode.workspace.asRelativePath(ed.document.uri);
+            const startLine = ed.selection.start.line + 1;
+            const endLine = ed.selection.end.line + 1;
+            const loc = startLine === endLine ? `${rel}:${startLine}` : `${rel}:${startLine}-${endLine}`;
+            const snippet = `\`${loc}\`\n\`\`\`${ed.document.languageId || 'text'}\n${sel}\n\`\`\``;
+            surface.webview.postMessage({ type: 'appendDraft', text: snippet });
+            surface.webview.postMessage({ type: 'toast', message: `Inserted selection from ${loc}` });
             return;
           }
-          const sel = ed.document.getText(ed.selection) || ed.document.getText().slice(0, 1500);
-          const rel = vscode.workspace.asRelativePath(ed.document.uri);
-          const snippet = `\`${rel}\`\n\`\`\`${ed.document.languageId}\n${sel}\n\`\`\``;
-          surface.webview.postMessage({ type: 'appendDraft', text: snippet });
+          const items: Array<vscode.QuickPickItem & { action: 'active' | 'pick' | 'blank' }> = [];
+          if (ed) {
+            const rel = vscode.workspace.asRelativePath(ed.document.uri);
+            const lineCount = ed.document.lineCount;
+            items.push({
+              label: `$(file-code) Insert active file: ${rel}`,
+              description: lineCount > 200 ? `First 200 of ${lineCount} lines` : `${lineCount} lines`,
+              detail: 'Tip: highlight lines in your editor first to insert just that selection',
+              action: 'active',
+            });
+          }
+          items.push({
+            label: '$(folder-opened) Pick a file from this PC...',
+            description: 'Insert any code file as a syntax-highlighted block',
+            action: 'pick',
+          });
+          items.push({
+            label: '$(code) Insert blank code block',
+            description: 'Adds ```...``` so you can type or paste code directly',
+            action: 'blank',
+          });
+          const choice = await vscode.window.showQuickPick(items, {
+            title: 'Insert Code into Chat',
+            placeHolder: 'Select lines in an editor first, or choose what to insert',
+          });
+          if (!choice) return;
+          if (choice.action === 'active' && ed) {
+            const rel = vscode.workspace.asRelativePath(ed.document.uri);
+            const lines = ed.document.getText().split(/\r?\n/);
+            const truncated = lines.length > 200;
+            const body = truncated ? lines.slice(0, 200).join('\n') + '\n// ... (truncated)' : lines.join('\n');
+            const snippet = `\`${rel}\`\n\`\`\`${ed.document.languageId || 'text'}\n${body}\n\`\`\``;
+            surface.webview.postMessage({ type: 'appendDraft', text: snippet });
+          } else if (choice.action === 'pick') {
+            const uris = await vscode.window.showOpenDialog({
+              canSelectFiles: true,
+              canSelectFolders: false,
+              canSelectMany: false,
+              openLabel: 'Insert Code',
+            });
+            if (uris && uris[0]) {
+              const doc = await vscode.workspace.openTextDocument(uris[0]);
+              const rel = vscode.workspace.asRelativePath(uris[0]);
+              const lines = doc.getText().split(/\r?\n/);
+              const truncated = lines.length > 200;
+              const body = truncated ? lines.slice(0, 200).join('\n') + '\n// ... (truncated)' : lines.join('\n');
+              const snippet = `\`${rel}\`\n\`\`\`${doc.languageId || 'text'}\n${body}\n\`\`\``;
+              surface.webview.postMessage({ type: 'appendDraft', text: snippet });
+            }
+          } else if (choice.action === 'blank') {
+            surface.webview.postMessage({ type: 'appendDraft', text: '```\n\n```' });
+          }
         } else if (msg.type === 'copyText') {
           await vscode.env.clipboard.writeText(String(msg.text || ''));
         } else if (msg.type === 'insertIntoEditor') {
@@ -2253,10 +2350,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (pick.id === 'gemini-key') {
         await promptAndStoreApiKey(context, 'gemini');
       } else if (pick.id === 'google-oauth') {
-        await handleGoogleSignIn(context, store, readAiConfig);
+        await handleGoogleSignIn(context, federation, store, readAiConfig);
       } else if (pick.id === 'github') {
         const s = await vscode.authentication.getSession('github', ['read:user'], { createIfNone: true });
-        if (s) store.updateLocalProfile({ name: s.account.label, authProvider: 'github' });
+        if (s) {
+          const ghAvatar = await fetchGitHubAvatarDataUrl(s.accessToken);
+          store.updateLocalProfile({
+            name: s.account.label,
+            authProvider: 'github',
+            ...(ghAvatar ? { avatarDataUrl: ghAvatar.dataUrl, avatarUrl: ghAvatar.url } : {}),
+          });
+          if (ghAvatar) {
+            await federation.syncMyAvatarToAllRooms({
+              avatarUrl: ghAvatar.url,
+              avatarDataUrl: ghAvatar.dataUrl,
+            });
+          }
+        }
       } else if (pick.id === 'local-llm') {
         await vscode.commands.executeCommand('workbench.action.openSettings', 'workspaceGc');
       } else if (pick.id === 'other-keys') {
@@ -2372,8 +2482,192 @@ async function promptAndStoreApiKey(
   }
 }
 
+async function fetchImageAsDataUrl(
+  rawUrl: string,
+  headers?: Record<string, string>,
+): Promise<string | null> {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'https:') return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const resp = await fetch(u.toString(), {
+      headers: {
+        'User-Agent': 'workspace-gc-vscode/0.9.0',
+        ...(headers || {}),
+      },
+      signal: ctrl.signal,
+    }).finally(() => clearTimeout(timer));
+    if (!resp.ok) return null;
+    const ctype = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!/^image\/(png|jpeg|jpg|webp|gif)$/.test(ctype)) return null;
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (!buf.length || buf.length > 95_000) return null;
+    return `data:${ctype};base64,${buf.toString('base64')}`;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGitHubAvatarDataUrl(
+  accessToken: string,
+): Promise<{ url: string; dataUrl: string } | null> {
+  try {
+    const resp = await fetch('https://api.github.com/user', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'workspace-gc-vscode/0.9.0',
+      },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { avatar_url?: string };
+    if (!data.avatar_url) return null;
+    const sized = `${data.avatar_url}${data.avatar_url.includes('?') ? '&' : '?'}s=96`;
+    const dataUrl = await fetchImageAsDataUrl(sized);
+    if (!dataUrl) return null;
+    return { url: sized, dataUrl };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGravatarDataUrl(email: string): Promise<{ url: string; dataUrl: string } | null> {
+  const clean = email.trim().toLowerCase();
+  if (!clean) return null;
+  const hash = crypto.createHash('sha256').update(clean).digest('hex');
+  const url = `https://www.gravatar.com/avatar/${hash}?s=96&d=404`;
+  const dataUrl = await fetchImageAsDataUrl(url);
+  if (!dataUrl) return null;
+  return { url, dataUrl };
+}
+
+async function handleAvatarSyncPicker(
+  context: vscode.ExtensionContext,
+  federation: FederationManager,
+  store: WorkspaceGcStore,
+  readAiConfig: () => AiRuntimeConfig,
+): Promise<boolean> {
+  const me = store.getOrCreateLocalProfile();
+  const savedEmail = (await context.secrets.get(SECRET_KEYS.googleEmail)) || me.email || '';
+  const pick = await vscode.window.showQuickPick(
+    [
+      {
+        label: '$(account) Sync from Google Account (OAuth)',
+        description: 'Auto-pulls your Google profile photo (lh3.googleusercontent.com)',
+        id: 'google-oauth',
+      },
+      {
+        label: '$(link) Paste Google Profile Photo URL',
+        description: 'Open myaccount.google.com, right-click photo -> Copy image address',
+        id: 'google-url',
+      },
+      {
+        label: '$(github) Sync from GitHub Profile Photo',
+        description: '1-click built-in VS Code GitHub avatar sync',
+        id: 'github',
+      },
+      {
+        label: '$(mail) Check Gravatar for Email',
+        description: savedEmail || 'Enter your email address',
+        id: 'gravatar',
+      },
+      {
+        label: '$(folder-opened) Upload Image from PC...',
+        description: 'Choose any PNG / JPG / WebP photo',
+        id: 'local-file',
+      },
+      ...(me.avatarDataUrl || me.avatarUrl
+        ? [{ label: '$(trash) Remove Profile Photo', description: 'Switch back to initials avatar', id: 'clear' }]
+        : []),
+    ],
+    { title: 'Sync Profile Picture (PFP) to Chat' },
+  );
+  if (!pick) return false;
+
+  if (pick.id === 'google-oauth') {
+    await handleGoogleSignIn(context, federation, store, readAiConfig);
+    return true;
+  }
+  if (pick.id === 'google-url') {
+    const pasted = await vscode.window.showInputBox({
+      title: 'Paste Google Profile Photo URL',
+      prompt: 'Tip: Go to myaccount.google.com -> click your photo -> right-click -> Copy image address (HTTPS)',
+      placeHolder: 'https://lh3.googleusercontent.com/...',
+      ignoreFocusOut: true,
+    });
+    if (!pasted) return false;
+    const dataUrl = await fetchImageAsDataUrl(pasted);
+    if (!dataUrl) {
+      vscode.window.showWarningMessage(
+        'Could not fetch that image (must be HTTPS PNG/JPG/WebP under 95 KB). Try copying the smaller avatar URL or use "Upload Image from PC...".',
+      );
+      return false;
+    }
+    await federation.syncMyAvatarToAllRooms({ avatarUrl: pasted.trim(), avatarDataUrl: dataUrl });
+    vscode.window.showInformationMessage('Google profile photo synced to chat & teammates!');
+    return true;
+  }
+  if (pick.id === 'github') {
+    const session = await vscode.authentication.getSession('github', ['read:user'], { createIfNone: true });
+    if (!session) return false;
+    const gh = await fetchGitHubAvatarDataUrl(session.accessToken);
+    if (!gh) {
+      vscode.window.showWarningMessage('Could not download GitHub profile photo.');
+      return false;
+    }
+    await federation.syncMyAvatarToAllRooms({ avatarUrl: gh.url, avatarDataUrl: gh.dataUrl });
+    vscode.window.showInformationMessage('GitHub profile photo synced to chat & teammates!');
+    return true;
+  }
+  if (pick.id === 'gravatar') {
+    const email = savedEmail || (await vscode.window.showInputBox({
+      title: 'Email for Gravatar Lookup',
+      placeHolder: 'you@gmail.com',
+      ignoreFocusOut: true,
+    })) || '';
+    if (!email) return false;
+    const grav = await fetchGravatarDataUrl(email);
+    if (!grav) {
+      vscode.window.showInformationMessage(`No Gravatar photo found for ${email}. Try pasting your Google photo URL or uploading an image.`);
+      return false;
+    }
+    await federation.syncMyAvatarToAllRooms({ avatarUrl: grav.url, avatarDataUrl: grav.dataUrl });
+    vscode.window.showInformationMessage('Gravatar photo synced to chat & teammates!');
+    return true;
+  }
+  if (pick.id === 'local-file') {
+    const uris = await vscode.window.showOpenDialog({
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: false,
+      filters: { Images: ['png', 'jpg', 'jpeg', 'webp', 'gif'] },
+      openLabel: 'Use as Profile Picture',
+    });
+    if (!uris || !uris[0]) return false;
+    const buf = fs.readFileSync(uris[0].fsPath);
+    if (buf.length > 95_000) {
+      vscode.window.showWarningMessage('Pick a smaller image (under 95 KB) or use the Upload button inside Group Info to auto-resize.');
+      return false;
+    }
+    const ext = path.extname(uris[0].fsPath).toLowerCase().replace('.', '');
+    const mime = ext === 'jpg' ? 'jpeg' : ext || 'png';
+    const dataUrl = `data:image/${mime};base64,${buf.toString('base64')}`;
+    await federation.syncMyAvatarToAllRooms({ avatarUrl: '', avatarDataUrl: dataUrl });
+    vscode.window.showInformationMessage('Profile photo updated & synced to teammates!');
+    return true;
+  }
+  if (pick.id === 'clear') {
+    await federation.syncMyAvatarToAllRooms({ avatarUrl: '', avatarDataUrl: '' });
+    vscode.window.showInformationMessage('Profile photo removed.');
+    return true;
+  }
+  return false;
+}
+
 async function handleGoogleSignIn(
   context: vscode.ExtensionContext,
+  federation: FederationManager,
   store: WorkspaceGcStore,
   readAiConfig: () => AiRuntimeConfig,
 ): Promise<void> {
@@ -2422,12 +2716,26 @@ async function handleGoogleSignIn(
     await context.secrets.store(SECRET_KEYS.googleRefresh, res.refreshToken);
   }
   await context.secrets.store(SECRET_KEYS.googleEmail, res.email);
+  let avatarDataUrl = '';
+  let avatarUrl = res.picture || '';
+  if (avatarUrl) {
+    // Request a compact 96px thumbnail from Google lh3 when possible
+    if (/lh\d\.googleusercontent\.com/i.test(avatarUrl) && !/=s\d+/.test(avatarUrl)) {
+      avatarUrl = `${avatarUrl}=s96-c`;
+    }
+    avatarDataUrl = (await fetchImageAsDataUrl(avatarUrl)) || '';
+  }
   store.updateLocalProfile({
     name: res.name,
     email: res.email,
     authProvider: 'google',
+    ...(avatarUrl ? { avatarUrl } : {}),
+    ...(avatarDataUrl ? { avatarDataUrl } : {}),
   });
-  vscode.window.showInformationMessage(`Signed in with Google as ${res.email}!`);
+  if (avatarDataUrl || avatarUrl) {
+    await federation.syncMyAvatarToAllRooms({ avatarUrl, avatarDataUrl });
+  }
+  vscode.window.showInformationMessage(`Signed in with Google as ${res.email}${avatarDataUrl ? ' (profile photo synced!)' : ''}!`);
 }
 
 export function deactivate(): void {}

@@ -655,6 +655,13 @@ export class CyberproofHostHub extends EventEmitter {
     return summary;
   }
 
+  notifyRoomSummaryUpdated(roomId: string): void {
+    const summary = this.getHostedRoomSummary(roomId);
+    if (summary) {
+      this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    }
+  }
+
   getHostedRoomBundle(roomId: string, viewerUserId?: string): RoomBundle | null {
     const summary = this.getHostedRoomSummary(roomId, viewerUserId);
     if (!summary) return null;
@@ -1933,6 +1940,8 @@ export class CyberproofHostHub extends EventEmitter {
         deviceId,
         name: effectiveName,
         email,
+        avatarUrl: typeof body.avatarUrl === 'string' ? body.avatarUrl : undefined,
+        avatarDataUrl: typeof body.avatarDataUrl === 'string' ? body.avatarDataUrl : undefined,
         authProvider: body.authProvider === 'google' || body.authProvider === 'github' ? body.authProvider : 'local',
       });
 
@@ -2269,6 +2278,25 @@ export class CyberproofHostHub extends EventEmitter {
       } catch (err) {
         sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
       }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'avatar') {
+      const body = await readBodyLimited(req);
+      const updated = this.opts.store.updateUserAvatar(claims.userId, {
+        avatarUrl: typeof body.avatarUrl === 'string' ? body.avatarUrl : '',
+        avatarDataUrl: typeof body.avatarDataUrl === 'string' ? body.avatarDataUrl : '',
+      });
+      if (!updated) {
+        sendJson(res, 404, { detail: 'Member not found.' });
+        return;
+      }
+      const summary = this.getHostedRoomSummary(roomId);
+      if (summary) {
+        this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+      }
+      this.emit('changed', roomId, { type: 'avatar_updated', userId: claims.userId });
+      sendJson(res, 200, { user: updated });
       return;
     }
 

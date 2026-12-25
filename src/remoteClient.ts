@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.8.0',
+    'User-Agent': 'workspace-gc-vscode/0.9.0',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -84,6 +84,8 @@ export async function performRemoteJoin(params: {
         deviceId: params.localUser.id,
         name: params.localUser.name,
         email: params.localUser.email,
+        avatarUrl: params.localUser.avatarUrl,
+        avatarDataUrl: params.localUser.avatarDataUrl,
         authProvider: params.localUser.authProvider || 'local',
         existingUserId: params.existingRemoteUserId,
       }),
@@ -740,6 +742,25 @@ export class RemoteRoomClient extends EventEmitter {
     }
   }
 
+  async updateAvatar(patch: { avatarUrl?: string; avatarDataUrl?: string }): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/avatar`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({
+          avatarUrl: patch.avatarUrl || '',
+          avatarDataUrl: patch.avatarDataUrl || '',
+        }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Avatar sync failed (${resp.status})`);
+    }
+  }
+
   async requestNameChange(requestedName: string): Promise<NameChangeRequest> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
     const resp = await fetchWithTunnelRetry(
@@ -1042,7 +1063,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.8.0',
+        'User-Agent': 'workspace-gc-vscode/0.9.0',
       },
     });
     this.ws = ws;

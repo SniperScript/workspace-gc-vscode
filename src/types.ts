@@ -2,6 +2,8 @@ export interface UserIdentity {
   id: string;
   name: string;
   email?: string;
+  avatarUrl?: string;
+  avatarDataUrl?: string;
   deviceId?: string;
   authProvider?: 'local' | 'google' | 'github';
   createdAt: string;

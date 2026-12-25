@@ -472,6 +472,14 @@ export function buildChatWebviewHtml(): string {
       overflow: hidden;
       text-overflow: clip;
       white-space: nowrap;
+      position: relative;
+    }
+    .avatar img.avatar-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      border-radius: 50%;
     }
 
     .msg-col {
@@ -1273,7 +1281,7 @@ export function buildChatWebviewHtml(): string {
       to { transform: rotate(360deg); }
     }
 
-    /* Antigravity background snow layer */
+    /* Antigravity background snow layer + accumulated drift overlay */
     .snow-canvas {
       position: fixed;
       inset: 0;
@@ -1281,6 +1289,14 @@ export function buildChatWebviewHtml(): string {
       height: 100%;
       pointer-events: none;
       z-index: 0;
+    }
+    .snow-pile-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 26;
     }
     .topbar, .chan-bar, .search-bar, .drawer, .pins-bar, .stream {
       position: relative;
@@ -1348,13 +1364,19 @@ export function buildChatWebviewHtml(): string {
     }
     .agy-model-pop, .agy-usage-pop {
       pointer-events: auto;
-      background: color-mix(in srgb, var(--gc-surface) 94%, var(--gc-card));
-      border: 1px solid var(--gc-border);
+      background: var(--vscode-editorWidget-background, var(--vscode-menu-background, var(--gc-card)));
+      border: 1px solid var(--vscode-editorWidget-border, var(--gc-border));
       border-radius: 14px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
       padding: 8px;
-      backdrop-filter: blur(14px);
-      animation: slideDown 0.12s ease;
+      contain: layout paint;
+    }
+    .agy-model-pop.pop-open-anim, .agy-usage-pop.pop-open-anim {
+      animation: agyPopIn 0.12s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    @keyframes agyPopIn {
+      from { opacity: 0.35; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
     }
     .agy-model-pop {
       width: min(310px, 100%);
@@ -1464,6 +1486,7 @@ export function buildChatWebviewHtml(): string {
 <body>
   <canvas id="gc-snow" class="snow-canvas" aria-hidden="true"></canvas>
   <div id="root" class="app"></div>
+  <canvas id="gc-snow-pile" class="snow-pile-canvas" aria-hidden="true"></canvas>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
 
@@ -1518,6 +1541,10 @@ export function buildChatWebviewHtml(): string {
     let snowEnabled = savedUiState.snowEnabled !== undefined ? Boolean(savedUiState.snowEnabled) : true;
     let modelPopOpen = false;
     let usageFlyoutOpen = false;
+    let modelPopAnim = false;
+    let usagePopAnim = false;
+    let lastModelFetchMs = 0;
+    let lastAgySig = '';
     let selectedModelIdByRoom = savedUiState.selectedModelIdByRoom && typeof savedUiState.selectedModelIdByRoom === 'object'
       ? { ...savedUiState.selectedModelIdByRoom }
       : {};
@@ -1729,6 +1756,35 @@ export function buildChatWebviewHtml(): string {
       const parts = clean.split(/\\s+/).filter(Boolean);
       if (parts.length >= 2) return ((parts[0][0] || '') + (parts[1][0] || '')).toUpperCase() || '?';
       return clean.slice(0, 2).toUpperCase() || '?';
+    }
+
+    function getMemberProfile(userId, fallbackName) {
+      const room = state.bundle && state.bundle.room;
+      const list = (room && room.memberProfiles) || [];
+      if (userId) {
+        const byId = list.find((p) => p.id === userId);
+        if (byId) return byId;
+      }
+      if (state.localUser && userId && state.localUser.id === userId) return state.localUser;
+      if (fallbackName) {
+        const low = String(fallbackName).toLowerCase();
+        const byName = list.find((p) => String(p.name || '').toLowerCase() === low);
+        if (byName) return byName;
+      }
+      return null;
+    }
+
+    function renderUserAvatar(user, fallbackName, extraStyle) {
+      const name = (user && user.name) || fallbackName || '?';
+      const src = (user && (user.avatarDataUrl || user.avatarUrl)) || '';
+      const bg = avatarColor(name);
+      const st = 'background:' + bg + (extraStyle ? ';' + extraStyle : '');
+      if (src) {
+        return '<div class="avatar" style="' + st + '">'
+          + '<img class="avatar-img" src="' + esc(src) + '" alt="' + esc(name) + '" data-avatar-fb="' + esc(initials(name)) + '" />'
+          + '</div>';
+      }
+      return '<div class="avatar" style="' + st + '">' + esc(initials(name)) + '</div>';
     }
 
     function ringSvg(pct, disabled, size = 18) {
@@ -2127,9 +2183,22 @@ export function buildChatWebviewHtml(): string {
         const members = room.memberProfiles || [];
         const admins = room.adminUserIds || [room.hostUserId];
         const pendingNameReqs = ((state.bundle && state.bundle.nameRequests) || []).filter((r) => r.status === 'pending');
+        const meProf = getMemberProfile(state.myUserId, (state.localUser && state.localUser.name) || '') || state.localUser || {};
+        const hasMyAvatar = Boolean(meProf.avatarDataUrl || meProf.avatarUrl);
         return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>' + ico('chat', 15) + ' Group Info · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
-          + '<div class="drawer-desc">Manage workspace overview, WhatsApp-style admin roles, locked display names, connected AI models, and room deletion.</div>'
+          + '<div class="drawer-desc">Manage workspace overview, your profile photo, WhatsApp-style admin roles, locked display names, connected AI models, and room deletion.</div>'
+          + '<div class="card-row" style="margin-bottom:10px;">'
+          + '<div style="display:flex;align-items:center;gap:10px;min-width:0;">'
+          + renderUserAvatar(meProf, meProf.name || 'You', 'width:34px;height:34px;font-size:0.9em;')
+          + '<div style="min-width:0;"><div style="font-weight:700;">' + esc(meProf.name || 'Developer') + '</div>'
+          + '<div class="muted">' + (hasMyAvatar ? 'Profile photo synced to teammates' : 'Sync your Google, GitHub, or custom photo') + '</div></div></div>'
+          + '<div style="display:flex;gap:5px;flex-wrap:wrap;">'
+          + '<button class="btn-sec" id="btnSyncGoogleAvatar">' + ico('sparkle', 12) + ' Sync Google PFP</button>'
+          + '<button class="btn-sec" id="btnUploadAvatar">' + ico('image', 12) + ' Upload</button>'
+          + (hasMyAvatar ? '<button class="btn-danger" id="btnClearAvatar">Remove</button>' : '')
+          + '<input type="file" id="avatarFileInput" accept="image/*" style="display:none;" />'
+          + '</div></div>'
           + '<div class="stat-grid">'
           + '<div class="stat-card"><div class="stat-val">' + members.length + '</div><div class="stat-lbl">Total People</div></div>'
           + '<div class="stat-card"><div class="stat-val">' + (room.onlineUserIds || []).length + '</div><div class="stat-lbl">Online Now</div></div>'
@@ -2178,7 +2247,7 @@ export function buildChatWebviewHtml(): string {
             const isMe = m.id === state.myUserId;
             return '<div class="card-row">'
               + '<div style="display:flex;align-items:center;gap:9px;min-width:0;">'
-              + '<div class="avatar" style="background:' + avatarColor(m.name) + '">' + esc(initials(m.name)) + '</div>'
+              + renderUserAvatar(m, m.name)
               + '<div style="min-width:0;">'
               + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">'
               + '<strong>' + esc(m.name) + (isMe ? ' (You)' : '') + '</strong>'
@@ -2540,8 +2609,13 @@ export function buildChatWebviewHtml(): string {
             ).join('') + '</div></details>'
           : '';
 
+        const senderProf = !isAi && !isMe ? getMemberProfile(m.senderId, m.senderName) : null;
         html += '<div class="msg-row ' + rowCls + '">'
-          + (!isMe ? '<div class="avatar" style="background:' + (isAi ? 'color-mix(in srgb, var(--gc-accent) 26%, var(--gc-card))' : avatarColor(m.senderName)) + '">' + (isAi ? ico('sparkle', 14, 'color:var(--gc-link)') : esc(initials(m.senderName))) + '</div>' : '')
+          + (!isMe
+            ? (isAi
+              ? '<div class="avatar" style="background:color-mix(in srgb, var(--gc-accent) 26%, var(--gc-card))">' + ico('sparkle', 14, 'color:var(--gc-link)') + '</div>'
+              : renderUserAvatar(senderProf, m.senderName))
+            : '')
           + '<div class="msg-col">'
           + '<div class="bubble">'
           + '<div class="msg-sender">'
@@ -2776,7 +2850,7 @@ export function buildChatWebviewHtml(): string {
           const lAi = state.localAiStatus || {};
           const groups = agy.groups || [];
           modelPopoverHtml = '<div class="agy-popover-wrap" id="modelPopoverWrap">'
-            + '<div class="agy-model-pop">'
+            + '<div class="agy-model-pop' + (modelPopAnim ? ' pop-open-anim' : '') + '">'
             + '<div class="agy-pop-head"><span>Model</span><button class="tbtn" id="btnPopRefreshModels" style="padding:2px 5px;" data-tip="Refresh available models &amp; usage">' + ico('refresh', 12) + '</button></div>'
             + '<div class="agy-pop-list">'
             + (readyModels.length
@@ -2811,7 +2885,7 @@ export function buildChatWebviewHtml(): string {
             + '</div></div>';
 
           if (usageFlyoutOpen) {
-            modelPopoverHtml += '<div class="agy-usage-pop">'
+            modelPopoverHtml += '<div class="agy-usage-pop' + (usagePopAnim ? ' pop-open-anim' : '') + '">'
               + '<div class="agy-pop-head"><span>Usage</span><button class="tbtn" id="btnPopRefreshUsage" style="padding:2px 5px;" data-tip="Refresh live usage">' + ico('refresh', 12) + '</button></div>'
               + (lAi.running
                 ? '<div class="agy-usage-group" style="margin-top:4px;padding-top:4px;border-top:none;">'
@@ -2867,7 +2941,7 @@ export function buildChatWebviewHtml(): string {
           + ico('chevronDown', 12)
           + '</button>'
           + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">' + ico('image', 12) + ' Image</button>'
-          + '<button class="pill-mini" id="btnAddSel" data-tip="Insert active VS Code selection">' + ico('code', 12) + ' Code</button>'
+          + '<button class="pill-mini" id="btnAddSel" data-tip="Insert code: editor selection, file, or blank block">' + ico('code', 12) + ' Code</button>'
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive group poll">' + ico('poll', 12) + ' Poll</button>' : '')
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" data-tip="Schedule AI prompts">' + ico('clock', 12) + ' Schedule</button>' : '')
           + '</div>'
@@ -3099,12 +3173,22 @@ export function buildChatWebviewHtml(): string {
           e.stopPropagation();
           modelPopOpen = !modelPopOpen;
           if (modelPopOpen) {
-            vscode.postMessage({ type: 'refreshModels' });
-            vscode.postMessage({ type: 'refreshQuota' });
+            modelPopAnim = true;
+            usagePopAnim = false;
+            const now = Date.now();
+            if (now - lastModelFetchMs > 20000) {
+              lastModelFetchMs = now;
+              vscode.postMessage({ type: 'refreshModels' });
+              vscode.postMessage({ type: 'refreshQuota', silent: true });
+            }
           } else {
             usageFlyoutOpen = false;
+            modelPopAnim = false;
+            usagePopAnim = false;
           }
           render();
+          modelPopAnim = false;
+          usagePopAnim = false;
         });
       }
 
@@ -3139,8 +3223,13 @@ export function buildChatWebviewHtml(): string {
       if (btnToggleUsageFlyout) {
         btnToggleUsageFlyout.addEventListener('click', () => {
           usageFlyoutOpen = !usageFlyoutOpen;
-          if (usageFlyoutOpen) vscode.postMessage({ type: 'refreshQuota' });
+          usagePopAnim = usageFlyoutOpen;
+          if (usageFlyoutOpen && Date.now() - lastModelFetchMs > 15000) {
+            lastModelFetchMs = Date.now();
+            vscode.postMessage({ type: 'refreshQuota', silent: true });
+          }
           render();
+          usagePopAnim = false;
         });
       }
       const btnPopRefreshModels = document.getElementById('btnPopRefreshModels');
@@ -3211,6 +3300,51 @@ export function buildChatWebviewHtml(): string {
           });
         });
       });
+
+      document.querySelectorAll('img[data-avatar-fb]').forEach((img) => {
+        img.addEventListener('error', () => {
+          const parent = img.parentElement;
+          if (parent) parent.textContent = img.getAttribute('data-avatar-fb') || '?';
+        }, { once: true });
+      });
+
+      const btnSyncGoogleAvatar = document.getElementById('btnSyncGoogleAvatar');
+      if (btnSyncGoogleAvatar) {
+        btnSyncGoogleAvatar.addEventListener('click', () => vscode.postMessage({ type: 'syncGoogleAvatar' }));
+      }
+      const btnClearAvatar = document.getElementById('btnClearAvatar');
+      if (btnClearAvatar) {
+        btnClearAvatar.addEventListener('click', () => vscode.postMessage({ type: 'clearAvatar' }));
+      }
+      const btnUploadAvatar = document.getElementById('btnUploadAvatar');
+      const avatarFileInput = document.getElementById('avatarFileInput');
+      if (btnUploadAvatar && avatarFileInput) {
+        btnUploadAvatar.addEventListener('click', () => avatarFileInput.click());
+        avatarFileInput.addEventListener('change', () => {
+          const file = avatarFileInput.files && avatarFileInput.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            const img = new Image();
+            img.onload = () => {
+              const c = document.createElement('canvas');
+              const sz = 96;
+              c.width = sz;
+              c.height = sz;
+              const cx = c.getContext('2d');
+              if (!cx) return;
+              const minSide = Math.min(img.width, img.height);
+              const sx = (img.width - minSide) / 2;
+              const sy = (img.height - minSide) / 2;
+              cx.drawImage(img, sx, sy, minSide, minSide, 0, 0, sz, sz);
+              const dataUrl = c.toDataURL('image/jpeg', 0.84);
+              vscode.postMessage({ type: 'setAvatarDataUrl', dataUrl });
+            };
+            img.src = String(reader.result || '');
+          };
+          reader.readAsDataURL(file);
+        });
+      }
 
       const doSaveRoomNotes = document.getElementById('doSaveRoomNotes');
       if (doSaveRoomNotes) {
@@ -3909,8 +4043,12 @@ export function buildChatWebviewHtml(): string {
           render();
         }
       } else if (msg.type === 'agyStatus') {
-        state.agyStatus = msg.agyStatus;
-        render();
+        const nextSig = JSON.stringify(msg.agyStatus || {});
+        if (nextSig !== lastAgySig) {
+          lastAgySig = nextSig;
+          state.agyStatus = msg.agyStatus;
+          render();
+        }
       } else if (msg.type === 'localAiStatus') {
         state.localAiStatus = msg.localAiStatus;
         render();
@@ -3990,7 +4128,7 @@ export function buildChatWebviewHtml(): string {
 
       document.addEventListener('mouseover', (e) => {
         const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
-        if (!t) return;
+        if (!t || t === activeTarget) return;
         const text = t.getAttribute('data-tip');
         if (!text) return;
         if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
@@ -4043,10 +4181,17 @@ export function buildChatWebviewHtml(): string {
         e.preventDefault();
         modelPopOpen = !modelPopOpen;
         if (modelPopOpen) {
-          vscode.postMessage({ type: 'refreshModels' });
-          vscode.postMessage({ type: 'refreshQuota' });
+          modelPopAnim = true;
+          if (Date.now() - lastModelFetchMs > 20000) {
+            lastModelFetchMs = Date.now();
+            vscode.postMessage({ type: 'refreshModels' });
+            vscode.postMessage({ type: 'refreshQuota', silent: true });
+          }
+        } else {
+          usageFlyoutOpen = false;
         }
         render();
+        modelPopAnim = false;
       } else if (e.key === 'Escape' && modelPopOpen) {
         modelPopOpen = false;
         usageFlyoutOpen = false;
@@ -4058,11 +4203,13 @@ export function buildChatWebviewHtml(): string {
       }
     });
 
-    // Subtle Antigravity ambient snowfall background (respects theme & reduced-motion)
+    // Antigravity ambient snowfall + accumulating frosted drift on top of the composer box
     (function setupAntigravitySnow() {
       const canvas = document.getElementById('gc-snow');
+      const pileCanvas = document.getElementById('gc-snow-pile');
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
+      const pctx = pileCanvas ? pileCanvas.getContext('2d') : null;
       if (!ctx) return;
       const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       let active = snowEnabled && !reduced;
@@ -4070,6 +4217,17 @@ export function buildChatWebviewHtml(): string {
       let w = 0;
       let h = 0;
       const flakes = [];
+      const BINS = 96;
+      let drift = new Float32Array(BINS);
+      const MAX_DRIFT = 8.5;
+
+      function seedInitialDrift() {
+        for (let i = 0; i < BINS; i++) {
+          const t = i / (BINS - 1);
+          const edgeFade = Math.sin(Math.PI * t);
+          drift[i] = edgeFade * (1.8 + 0.9 * Math.sin(t * Math.PI * 5.2) * Math.sin(t * Math.PI * 2.1));
+        }
+      }
 
       function resize() {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -4078,38 +4236,147 @@ export function buildChatWebviewHtml(): string {
         canvas.width = Math.max(1, Math.floor(w * dpr));
         canvas.height = Math.max(1, Math.floor(h * dpr));
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (pileCanvas && pctx) {
+          pileCanvas.width = Math.max(1, Math.floor(w * dpr));
+          pileCanvas.height = Math.max(1, Math.floor(h * dpr));
+          pctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
       }
 
       function seedFlakes() {
         flakes.length = 0;
-        const count = Math.min(54, Math.max(24, Math.floor((window.innerWidth * window.innerHeight) / 18000)));
+        const count = Math.min(60, Math.max(28, Math.floor((window.innerWidth * window.innerHeight) / 16000)));
         for (let i = 0; i < count; i++) {
           flakes.push({
             x: Math.random() * (window.innerWidth || 600),
             y: Math.random() * (window.innerHeight || 800),
             r: 0.9 + Math.random() * 1.9,
-            vy: 0.25 + Math.random() * 0.55,
+            vy: 0.28 + Math.random() * 0.56,
             vx: (Math.random() - 0.5) * 0.25,
             phase: Math.random() * Math.PI * 2,
-            alpha: 0.22 + Math.random() * 0.42,
+            alpha: 0.25 + Math.random() * 0.45,
           });
+        }
+      }
+
+      function addSnowAt(x, boxLeft, boxW, amount) {
+        if (boxW < 40) return;
+        const u = (x - boxLeft) / boxW;
+        if (u < 0 || u > 1) return;
+        const center = u * (BINS - 1);
+        for (let i = Math.max(0, Math.floor(center - 4)); i <= Math.min(BINS - 1, Math.ceil(center + 4)); i++) {
+          const dist = (i - center) / 2.2;
+          const add = amount * Math.exp(-dist * dist);
+          drift[i] = Math.min(MAX_DRIFT, drift[i] + add);
+        }
+      }
+
+      function relaxDrift() {
+        // Gentle avalanche smoothing so the snowbank stays pillowy and organic
+        for (let i = 1; i < BINS - 1; i++) {
+          const avg = (drift[i - 1] + drift[i] * 2 + drift[i + 1]) * 0.25;
+          drift[i] = drift[i] * 0.88 + avg * 0.12;
+        }
+        drift[0] *= 0.88;
+        drift[BINS - 1] *= 0.88;
+      }
+
+      function drawSnowPile(rect, isLight) {
+        if (!pctx || !pileCanvas) return;
+        pctx.clearRect(0, 0, w, h);
+        if (!rect || rect.width < 60 || rect.top < 20 || rect.top > h) return;
+        const inset = Math.min(18, rect.width * 0.04);
+        const left = rect.left + inset;
+        const span = rect.width - inset * 2;
+        const baseY = rect.top + 2.2;
+
+        pctx.save();
+        pctx.beginPath();
+        pctx.moveTo(left, baseY + 1);
+        for (let i = 0; i < BINS; i++) {
+          const t = i / (BINS - 1);
+          const x = left + t * span;
+          const taper = Math.pow(Math.sin(Math.PI * t), 0.45);
+          const y = baseY - drift[i] * taper;
+          if (i === 0) {
+            pctx.lineTo(x, y);
+          } else {
+            const pt = (i - 1) / (BINS - 1);
+            const px = left + pt * span;
+            const py = baseY - drift[i - 1] * Math.pow(Math.sin(Math.PI * pt), 0.45);
+            pctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
+          }
+        }
+        pctx.lineTo(left + span, baseY + 1);
+        pctx.closePath();
+
+        const grad = pctx.createLinearGradient(0, baseY - MAX_DRIFT, 0, baseY + 2);
+        if (isLight) {
+          grad.addColorStop(0, 'rgba(248, 251, 255, 0.96)');
+          grad.addColorStop(0.55, 'rgba(218, 232, 252, 0.92)');
+          grad.addColorStop(1, 'rgba(186, 208, 240, 0.72)');
+        } else {
+          grad.addColorStop(0, 'rgba(240, 247, 255, 0.95)');
+          grad.addColorStop(0.5, 'rgba(196, 218, 246, 0.88)');
+          grad.addColorStop(1, 'rgba(148, 178, 218, 0.52)');
+        }
+        pctx.fillStyle = grad;
+        pctx.shadowColor = isLight ? 'rgba(110, 145, 205, 0.25)' : 'rgba(180, 215, 255, 0.35)';
+        pctx.shadowBlur = 5;
+        pctx.fill();
+
+        // Crisp glossy crest highlight along the top edge of the drift
+        pctx.shadowBlur = 0;
+        pctx.beginPath();
+        for (let i = 0; i < BINS; i++) {
+          const t = i / (BINS - 1);
+          const x = left + t * span;
+          const y = baseY - drift[i] * Math.pow(Math.sin(Math.PI * t), 0.45);
+          if (i === 0) pctx.moveTo(x, y);
+          else pctx.lineTo(x, y);
+        }
+        pctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.65)';
+        pctx.lineWidth = 1;
+        pctx.stroke();
+        pctx.restore();
+
+        // Keep open Model/Usage popover crisp and unoccluded by the snowbank
+        if (modelPopOpen) {
+          const mp = document.getElementById('modelPopoverWrap');
+          if (mp) {
+            const mr = mp.getBoundingClientRect();
+            pctx.clearRect(mr.left - 2, mr.top - 2, mr.width + 4, mr.height + 4);
+          }
         }
       }
 
       function tick() {
         if (!active) {
           ctx.clearRect(0, 0, w, h);
+          if (pctx) pctx.clearRect(0, 0, w, h);
           rafId = 0;
           return;
         }
         ctx.clearRect(0, 0, w, h);
         const isLight = document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light');
         const rgb = isLight ? '90, 115, 165' : '228, 236, 255';
+        const composerEl = document.getElementById('composerBox');
+        const cRect = composerEl ? composerEl.getBoundingClientRect() : null;
+        const inset = cRect ? Math.min(18, cRect.width * 0.04) : 0;
+
         for (const f of flakes) {
           f.phase += 0.012;
           f.y += f.vy;
           f.x += f.vx + Math.sin(f.phase) * 0.18;
-          if (f.y > h + 6) { f.y = -6; f.x = Math.random() * w; }
+          // Land gently on the composer snowbank!
+          if (cRect && f.y >= cRect.top - 3 && f.y <= cRect.top + 8 && f.x >= cRect.left + inset && f.x <= cRect.right - inset) {
+            addSnowAt(f.x, cRect.left + inset, cRect.width - inset * 2, 0.34 + f.r * 0.14);
+            f.y = -6 - Math.random() * 14;
+            f.x = Math.random() * w;
+          } else if (f.y > h + 6) {
+            f.y = -6;
+            f.x = Math.random() * w;
+          }
           if (f.x > w + 6) f.x = -6;
           if (f.x < -6) f.x = w + 6;
           ctx.beginPath();
@@ -4117,17 +4384,25 @@ export function buildChatWebviewHtml(): string {
           ctx.fillStyle = 'rgba(' + rgb + ',' + f.alpha.toFixed(2) + ')';
           ctx.fill();
         }
+        relaxDrift();
+        drawSnowPile(cRect, isLight);
         rafId = requestAnimationFrame(tick);
       }
 
       window.__gcUpdateSnow = (on) => {
         active = Boolean(on) && !reduced;
-        if (active && !rafId) rafId = requestAnimationFrame(tick);
-        if (!active) ctx.clearRect(0, 0, w, h);
+        if (active) {
+          if (!rafId) rafId = requestAnimationFrame(tick);
+        } else {
+          ctx.clearRect(0, 0, w, h);
+          if (pctx) pctx.clearRect(0, 0, w, h);
+          drift = new Float32Array(BINS);
+        }
       };
 
       resize();
       seedFlakes();
+      seedInitialDrift();
       window.addEventListener('resize', resize);
       if (active) rafId = requestAnimationFrame(tick);
     })();
