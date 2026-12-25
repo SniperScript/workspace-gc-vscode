@@ -1362,7 +1362,7 @@ export function buildChatWebviewHtml(): string {
       z-index: 60;
       pointer-events: none;
     }
-    .agy-model-pop, .agy-usage-pop {
+    .agy-model-pop, .agy-usage-pop, .agy-tier-pop {
       pointer-events: auto;
       background: var(--vscode-editorWidget-background, var(--vscode-menu-background, var(--gc-card)));
       border: 1px solid var(--vscode-editorWidget-border, var(--gc-border));
@@ -1371,7 +1371,7 @@ export function buildChatWebviewHtml(): string {
       padding: 8px;
       contain: layout paint;
     }
-    .agy-model-pop.pop-open-anim, .agy-usage-pop.pop-open-anim {
+    .agy-model-pop.pop-open-anim, .agy-usage-pop.pop-open-anim, .agy-tier-pop.pop-open-anim {
       animation: agyPopIn 0.12s cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     @keyframes agyPopIn {
@@ -1384,12 +1384,29 @@ export function buildChatWebviewHtml(): string {
       display: flex;
       flex-direction: column;
     }
-    .agy-usage-pop {
+    .agy-usage-pop, .agy-tier-pop {
       width: min(260px, 100%);
       padding: 10px 12px;
       max-height: 340px;
       overflow-y: auto;
     }
+    .agy-tier-pop {
+      width: min(230px, 100%);
+      padding: 8px;
+    }
+    .model-clear-btn {
+      background: transparent;
+      border: none;
+      color: var(--gc-muted);
+      cursor: pointer;
+      padding: 0 2px;
+      margin-left: 2px;
+      display: inline-flex;
+      align-items: center;
+      border-radius: 99px;
+      line-height: 1;
+    }
+    .model-clear-btn:hover { color: var(--gc-fg); background: var(--gc-hover); }
     @media (max-width: 580px) {
       .agy-popover-wrap {
         flex-direction: column-reverse;
@@ -1541,17 +1558,20 @@ export function buildChatWebviewHtml(): string {
     let snowEnabled = savedUiState.snowEnabled !== undefined ? Boolean(savedUiState.snowEnabled) : true;
     let modelPopOpen = false;
     let usageFlyoutOpen = false;
+    let openTierFamily = '';
     let modelPopAnim = false;
     let usagePopAnim = false;
+    let tierPopAnim = false;
     let lastModelFetchMs = 0;
     let lastAgySig = '';
-    let selectedModelIdByRoom = savedUiState.selectedModelIdByRoom && typeof savedUiState.selectedModelIdByRoom === 'object'
-      ? { ...savedUiState.selectedModelIdByRoom }
+    let selectedModelIdByRoom = {};
+    let soloModelIdByRoom = savedUiState.soloModelIdByRoom && typeof savedUiState.soloModelIdByRoom === 'object'
+      ? { ...savedUiState.soloModelIdByRoom }
       : {};
 
     function persistUiState() {
       if (typeof vscode.setState === 'function') {
-        vscode.setState({ snowEnabled, selectedModelIdByRoom });
+        vscode.setState({ snowEnabled, soloModelIdByRoom });
       }
     }
 
@@ -1631,10 +1651,22 @@ export function buildChatWebviewHtml(): string {
 
     function splitModelDisplay(m) {
       const raw = String((m && m.label) || 'Model').replace(/\\s*\\(AGY\\)\\s*/i, '').trim();
-      const tierMatch = raw.match(/^(.*?)\\s*\\((High|Medium|Low|XHigh)\\)$/i);
-      if (tierMatch) return { name: tierMatch[1].trim(), tier: tierMatch[2] };
+      const tierMatch = raw.match(/^(.*?)\\s*\\((High|Medium|Low|XHigh|Extra High|Neon|Carbon)\\)$/i);
+      if (tierMatch) {
+        const t = /^xhigh$/i.test(tierMatch[2]) ? 'Extra High' : tierMatch[2];
+        return { name: tierMatch[1].trim(), tier: t };
+      }
       if (/^Local GPU\\s*·\\s*/i.test(raw)) return { name: 'Local GPU', tier: raw.replace(/^Local GPU\\s*·\\s*/i, '') };
       return { name: raw, tier: '' };
+    }
+
+    function tierSubtitle(tier) {
+      const t = String(tier || '').toLowerCase();
+      if (t === 'low') return 'Fastest · lowest quota';
+      if (t === 'medium') return 'Balanced speed & depth';
+      if (t === 'high') return 'Deep reasoning';
+      if (t === 'extra high' || t === 'xhigh') return 'Maximum depth';
+      return '';
     }
 
     function isNewModelBadge(m) {
@@ -1648,7 +1680,7 @@ export function buildChatWebviewHtml(): string {
       const combined = [];
       const push = (m) => {
         if (!m || m.ready === false) return;
-        const key = (m.mention || m.id || '').toLowerCase();
+        const key = (m.id || m.mention || '').toLowerCase();
         if (!key || seen.has(key)) return;
         seen.add(key);
         combined.push(m);
@@ -1659,11 +1691,36 @@ export function buildChatWebviewHtml(): string {
       return combined;
     }
 
+    function groupReadyModelsByFamily() {
+      const ready = getReadyModelsForDropdown();
+      const families = [];
+      const byKey = new Map();
+      for (const m of ready) {
+        const disp = splitModelDisplay(m);
+        const fKey = (m.provider + ':' + disp.name).toLowerCase();
+        let fam = byKey.get(fKey);
+        if (!fam) {
+          fam = { key: fKey, name: disp.name, provider: m.provider, primary: m, variants: [] };
+          byKey.set(fKey, fam);
+          families.push(fam);
+        }
+        fam.variants.push({ model: m, tier: disp.tier || 'Default' });
+        if (/^medium$/i.test(disp.tier)) fam.primary = m;
+      }
+      return families;
+    }
+
     function getSelectedModelObj() {
       const ready = getReadyModelsForDropdown();
       if (!ready.length) return null;
       const wantedId = selectedModelIdByRoom[state.activeRoomKey] || '';
-      return ready.find((m) => m.id === wantedId) || ready[0];
+      if (state.activeChannelId === 'solo') {
+        const soloId = soloModelIdByRoom[state.activeRoomKey] || '';
+        return ready.find((m) => m.id === soloId) || ready[0];
+      }
+      // In shared group chats, default to NO selected model unless explicitly chosen
+      if (!wantedId) return null;
+      return ready.find((m) => m.id === wantedId) || null;
     }
 
     function getModelUsageHint(m) {
@@ -2837,9 +2894,9 @@ export function buildChatWebviewHtml(): string {
         html += '<button class="jump-btn" id="btnJumpLatest" data-tip="Scroll to latest message">' + ico('arrowDown', 12) + ' Latest</button>';
       }
 
-      // Floating Curvy Composer with Antigravity-style Model & Usage Dropdown
+      // Floating Curvy Composer with Antigravity-style Model, Effort Tiers & Usage Dropdown
       if (room) {
-        const readyModels = getReadyModelsForDropdown();
+        const families = groupReadyModelsByFamily();
         const activeModel = getSelectedModelObj();
         const activeDisp = activeModel ? splitModelDisplay(activeModel) : { name: 'Select Model', tier: '' };
         const activeUsage = activeModel ? getModelUsageHint(activeModel) : { text: '', pct: null, warn: false };
@@ -2849,31 +2906,44 @@ export function buildChatWebviewHtml(): string {
           const agy = state.agyStatus || {};
           const lAi = state.localAiStatus || {};
           const groups = agy.groups || [];
+          const activeFamilyObj = openTierFamily ? families.find((f) => f.key === openTierFamily) : null;
           modelPopoverHtml = '<div class="agy-popover-wrap" id="modelPopoverWrap">'
             + '<div class="agy-model-pop' + (modelPopAnim ? ' pop-open-anim' : '') + '">'
             + '<div class="agy-pop-head"><span>Model</span><button class="tbtn" id="btnPopRefreshModels" style="padding:2px 5px;" data-tip="Refresh available models &amp; usage">' + ico('refresh', 12) + '</button></div>'
             + '<div class="agy-pop-list">'
-            + (readyModels.length
-              ? readyModels.map((m) => {
-                  const disp = splitModelDisplay(m);
-                  const isSel = activeModel && activeModel.id === m.id;
-                  const uh = getModelUsageHint(m);
-                  return '<button class="agy-pop-row ' + (isSel ? 'selected' : '') + '" data-pick-model-id="' + esc(m.id) + '" data-pick-model-mention="' + esc(m.mention) + '">'
+            + (state.activeChannelId !== 'solo' && activeModel
+              ? '<button class="agy-pop-row" id="btnClearPickedModel">'
+                + '<span class="agy-pop-row-left">' + ico('chat', 13, 'color:var(--gc-muted)') + '<span class="agy-pop-title" style="color:var(--gc-muted);">No Model (Human Chat)</span></span>'
+                + '<span class="agy-pop-row-right">' + ico('close', 11) + '</span></button>'
+              : '')
+            + (families.length
+              ? families.map((fam) => {
+                  const hasTiers = fam.variants.length > 1;
+                  const selVar = activeModel ? fam.variants.find((v) => v.model.id === activeModel.id) : null;
+                  const rep = selVar ? selVar.model : fam.primary;
+                  const disp = splitModelDisplay(rep);
+                  const isSel = Boolean(selVar);
+                  const isExpanded = openTierFamily === fam.key;
+                  const uh = getModelUsageHint(rep);
+                  const attr = hasTiers
+                    ? 'data-open-family="' + esc(fam.key) + '"'
+                    : 'data-pick-model-id="' + esc(rep.id) + '" data-pick-model-mention="' + esc(rep.mention) + '"';
+                  return '<button class="agy-pop-row ' + (isSel || isExpanded ? 'selected' : '') + '" ' + attr + '>'
                     + '<span class="agy-pop-row-left">'
-                    + modelIcon(m, 14)
-                    + '<span class="agy-pop-title">' + esc(disp.name) + '</span>'
+                    + modelIcon(rep, 14)
+                    + '<span class="agy-pop-title">' + esc(fam.name) + '</span>'
                     + (disp.tier ? '<span class="agy-pop-tier">' + esc(disp.tier) + '</span>' : '')
-                    + (isNewModelBadge(m) ? '<span class="agy-pop-badge">New</span>' : '')
+                    + (isNewModelBadge(rep) ? '<span class="agy-pop-badge">New</span>' : '')
                     + '</span>'
                     + '<span class="agy-pop-row-right">'
                     + (uh.text ? '<span style="' + (uh.warn ? 'color:var(--gc-warn);font-weight:600;' : '') + '">' + esc(uh.text) + '</span>' : '')
-                    + (isSel ? ico('check', 13, 'color:var(--gc-fg)') : ico('chevronRight', 12))
+                    + (hasTiers ? ico('chevronRight', 12) : (isSel ? ico('check', 13, 'color:var(--gc-fg)') : ''))
                     + '</span></button>';
                 }).join('')
               : '<div class="muted" style="padding:10px 8px;">No ready models detected. Open AI drawer to connect Local GPU or Antigravity.</div>')
             + '</div>'
             + '<div class="agy-pop-sep"></div>'
-            + '<button class="agy-pop-row" id="btnToggleUsageFlyout">'
+            + '<button class="agy-pop-row ' + (usageFlyoutOpen ? 'selected' : '') + '" id="btnToggleUsageFlyout">'
             + '<span class="agy-pop-row-left">' + ico('gauge', 14) + '<span>View Usage</span></span>'
             + '<span class="agy-pop-row-right">' + ico('chevronRight', 12) + '</span>'
             + '</button>'
@@ -2884,7 +2954,25 @@ export function buildChatWebviewHtml(): string {
             + '<button class="btn-sec" id="btnOpenManageAi" style="padding:3px 9px;font-size:0.9em;">Manage</button>'
             + '</div></div>';
 
-          if (usageFlyoutOpen) {
+          if (activeFamilyObj && activeFamilyObj.variants.length > 1) {
+            modelPopoverHtml += '<div class="agy-tier-pop' + (tierPopAnim ? ' pop-open-anim' : '') + '">'
+              + '<div class="agy-pop-head"><span>' + esc(activeFamilyObj.name) + ' · Effort</span></div>'
+              + '<div class="agy-pop-list">'
+              + activeFamilyObj.variants.map((v) => {
+                  const isSel = activeModel && activeModel.id === v.model.id;
+                  const sub = tierSubtitle(v.tier);
+                  return '<button class="agy-pop-row ' + (isSel ? 'selected' : '') + '" data-pick-model-id="' + esc(v.model.id) + '" data-pick-model-mention="' + esc(v.model.mention) + '">'
+                    + '<span class="agy-pop-row-left" style="flex-direction:column;align-items:flex-start;gap:1px;">'
+                    + '<span class="agy-pop-title">' + esc(v.tier) + '</span>'
+                    + '<span class="muted" style="font-size:0.78em;">' + esc(sub || v.model.mention) + '</span>'
+                    + '</span>'
+                    + '<span class="agy-pop-row-right">'
+                    + '<span class="muted" style="font-size:0.78em;">' + esc(v.model.mention) + '</span>'
+                    + (isSel ? ico('check', 13, 'color:var(--gc-fg)') : '')
+                    + '</span></button>';
+                }).join('')
+              + '</div></div>';
+          } else if (usageFlyoutOpen) {
             modelPopoverHtml += '<div class="agy-usage-pop' + (usagePopAnim ? ' pop-open-anim' : '') + '">'
               + '<div class="agy-pop-head"><span>Usage</span><button class="tbtn" id="btnPopRefreshUsage" style="padding:2px 5px;" data-tip="Refresh live usage">' + ico('refresh', 12) + '</button></div>'
               + (lAi.running
@@ -2934,12 +3022,15 @@ export function buildChatWebviewHtml(): string {
           + '<textarea id="msgInput" rows="1" placeholder="' + (state.activeChannelId === 'solo' ? 'Ask ' + esc(activeDisp.name) + ' privately, or paste screenshot (Ctrl+V)...' : 'Message #' + esc(state.activeChannelId) + ', @mention AI, or / for commands...') + '">' + esc(draftText) + '</textarea>'
           + '<div class="composer-bar">'
           + '<div class="composer-tools">'
-          + '<button class="model-picker-btn ' + (modelPopOpen ? 'active' : '') + '" id="btnModelPicker" data-tip="Pick AI model &amp; view live usage (Alt+M)">'
-          + (activeModel ? modelIcon(activeModel, 13) : ico('sparkle', 13))
+          + '<button class="model-picker-btn ' + (modelPopOpen ? 'active' : '') + '" id="btnModelPicker" data-tip="Pick AI model, effort tier &amp; live usage (Alt+M)">'
+          + (activeModel ? modelIcon(activeModel, 13) : ico('sparkle', 13, 'color:var(--gc-muted)'))
           + '<span class="model-picker-name">' + esc(activeDisp.name) + (activeDisp.tier ? ' <span class="muted">' + esc(activeDisp.tier) + '</span>' : '') + '</span>'
           + (activeUsage.text ? '<span style="font-size:0.88em;' + (activeUsage.warn ? 'color:var(--gc-warn);font-weight:600;' : 'color:var(--gc-muted);') + '">' + esc(activeUsage.text) + '</span>' : '')
           + ico('chevronDown', 12)
           + '</button>'
+          + (activeModel && state.activeChannelId !== 'solo'
+            ? '<button class="model-clear-btn" id="btnClearModelInline" data-tip="Clear selected model (human chat)">' + ico('close', 11) + '</button>'
+            : '')
           + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">' + ico('image', 12) + ' Image</button>'
           + '<button class="pill-mini" id="btnAddSel" data-tip="Insert code: editor selection, file, or blank block">' + ico('code', 12) + ' Code</button>'
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive group poll">' + ico('poll', 12) + ' Poll</button>' : '')
@@ -3021,11 +3112,10 @@ export function buildChatWebviewHtml(): string {
       }
       const query = match[1].toLowerCase();
       acTriggerStart = pos - query.length - 1;
-      const room = state.bundle && state.bundle.room;
-      const models = (room && room.aiModels && room.aiModels.length ? room.aiModels : (state.models || []).filter((m) => m.ready));
+      const models = getReadyModelsForDropdown();
       acItems = models.filter((m) =>
         m.mention.toLowerCase().includes(query) || m.label.toLowerCase().includes(query)
-      ).slice(0, 6);
+      ).slice(0, 8);
       if (!acItems.length) {
         box.innerHTML = '';
         return;
@@ -3109,7 +3199,13 @@ export function buildChatWebviewHtml(): string {
       const rId = replyTo ? replyTo.id : null;
       replyTo = null;
       modelPopOpen = false;
+      usageFlyoutOpen = false;
+      openTierFamily = '';
       const selModel = getSelectedModelObj();
+      if (state.activeChannelId !== 'solo' && state.activeRoomKey && selectedModelIdByRoom[state.activeRoomKey]) {
+        selectedModelIdByRoom[state.activeRoomKey] = '';
+        persistUiState();
+      }
       if (input) { input.value = ''; input.style.height = 'auto'; }
       vscode.postMessage({
         type: 'sendMessage',
@@ -3175,6 +3271,8 @@ export function buildChatWebviewHtml(): string {
           if (modelPopOpen) {
             modelPopAnim = true;
             usagePopAnim = false;
+            tierPopAnim = false;
+            openTierFamily = '';
             const now = Date.now();
             if (now - lastModelFetchMs > 20000) {
               lastModelFetchMs = now;
@@ -3183,32 +3281,76 @@ export function buildChatWebviewHtml(): string {
             }
           } else {
             usageFlyoutOpen = false;
+            openTierFamily = '';
             modelPopAnim = false;
             usagePopAnim = false;
+            tierPopAnim = false;
           }
           render();
           modelPopAnim = false;
           usagePopAnim = false;
+          tierPopAnim = false;
         });
       }
 
+      const modelPopoverWrap = document.getElementById('modelPopoverWrap');
+      if (modelPopoverWrap) {
+        modelPopoverWrap.addEventListener('click', (e) => e.stopPropagation());
+      }
+
+      const clearSelectedModel = () => {
+        if (state.activeRoomKey) {
+          selectedModelIdByRoom[state.activeRoomKey] = '';
+          persistUiState();
+        }
+        modelPopOpen = false;
+        usageFlyoutOpen = false;
+        openTierFamily = '';
+        if (state.activeChannelId !== 'solo') {
+          const inp = document.getElementById('msgInput');
+          const cur = inp ? inp.value : draftText;
+          draftText = cur.replace(/^@[a-zA-Z0-9._-]+\\s*/, '');
+        }
+        render();
+      };
+      const btnClearPickedModel = document.getElementById('btnClearPickedModel');
+      if (btnClearPickedModel) btnClearPickedModel.addEventListener('click', (e) => { e.stopPropagation(); clearSelectedModel(); });
+      const btnClearModelInline = document.getElementById('btnClearModelInline');
+      if (btnClearModelInline) btnClearModelInline.addEventListener('click', (e) => { e.stopPropagation(); clearSelectedModel(); });
+
+      document.querySelectorAll('[data-open-family]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const fKey = btn.getAttribute('data-open-family') || '';
+          openTierFamily = openTierFamily === fKey ? '' : fKey;
+          usageFlyoutOpen = false;
+          tierPopAnim = Boolean(openTierFamily);
+          render();
+          tierPopAnim = false;
+        });
+      });
+
       document.querySelectorAll('[data-pick-model-id]').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
           const mid = btn.getAttribute('data-pick-model-id') || '';
           const mention = btn.getAttribute('data-pick-model-mention') || '';
           if (state.activeRoomKey && mid) {
-            selectedModelIdByRoom[state.activeRoomKey] = mid;
+            if (state.activeChannelId === 'solo') {
+              soloModelIdByRoom[state.activeRoomKey] = mid;
+            } else {
+              selectedModelIdByRoom[state.activeRoomKey] = mid;
+            }
             persistUiState();
           }
           modelPopOpen = false;
           usageFlyoutOpen = false;
-          // In shared group channels, quickly insert the @mention if composer is empty or doesn't mention it
+          openTierFamily = '';
+          // In shared group channels, automatically insert/replace the leading @mention
           if (state.activeChannelId !== 'solo' && mention) {
             const inp = document.getElementById('msgInput');
             const cur = inp ? inp.value : draftText;
-            if (!cur.toLowerCase().includes(mention.toLowerCase())) {
-              draftText = mention + ' ' + cur.replace(/^@[a-zA-Z0-9._-]+\\s*/, '');
-            }
+            draftText = mention + ' ' + cur.replace(/^@[a-zA-Z0-9._-]+\\s*/, '');
           }
           render();
           const inp2 = document.getElementById('msgInput');
@@ -3221,8 +3363,10 @@ export function buildChatWebviewHtml(): string {
 
       const btnToggleUsageFlyout = document.getElementById('btnToggleUsageFlyout');
       if (btnToggleUsageFlyout) {
-        btnToggleUsageFlyout.addEventListener('click', () => {
+        btnToggleUsageFlyout.addEventListener('click', (e) => {
+          e.stopPropagation();
           usageFlyoutOpen = !usageFlyoutOpen;
+          if (usageFlyoutOpen) openTierFamily = '';
           usagePopAnim = usageFlyoutOpen;
           if (usageFlyoutOpen && Date.now() - lastModelFetchMs > 15000) {
             lastModelFetchMs = Date.now();
@@ -4217,15 +4361,27 @@ export function buildChatWebviewHtml(): string {
       let w = 0;
       let h = 0;
       const flakes = [];
-      const BINS = 96;
+      const BINS = 140;
       let drift = new Float32Array(BINS);
-      const MAX_DRIFT = 8.5;
+      const MAX_DRIFT = 5.4;
+
+      function edgeCornerTaper(t) {
+        // Flat continuous snowbank across the full composer top, curving down smoothly only at the left/right rounded corners
+        const corner = 0.032;
+        if (t < corner) return Math.sin((t / corner) * (Math.PI * 0.5));
+        if (t > 1 - corner) return Math.sin(((1 - t) / corner) * (Math.PI * 0.5));
+        return 1;
+      }
 
       function seedInitialDrift() {
         for (let i = 0; i < BINS; i++) {
           const t = i / (BINS - 1);
-          const edgeFade = Math.sin(Math.PI * t);
-          drift[i] = edgeFade * (1.8 + 0.9 * Math.sin(t * Math.PI * 5.2) * Math.sin(t * Math.PI * 2.1));
+          const mounds =
+            2.5
+            + 0.75 * Math.sin(t * Math.PI * 13.0 + 0.4)
+            + 0.45 * Math.sin(t * Math.PI * 27.0 + 1.7)
+            + 0.30 * Math.cos(t * Math.PI * 43.0 + 0.9);
+          drift[i] = Math.max(1.2, Math.min(MAX_DRIFT, mounds));
         }
       }
 
@@ -4264,79 +4420,83 @@ export function buildChatWebviewHtml(): string {
         const u = (x - boxLeft) / boxW;
         if (u < 0 || u > 1) return;
         const center = u * (BINS - 1);
-        for (let i = Math.max(0, Math.floor(center - 4)); i <= Math.min(BINS - 1, Math.ceil(center + 4)); i++) {
-          const dist = (i - center) / 2.2;
+        for (let i = Math.max(0, Math.floor(center - 3)); i <= Math.min(BINS - 1, Math.ceil(center + 3)); i++) {
+          const dist = (i - center) / 1.5;
           const add = amount * Math.exp(-dist * dist);
           drift[i] = Math.min(MAX_DRIFT, drift[i] + add);
         }
       }
 
       function relaxDrift() {
-        // Gentle avalanche smoothing so the snowbank stays pillowy and organic
+        // Real angle-of-repose relaxation: preserves pillowy organic mini-mounds instead of melting into a flat arch!
         for (let i = 1; i < BINS - 1; i++) {
-          const avg = (drift[i - 1] + drift[i] * 2 + drift[i + 1]) * 0.25;
-          drift[i] = drift[i] * 0.88 + avg * 0.12;
+          const diffL = drift[i] - drift[i - 1];
+          const diffR = drift[i] - drift[i + 1];
+          if (diffL > 0.72) {
+            const transfer = (diffL - 0.72) * 0.22;
+            drift[i] -= transfer;
+            drift[i - 1] += transfer;
+          }
+          if (diffR > 0.72) {
+            const transfer = (diffR - 0.72) * 0.22;
+            drift[i] -= transfer;
+            drift[i + 1] += transfer;
+          }
         }
-        drift[0] *= 0.88;
-        drift[BINS - 1] *= 0.88;
       }
 
       function drawSnowPile(rect, isLight) {
         if (!pctx || !pileCanvas) return;
         pctx.clearRect(0, 0, w, h);
         if (!rect || rect.width < 60 || rect.top < 20 || rect.top > h) return;
-        const inset = Math.min(18, rect.width * 0.04);
+        const inset = Math.min(11, rect.width * 0.022);
         const left = rect.left + inset;
         const span = rect.width - inset * 2;
-        const baseY = rect.top + 2.2;
+        const baseY = rect.top + 0.6;
 
         pctx.save();
         pctx.beginPath();
-        pctx.moveTo(left, baseY + 1);
+        pctx.moveTo(left, baseY + 0.5);
         for (let i = 0; i < BINS; i++) {
           const t = i / (BINS - 1);
           const x = left + t * span;
-          const taper = Math.pow(Math.sin(Math.PI * t), 0.45);
-          const y = baseY - drift[i] * taper;
+          const y = baseY - drift[i] * edgeCornerTaper(t);
           if (i === 0) {
             pctx.lineTo(x, y);
           } else {
             const pt = (i - 1) / (BINS - 1);
             const px = left + pt * span;
-            const py = baseY - drift[i - 1] * Math.pow(Math.sin(Math.PI * pt), 0.45);
+            const py = baseY - drift[i - 1] * edgeCornerTaper(pt);
             pctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
           }
         }
-        pctx.lineTo(left + span, baseY + 1);
+        pctx.lineTo(left + span, baseY + 0.5);
         pctx.closePath();
 
-        const grad = pctx.createLinearGradient(0, baseY - MAX_DRIFT, 0, baseY + 2);
+        const grad = pctx.createLinearGradient(0, baseY - MAX_DRIFT, 0, baseY + 1);
         if (isLight) {
-          grad.addColorStop(0, 'rgba(248, 251, 255, 0.96)');
-          grad.addColorStop(0.55, 'rgba(218, 232, 252, 0.92)');
-          grad.addColorStop(1, 'rgba(186, 208, 240, 0.72)');
+          grad.addColorStop(0, 'rgba(250, 252, 255, 0.98)');
+          grad.addColorStop(0.65, 'rgba(220, 234, 252, 0.95)');
+          grad.addColorStop(1, 'rgba(188, 210, 240, 0.88)');
         } else {
-          grad.addColorStop(0, 'rgba(240, 247, 255, 0.95)');
-          grad.addColorStop(0.5, 'rgba(196, 218, 246, 0.88)');
-          grad.addColorStop(1, 'rgba(148, 178, 218, 0.52)');
+          grad.addColorStop(0, 'rgba(238, 246, 255, 0.97)');
+          grad.addColorStop(0.6, 'rgba(206, 224, 246, 0.94)');
+          grad.addColorStop(1, 'rgba(176, 200, 232, 0.86)');
         }
         pctx.fillStyle = grad;
-        pctx.shadowColor = isLight ? 'rgba(110, 145, 205, 0.25)' : 'rgba(180, 215, 255, 0.35)';
-        pctx.shadowBlur = 5;
         pctx.fill();
 
-        // Crisp glossy crest highlight along the top edge of the drift
-        pctx.shadowBlur = 0;
+        // Subtle crisp frost highlight along the bumpy snow crest
         pctx.beginPath();
         for (let i = 0; i < BINS; i++) {
           const t = i / (BINS - 1);
           const x = left + t * span;
-          const y = baseY - drift[i] * Math.pow(Math.sin(Math.PI * t), 0.45);
+          const y = baseY - drift[i] * edgeCornerTaper(t);
           if (i === 0) pctx.moveTo(x, y);
           else pctx.lineTo(x, y);
         }
-        pctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.65)';
-        pctx.lineWidth = 1;
+        pctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.72)';
+        pctx.lineWidth = 0.9;
         pctx.stroke();
         pctx.restore();
 

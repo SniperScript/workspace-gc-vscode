@@ -409,8 +409,10 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
   const modelsRes = await execFileAsync(status.binaryPath, ['models'], 6000);
   const parsed: Array<{ slug: string; name: string }> = [];
   if (modelsRes.stdout.trim()) {
-    for (const raw of modelsRes.stdout.split(/\r?\n/)) {
-      const line = raw.trim();
+    for (const raw of modelsRes.stdout.split(/\n/)) {
+      // Strip CLI spinner carriage-return prefixes & ANSI escapes cleanly
+      const tail = raw.split('\r').pop() || raw;
+      const line = tail.replace(/\x1B\[[0-9;]*[A-Za-z]/g, '').trim();
       if (!line) continue;
       const m = line.match(/^([a-z0-9._-]+)\s{2,}(.+)$/i) || line.match(/^([a-z0-9._-]+)\s+(.+)$/i);
       if (m && /[a-z]/i.test(m[1]) && m[1].includes('-')) {
@@ -419,60 +421,78 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
     }
   }
 
+  const buildAgyMention = (slug: string): string => {
+    const s = slug.toLowerCase();
+    const tierSuffix = /-(xhigh|high|low)$/.exec(s)?.[1] || '';
+    const suf = tierSuffix ? `-${tierSuffix}` : '';
+    if (/neon/i.test(s) && /orchestrator/i.test(s)) return '@agy-orchestrator';
+    if (/orchestrator/i.test(s)) return '@agy-orchestrator-carbon';
+    if (/neon/i.test(s)) return `@neon${suf}`;
+    if (/carbon/i.test(s)) return `@carbon${suf}`;
+    if (/helium/i.test(s)) return `@helium${suf}`;
+    if (/hydrogen/i.test(s)) return `@hydrogen${suf}`;
+    if (/claude-opus/i.test(s)) return `@claude-opus${suf}`;
+    if (/claude-sonnet/i.test(s)) return `@claude-sonnet${suf}`;
+    return `@${s.replace(/[^a-z0-9_-]/g, '-')}`;
+  };
+
   const out: AiModelDescriptor[] = [];
   const usedSlugs = new Set<string>();
-  const addCurated = (
-    matchFn: (slug: string) => boolean,
-    fallbackSlug: string,
-    fallbackLabel: string,
-    mention: string,
-  ) => {
-    const found = parsed.find((p) => matchFn(p.slug) && !usedSlugs.has(p.slug));
-    const slug = found ? found.slug : fallbackSlug;
-    const label = found ? `${found.name} (AGY)` : fallbackLabel;
-    if (usedSlugs.has(slug)) return;
-    usedSlugs.add(slug);
-    out.push({
-      id: `agy-cli:${slug}`,
-      provider: 'agy-cli',
-      model: slug,
-      label,
-      mention,
-      ready: true,
-      note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
-    });
+  const familyOrder = (slug: string): number => {
+    const s = slug.toLowerCase();
+    if (/orchestrator/i.test(s)) return 40;
+    if (/neon/i.test(s)) return 10;
+    if (/carbon/i.test(s)) return 20;
+    if (/helium/i.test(s)) return 25;
+    if (/hydrogen/i.test(s)) return 30;
+    if (/claude-opus/i.test(s)) return 50;
+    if (/claude-sonnet/i.test(s)) return 60;
+    return 90;
+  };
+  const tierOrder = (slug: string): number => {
+    const s = slug.toLowerCase();
+    if (s.endsWith('-low')) return 1;
+    if (s.endsWith('-medium')) return 2;
+    if (s.endsWith('-high')) return 3;
+    if (s.endsWith('-xhigh')) return 4;
+    if (/neon/i.test(s) && /orchestrator/i.test(s)) return 1;
+    return 2;
   };
 
   if (parsed.length > 0) {
-    addCurated((s) => /^gemini-4-neon-medium$/i.test(s) || /^gemini-4-neon-high$/i.test(s) || /neon/i.test(s), 'gemini-4-neon-medium', 'Gemini Neon (Medium)', '@neon');
-    addCurated((s) => /^gemini-4-carbon-medium$/i.test(s) || /^gemini-4-carbon-high$/i.test(s) || /carbon/i.test(s), 'gemini-4-carbon-medium', 'Gemini Carbon (Medium)', '@carbon');
-    addCurated((s) => /^gemini-helium-medium$/i.test(s) || /^gemini-helium-high$/i.test(s) || /helium/i.test(s), 'gemini-helium-medium', 'Gemini Helium (Medium)', '@helium');
-    addCurated((s) => /^gemini-4-hydrogen-medium$/i.test(s) || /hydrogen/i.test(s), 'gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)', '@hydrogen');
-    addCurated((s) => /^gemini-pro-orchestrator-neon$/i.test(s) || /orchestrator/i.test(s), 'gemini-pro-orchestrator-neon', 'Orchestrator (Neon)', '@agy-orchestrator');
-    for (const extra of parsed) {
-      if (out.length >= 12) break;
-      if (usedSlugs.has(extra.slug)) continue;
-      if (/3\.8-flash|3\.1-pro|claude-(opus|sonnet)-5-5-medium|claude-(opus|sonnet)/i.test(extra.slug)) {
-        const isSonnet = /sonnet/i.test(extra.slug);
-        const isOpus = /opus/i.test(extra.slug);
-        if (isSonnet && out.some((m) => /sonnet/i.test(m.model))) continue;
-        if (isOpus && out.some((m) => /opus/i.test(m.model))) continue;
-        usedSlugs.add(extra.slug);
-        out.push({
-          id: `agy-cli:${extra.slug}`,
-          provider: 'agy-cli',
-          model: extra.slug,
-          label: `${extra.name} (AGY)`,
-          mention: isOpus ? '@claude-opus' : isSonnet ? '@claude-sonnet' : `@${extra.slug.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`,
-          ready: true,
-          note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
-        });
-      }
+    const sorted = [...parsed].sort(
+      (a, b) => familyOrder(a.slug) - familyOrder(b.slug) || tierOrder(a.slug) - tierOrder(b.slug),
+    );
+    for (const item of sorted) {
+      if (usedSlugs.has(item.slug)) continue;
+      usedSlugs.add(item.slug);
+      out.push({
+        id: `agy-cli:${item.slug}`,
+        provider: 'agy-cli',
+        model: item.slug,
+        label: `${item.name} (AGY)`,
+        mention: buildAgyMention(item.slug),
+        ready: true,
+        note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
+      });
     }
   } else {
-    addCurated(() => true, 'gemini-4-neon-high', 'Gemini Neon (High)', '@neon');
-    addCurated(() => false, 'gemini-4-carbon-high', 'Gemini Carbon (High)', '@carbon');
-    addCurated(() => false, 'gemini-pro-orchestrator-neon', 'Orchestrator (Neon)', '@agy-orchestrator');
+    for (const fb of [
+      { slug: 'gemini-4-neon-medium', name: 'Gemini Neon (Medium)', mention: '@neon' },
+      { slug: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)', mention: '@carbon' },
+      { slug: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', mention: '@helium' },
+      { slug: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', mention: '@agy-orchestrator' },
+    ]) {
+      out.push({
+        id: `agy-cli:${fb.slug}`,
+        provider: 'agy-cli',
+        model: fb.slug,
+        label: `${fb.name} (AGY)`,
+        mention: fb.mention,
+        ready: true,
+        note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
+      });
+    }
   }
 
   cachedModels = { ts: Date.now(), value: out };

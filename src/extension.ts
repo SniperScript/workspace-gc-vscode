@@ -741,9 +741,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     let picked = matchMentionedLocalModel(myModels, userText);
     let useHostSharedLocal = false;
 
-    if (channelId === 'solo' && !picked && preferredModelId) {
+    if (!picked && preferredModelId) {
       picked = readyModels.find((m) => m.id === preferredModelId) || null;
-      if (!picked) {
+      if (!picked && channelId === 'solo') {
         const hl = hostSharedLocals.find((m) => m.id === preferredModelId);
         if (hl) {
           picked = hl;
@@ -1793,11 +1793,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             await broadcastAllSurfaces(false);
             runLocalUserAi(roomKey, 'solo', String(msg.content || ''), surface, undefined, preferredModelId).catch(() => {});
           } else {
+            // Auto-attach any ready model the host picked from the dropdown (or @mentioned directly) so @helium/@neon-xhigh/@claude-opus always responds immediately!
+            if (roomKey.startsWith('local:')) {
+              const localRoomId = roomKey.slice('local:'.length);
+              const hostedRoom = store.getHostedRoom(localRoomId);
+              if (hostedRoom) {
+                const secrets = await readSecrets();
+                const allModels = await discoverModels(secrets, readAiConfig(), vsCodeLmBridge);
+                const readyAll = allModels.filter((m) => m.ready);
+                const textStr = String(msg.content || '');
+                const matchedModel =
+                  (preferredModelId ? readyAll.find((m) => m.id === preferredModelId) : undefined) ||
+                  matchMentionedLocalModel(readyAll, textStr) ||
+                  undefined;
+                if (matchedModel && !hostedRoom.aiModels.some((m) => m.id === matchedModel.id)) {
+                  store.addAiModelToRoom(localRoomId, matchedModel);
+                }
+              }
+            }
             const sentMsg = await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId, attachments);
             await broadcastAllSurfaces(false);
-            // If this is a remote GC and the user mentioned one of THEIR own AI models (@neon, @carbon, @gemini, etc.), run it locally and stream + post live to everyone!
-            if (!roomKey.startsWith('local:') && /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(String(msg.content || ''))) {
-              runLocalUserAi(roomKey, chId, String(msg.content || ''), surface, sentMsg.id).catch(() => {});
+            // If this is a remote GC and the user mentioned one of THEIR own AI models (@neon, @helium-high, @claude-opus, etc.), run it locally and stream + post live to everyone!
+            if (!roomKey.startsWith('local:') && (preferredModelId || /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(String(msg.content || '')))) {
+              runLocalUserAi(roomKey, chId, String(msg.content || ''), surface, sentMsg.id, preferredModelId).catch(() => {});
             }
           }
         } else if (msg.type === 'toggleReaction' && roomKey) {

@@ -1958,9 +1958,9 @@ test('12. v0.9.0: No Popover Blink (Zero backdrop-filter), Composer Snow Drift, 
   assert.ok(html.includes('pop-open-anim'), 'Expected one-shot pop-open-anim class');
   assert.ok(html.includes('lastAgySig'), 'Expected agyStatus dedupe signature');
 
-  // 2. Accumulating snow drift on composer box
-  for (const tok of ['id="gc-snow-pile"', 'addSnowAt', 'relaxDrift', 'drawSnowPile', 'seedInitialDrift']) {
-    assert.ok(html.includes(tok), `Expected "${tok}" for composer snow accumulation`);
+  // 2. Accumulating snow drift on composer box (Antigravity continuous bumpy texture)
+  for (const tok of ['id="gc-snow-pile"', 'addSnowAt', 'relaxDrift', 'drawSnowPile', 'seedInitialDrift', 'edgeCornerTaper', 'agy-tier-pop', 'groupReadyModelsByFamily', 'btnClearModelInline']) {
+    assert.ok(html.includes(tok), `Expected "${tok}" for composer snow & effort tier picker`);
   }
 
   // 3. Profile picture UI + avatar sanitizer security
