@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.7.0',
+    'User-Agent': 'workspace-gc-vscode/0.7.1',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -1042,7 +1042,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.7.0',
+        'User-Agent': 'workspace-gc-vscode/0.7.1',
       },
     });
     this.ws = ws;

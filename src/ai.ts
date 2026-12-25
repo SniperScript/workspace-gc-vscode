@@ -889,6 +889,30 @@ export function extractEmbeddedToolCalls(
     }
   }
 
+  // 4. Pseudo-CLI tool invocations (e.g. `write_file path="example.txt" content="..."`) sometimes emitted by 7B models
+  if (calls.length === 0) {
+    const cliRe = /^(?:```(?:bash|sh|shell|text|code)?\s*\n)?\s*(write_file|delete_file|create_directory|read_file|list_files)\s+((?:[a-z_]+\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s`]+)\s*)+)(?:\n?```)?$/gim;
+    cleaned = cleaned.replace(cliRe, (full, rawName: string, rawKvs: string) => {
+      const name = String(rawName || '').trim();
+      if (!allowedNames.has(name)) return full;
+      const args: Record<string, unknown> = {};
+      const kvRe = /([a-z_]+)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s`]+))/gi;
+      let kv: RegExpExecArray | null;
+      while ((kv = kvRe.exec(rawKvs)) !== null) {
+        const k = kv[1];
+        const v = kv[2] !== undefined
+          ? kv[2].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+          : kv[3] !== undefined
+            ? kv[3].replace(/\\n/g, '\n').replace(/\\'/g, "'").replace(/\\\\/g, '\\')
+            : kv[4];
+        args[k] = v;
+      }
+      if (Object.keys(args).length === 0) return full;
+      calls.push({ id: `cli_${Date.now()}_${calls.length}`, name, arguments: args });
+      return '';
+    });
+  }
+
   return { calls, cleanedText: cleaned.trim() };
 }
 
@@ -962,7 +986,13 @@ function buildTurns(
     const capText = (t: string) =>
       isOlder && t.length > 2400 ? `${t.slice(0, 2400)}\n... [truncated]` : t;
     if (m.senderType === 'ai') {
-      return { role: 'assistant' as const, text: capText(m.content) };
+      const text = capText(m.content);
+      const claimedFile = /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|updated|modified|deleted|removed|made|patched)\b/i.test(text);
+      const hadTools = Array.isArray(m.toolEvents) && m.toolEvents.length > 0;
+      return {
+        role: 'assistant' as const,
+        text: claimedFile && !hadTools ? `[Previous note: no tool ran] ${text}` : text,
+      };
     }
     const prefix = !catchUpMode && isLast ? '[LATEST MESSAGE DIRECTED TO YOU] ' : '';
     return {
@@ -1729,8 +1759,7 @@ export async function runOpenAiCompatLoop(opts: {
   let completionTokens = 0;
   let totalTokens = 0;
   let totalToolsExecuted = 0;
-  let nudgedHallucination = false;
-  const lastUserTurnText = [...opts.history].reverse().find((h) => h.role === 'user')?.text || '';
+  let nudgesUsed = 0;
 
   for (let step = 0; step < 8; step += 1) {
     opts.onStatus('thinking', `${opts.modelId} streaming (step ${step + 1})...`);
@@ -1923,22 +1952,33 @@ export async function runOpenAiCompatLoop(opts: {
     }
 
     if (calls.length === 0) {
-      // Anti-hallucination guardrail: if a model claims it created/edited a file without invoking ANY tool, force a real retry!
-      if (opts.hasFolder && totalToolsExecuted === 0 && !nudgedHallucination) {
-        const userAskedFileAction = /\b(create|make|write|add|edit|update|modify|patch|delete|remove|rename|move|save)\b/i.test(lastUserTurnText);
-        const modelClaimedDone =
-          /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|updated|modified|deleted|removed|made|patched)\b/i.test(msgContent) ||
-          /\bcreated\s+(a\s+)?(new\s+)?[^\n]*file/i.test(msgContent);
-        if (userAskedFileAction && modelClaimedDone) {
-          nudgedHallucination = true;
-          opts.thoughts.push('Verification guardrail caught unexecuted file claim — nudging real tool call');
+      // Unconditional anti-hallucination guardrail: NEVER let a model claim it created/edited/deleted a file with 0 tool calls!
+      const modelClaimedDone =
+        /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|updated|modified|deleted|removed|made|patched)\b/i.test(msgContent) ||
+        /\bcreated\s+(a\s+)?(new\s+)?[^\n]*file/i.test(msgContent) ||
+        /\bthis will create\s+/i.test(msgContent);
+      if (opts.hasFolder && totalToolsExecuted === 0 && modelClaimedDone) {
+        if (nudgesUsed < 2) {
+          nudgesUsed += 1;
+          opts.thoughts.push(`Verification guardrail caught unexecuted file claim (nudge ${nudgesUsed}/2)`);
           messages.push({
             role: 'user',
             content:
-              'SYSTEM VERIFICATION FAILED: You did NOT invoke any file tool (write_file/patch_file/create_directory/delete_file), so NOTHING was changed on disk. Call the exact tool now inside <tool_call>{"name":"write_file","arguments":{"path":"<exact_filename>","content":"..."}}</tool_call> — do not just print a code block.',
+              'SYSTEM ERROR: ZERO tools were executed, so NOTHING was created or changed on disk. Do NOT write bash commands or explain what you did. Reply with ONLY this exact XML+JSON format:\n<tool_call>\n{"name": "write_file", "arguments": {"path": "exact_filename.ext", "content": "file content here"}}\n</tool_call>',
           });
           continue;
         }
+        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> ⚠️ **Verification:** No file tool actually ran on disk — nothing was created. Try phrasing as \`@local-coder create <filename> with <content>\`, click **Save** on a code block, or use \`@neon\`.`;
+        return {
+          content: warned,
+          thoughts: opts.thoughts.join('\n'),
+          usage: {
+            promptTokens: promptTokens || estimateTokens(opts.systemPrompt),
+            completionTokens: completionTokens || estimateTokens(warned),
+            totalTokens: totalTokens || estimateTokens(opts.systemPrompt) + estimateTokens(warned),
+            model: opts.modelId,
+          },
+        };
       }
       const cleanFinal = msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim();
       return {

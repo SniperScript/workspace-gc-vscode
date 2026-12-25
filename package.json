@@ -2,7 +2,7 @@
   "name": "workspace-gc",
   "displayName": "Workspace (XC) — Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — shared Local GPU AI, live file explorer, offline auto push/pull sync, concurrent multi-user rooms, WhatsApp admin, polls & Antigravity quota.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -289,7 +289,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.7.0.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.7.1.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

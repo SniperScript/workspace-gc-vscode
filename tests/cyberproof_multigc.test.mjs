@@ -1576,6 +1576,14 @@ test('10. v0.7.0: Zero TOK0 highlighter, Rich Markdown Links, Embedded Tool Reco
   const tcBad = extractEmbeddedToolCalls('```json\n{"name":"evil_hack","arguments":{"x":1}}\n```');
   assert.equal(tcBad.calls.length, 0);
 
+  const tcCli = extractEmbeddedToolCalls(
+    'Here is the command:\n```bash\nwrite_file path="example.txt" content="This is an example text file."\n```',
+  );
+  assert.equal(tcCli.calls.length, 1);
+  assert.equal(tcCli.calls[0].name, 'write_file');
+  assert.equal(tcCli.calls[0].arguments.path, 'example.txt');
+  assert.equal(tcCli.calls[0].arguments.content, 'This is an example text file.');
+
   // 4. formatApiError produces concise 1-line human-readable errors (no raw JSON braces!)
   const cleanErr = formatApiError(
     'Gemini',
@@ -1631,7 +1639,7 @@ test('10. v0.7.0: Zero TOK0 highlighter, Rich Markdown Links, Embedded Tool Reco
       req.on('end', () => {
         mock2Calls += 1;
         const bodyStr = Buffer.concat(chunks).toString('utf8');
-        if (bodyStr.includes('SYSTEM VERIFICATION FAILED')) sawVerifyNudge = true;
+        if (bodyStr.includes('ZERO tools were executed')) sawVerifyNudge = true;
         const body = JSON.parse(bodyStr);
         const hasTool = (body.messages || []).some((m) => m.role === 'tool');
         res.writeHead(200, { 'Content-Type': 'application/json' });
