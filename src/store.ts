@@ -1054,6 +1054,31 @@ export class WorkspaceGcStore {
     return msg;
   }
 
+  editMessage(roomId: string, messageId: string, newContent: string): ChatMessage | null {
+    const list = this.data.messages[roomId] || [];
+    const msg = list.find((m) => m.id === messageId);
+    if (!msg) return null;
+    msg.content = String(newContent || '').trim();
+    msg.editedAt = new Date().toISOString();
+    this.save();
+    return msg;
+  }
+
+  deleteMessage(roomId: string, messageId: string): ChatMessage | null {
+    const list = this.data.messages[roomId] || [];
+    const idx = list.findIndex((m) => m.id === messageId);
+    if (idx < 0) return null;
+    const [removed] = list.splice(idx, 1);
+    this.data.messages[roomId] = list;
+    this.save();
+    return removed;
+  }
+
+  clearSoloMessages(roomKey: string): void {
+    this.data.soloMessages[roomKey] = [];
+    this.save();
+  }
+
   votePoll(roomId: string, messageId: string, optionId: string, userId: string): ChatMessage | null {
     const list = this.data.messages[roomId] || [];
     const msg = list.find((m) => m.id === messageId);

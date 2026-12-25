@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.6.0',
+    'User-Agent': 'workspace-gc-vscode/0.7.0',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -560,6 +560,56 @@ export class RemoteRoomClient extends EventEmitter {
     return updated;
   }
 
+  async editMessage(messageId: string, content: string): Promise<ChatMessage> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ content }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Edit failed (${resp.status})`);
+    }
+    const updated = (await resp.json()) as ChatMessage;
+    this.updateMessage(updated);
+    return updated;
+  }
+
+  async deleteMessage(messageId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'DELETE',
+        headers: buildHeaders(this.record.memberToken),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Delete failed (${resp.status})`);
+    }
+    if (this.cachedBundle) {
+      this.cachedBundle.messages = this.cachedBundle.messages.filter((m) => m.id !== messageId);
+    }
+  }
+
+  async cancelStream(streamId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/streams/${encodeURIComponent(streamId)}/cancel`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+      },
+      1,
+      5000,
+    ).catch(() => {});
+  }
+
   sendTyping(isTyping: boolean, channelId = 'general'): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'typing', isTyping, channelId }));
@@ -821,6 +871,7 @@ export class RemoteRoomClient extends EventEmitter {
     autoApproveLocalAi?: boolean;
     baseModelId?: string;
     baseModelAutoReply?: boolean;
+    notes?: string;
   }): Promise<void> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
     const resp = await fetchWithTunnelRetry(
@@ -991,7 +1042,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.6.0',
+        'User-Agent': 'workspace-gc-vscode/0.7.0',
       },
     });
     this.ws = ws;
@@ -1024,6 +1075,10 @@ export class RemoteRoomClient extends EventEmitter {
           this.mergeMessage(ev.message as ChatMessage);
         } else if (ev.type === 'message_updated' && ev.message) {
           this.updateMessage(ev.message as ChatMessage);
+        } else if (ev.type === 'message_deleted' && ev.messageId && this.cachedBundle) {
+          this.cachedBundle.messages = this.cachedBundle.messages.filter(
+            (m) => m.id !== ev.messageId,
+          );
         } else if (ev.type === 'room_updated' && ev.room && this.cachedBundle) {
           this.cachedBundle.room = {
             ...(ev.room as RoomSummary),

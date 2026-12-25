@@ -1517,3 +1517,341 @@ test('9. v0.6.0: Avatar/Tooltip UI fixes, Gemini thought_signature, Local AI Vis
     fs.rmSync(f1Share, { recursive: true, force: true });
   }
 });
+
+test('10. v0.7.0: Zero TOK0 highlighter, Rich Markdown Links, Embedded Tool Recovery, Anti-Hallucination Nudge, patch_file, Gemini 503 Retry/Fallback, Tight Mentions & Edit/Delete/Notes', async () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const {
+    extractEmbeddedToolCalls,
+    formatApiError,
+    runGeminiLoop,
+    runOpenAiCompatLoop,
+  } = require('../out/ai.js');
+
+  // 1. Verify full webview <script> syntax is valid + highlightCode has ZERO TOK0 / \x00 artifacts
+  const html = buildChatWebviewHtml();
+  const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'Webview script tag must exist');
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
+
+  const escFn = html.match(/function esc\(str\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
+  const hlFn = html.match(/function highlightCode\(raw\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
+  const fmtInlineFn = html.match(/function formatInlineMd\(text\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
+  const mdFn = html.match(/function renderMarkdown\(rawText\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
+  const { highlightCode, renderMarkdown } = new Function(
+    `${escFn}\n${hlFn}\n${fmtInlineFn}\n${mdFn}\nreturn { highlightCode, renderMarkdown };`,
+  )();
+
+  const pyHl = highlightCode('# comment line\nprint("Hello, World!")\n');
+  assert.doesNotMatch(pyHl, /TOK\d/);
+  assert.doesNotMatch(pyHl, /\x00/);
+  assert.match(pyHl, /tok-com/);
+  assert.match(pyHl, /tok-str/);
+  assert.match(pyHl, /tok-fn/);
+
+  // 2. Rich Markdown: file:/// links, https:// links, headings, lists, blockquotes & Save button
+  const mdOut = renderMarkdown(
+    '### Created\n[elloh.py](file:///tmp/elloh.py)\n- item one\n> quote line\n[Docs](https://example.com)\n```python\nprint("hi")\n```',
+  );
+  assert.match(mdOut, /data-open-uri="file:\/\/\/tmp\/elloh\.py"/);
+  assert.match(mdOut, /data-open-ext="https:\/\/example\.com"/);
+  assert.match(mdOut, /md-h3/);
+  assert.match(mdOut, /<ul class="md-list">/);
+  assert.match(mdOut, /md-quote/);
+  assert.match(mdOut, /data-save-code=/);
+
+  // 3. extractEmbeddedToolCalls parses <tool_call> and ```json blocks, rejects unknown tools
+  const tc1 = extractEmbeddedToolCalls(
+    '<tool_call>\n{"name":"write_file","arguments":{"path":"a.py","content":"print(1)"}}\n</tool_call>',
+  );
+  assert.equal(tc1.calls.length, 1);
+  assert.equal(tc1.calls[0].name, 'write_file');
+  assert.equal(tc1.calls[0].arguments.path, 'a.py');
+
+  const tc2 = extractEmbeddedToolCalls(
+    '```json\n{"name":"write_file","arguments":{"path":"elloh.py","content":"print(2)"}}\n```',
+  );
+  assert.equal(tc2.calls.length, 1);
+  assert.equal(tc2.calls[0].arguments.path, 'elloh.py');
+
+  const tcBad = extractEmbeddedToolCalls('```json\n{"name":"evil_hack","arguments":{"x":1}}\n```');
+  assert.equal(tcBad.calls.length, 0);
+
+  // 4. formatApiError produces concise 1-line human-readable errors (no raw JSON braces!)
+  const cleanErr = formatApiError(
+    'Gemini',
+    503,
+    JSON.stringify({ error: { code: 503, message: 'High demand.', status: 'UNAVAILABLE' } }),
+  );
+  assert.equal(cleanErr, 'Gemini error (503 UNAVAILABLE): High demand.');
+  assert.doesNotMatch(cleanErr, /[{}\n]/);
+
+  // 5. patch_file tool edits existing file and rejects non-matching old_text
+  const tmpProj = mkTempDir('v7-proj');
+  try {
+    fs.writeFileSync(path.join(tmpProj, 'app.py'), 'def greet():\n    return "old"\n');
+    const pOk = executeRoomTool(tmpProj, 'patch_file', {
+      path: 'app.py',
+      old_text: 'return "old"',
+      new_text: 'return "new"',
+    });
+    assert.equal(pOk.ok, true);
+    assert.match(fs.readFileSync(path.join(tmpProj, 'app.py'), 'utf8'), /return "new"/);
+    const pBad = executeRoomTool(tmpProj, 'patch_file', {
+      path: 'app.py',
+      old_text: 'nonexistent text',
+      new_text: 'nope',
+    });
+    assert.equal(pBad.ok, false);
+
+    // 6. runOpenAiCompatLoop recovers ```json write_file tool call emitted in delta.content AND writes elloh.py!
+    let mock1Calls = 0;
+    const mockEmbedded = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        mock1Calls += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const hasTool = (body.messages || []).some((m) => m.role === 'tool');
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const payload = !hasTool
+          ? '```json\n{"name":"write_file","arguments":{"path":"elloh.py","content":"print(\'hello\')\\n"}}\n```'
+          : 'Done! Created elloh.py via write_file.';
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: payload } }] }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+
+    // 7. Anti-hallucination guardrail: step 1 falsely claims "I have created elloh.py" with no tool -> nudged -> step 2 writes real file!
+    let mock2Calls = 0;
+    let sawVerifyNudge = false;
+    const mockHalluc = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        mock2Calls += 1;
+        const bodyStr = Buffer.concat(chunks).toString('utf8');
+        if (bodyStr.includes('SYSTEM VERIFICATION FAILED')) sawVerifyNudge = true;
+        const body = JSON.parse(bodyStr);
+        const hasTool = (body.messages || []).some((m) => m.role === 'tool');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (mock2Calls === 1) {
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { role: 'assistant', content: 'I have created a new Python file named elloh.py!' } }],
+            }),
+          );
+        } else if (!hasTool) {
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: '<tool_call>{"name":"write_file","arguments":{"path":"real_nudge.py","content":"print(42)\\n"}}</tool_call>',
+                  },
+                },
+              ],
+            }),
+          );
+        } else {
+          res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Verified and saved real_nudge.py!' } }] }));
+        }
+      });
+    });
+
+    // 8. Gemini 503 retry + fallback across >2 models with recomputed body (no stale thinkingConfig!)
+    const seenGemUrls = [];
+    let sawStaleThinkingOn20 = false;
+    const mockGem503 = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const u = req.url || '';
+        const bStr = Buffer.concat(chunks).toString('utf8');
+        seenGemUrls.push(u);
+        if (u.includes('gemini-2.0-flash') && bStr.includes('thinkingConfig')) {
+          sawStaleThinkingOn20 = true;
+        }
+        if (u.includes('gemini-2.0-flash')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Fallback 2.0 OK!' }] } }] }));
+          return;
+        }
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 503, message: 'High demand spike', status: 'UNAVAILABLE' } }));
+      });
+    });
+
+    // Always-503 mock for verifying clean formatted error
+    const mockGemAllDown = http.createServer((_req, res) => {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 503, message: 'Overloaded right now', status: 'UNAVAILABLE' } }));
+    });
+
+    await new Promise((r) => mockEmbedded.listen(0, '127.0.0.1', r));
+    await new Promise((r) => mockHalluc.listen(0, '127.0.0.1', r));
+    await new Promise((r) => mockGem503.listen(0, '127.0.0.1', r));
+    await new Promise((r) => mockGemAllDown.listen(0, '127.0.0.1', r));
+
+    const hostDir = mkTempDir('v7-host');
+    const f1Dir = mkTempDir('v7-f1');
+    const mkNode = (storeDir) => {
+      const s = new WorkspaceGcStore(storeDir);
+      const h = new CyberproofHostHub({
+        store: s,
+        preferredPort: 0,
+        getSecrets: async () => emptySecrets(),
+        getAiConfig: () => ({
+          ollamaUrl: 'http://127.0.0.1:65530',
+          lmStudioUrl: 'http://127.0.0.1:65530/v1',
+          localAiUrl: 'http://127.0.0.1:65530/v1',
+          customOpenAiUrl: '',
+          customOpenAiModel: '',
+          googleCloudProject: '',
+          googleOAuthClientId: '',
+        }),
+        getRequireSelfApproval: () => false,
+        getLocalAiFullPerms: () => true,
+        isWorkspaceTrusted: () => true,
+      });
+      return { store: s, hub: h, fed: new FederationManager(s, h) };
+    };
+    const host = mkNode(hostDir);
+    const f1 = mkNode(f1Dir);
+
+    try {
+      const embUrl = `http://127.0.0.1:${mockEmbedded.address().port}/v1`;
+      const streamSeen = [];
+      await runOpenAiCompatLoop({
+        baseUrl: embUrl,
+        apiKey: 'local',
+        modelId: 'local-coder',
+        systemPrompt: 'sys',
+        history: [{ role: 'user', text: 'make elloh.py' }],
+        hasFolder: true,
+        invokeTool: async (n, a) => executeRoomTool(tmpProj, n, a),
+        thoughts: [],
+        onStatus: () => {},
+        onStreamDelta: (_d, f) => streamSeen.push(f),
+      });
+      assert.ok(mock1Calls >= 2);
+      assert.equal(fs.readFileSync(path.join(tmpProj, 'elloh.py'), 'utf8'), "print('hello')\n");
+      assert.ok(streamSeen.some((s) => s.includes('Preparing tool call')));
+
+      const halUrl = `http://127.0.0.1:${mockHalluc.address().port}/v1`;
+      await runOpenAiCompatLoop({
+        baseUrl: halUrl,
+        apiKey: 'local',
+        modelId: 'local-coder',
+        systemPrompt: 'sys',
+        history: [{ role: 'user', text: 'create real_nudge.py in the directory' }],
+        hasFolder: true,
+        invokeTool: async (n, a) => executeRoomTool(tmpProj, n, a),
+        thoughts: [],
+        onStatus: () => {},
+      });
+      assert.equal(sawVerifyNudge, true);
+      assert.equal(fs.readFileSync(path.join(tmpProj, 'real_nudge.py'), 'utf8'), 'print(42)\n');
+
+      const gemRes = await runGeminiLoop({
+        modelId: 'gemini-3.5-flash',
+        secrets: { ...emptySecrets(), geminiApiKey: 'k' },
+        googleCloudProject: '',
+        systemPrompt: 'sys',
+        history: [{ role: 'user', text: 'hello' }],
+        hasFolder: false,
+        invokeTool: async () => ({ ok: true, output: '' }),
+        thoughts: [],
+        onStatus: () => {},
+        baseUrlOverride: `http://127.0.0.1:${mockGem503.address().port}`,
+        retryDelayMs: 10,
+      });
+      assert.equal(gemRes.content, 'Fallback 2.0 OK!');
+      assert.equal(sawStaleThinkingOn20, false, 'gemini-2.0-flash must NOT receive stale thinkingConfig');
+      assert.ok(seenGemUrls.length >= 4);
+
+      await assert.rejects(
+        () =>
+          runGeminiLoop({
+            modelId: 'gemini-3.5-flash',
+            secrets: { ...emptySecrets(), geminiApiKey: 'k' },
+            googleCloudProject: '',
+            systemPrompt: 'sys',
+            history: [{ role: 'user', text: 'hello' }],
+            hasFolder: false,
+            invokeTool: async () => ({ ok: true, output: '' }),
+            thoughts: [],
+            onStatus: () => {},
+            baseUrlOverride: `http://127.0.0.1:${mockGemAllDown.address().port}`,
+            retryDelayMs: 10,
+          }),
+        /^Error: Gemini error \(503 UNAVAILABLE\): Overloaded right now$/,
+      );
+
+      // 9. Tight mention detection, Edit (sender-only), Delete (sender/admin) & Shared Notes
+      await host.fed.initialize('OwnerV7');
+      await f1.fed.initialize('PeerV7');
+      const room = host.fed.createHostedRoom({ name: 'PolishV7', folderPath: tmpProj });
+      const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+      const j1 = await f1.fed.joinRemoteRoomByToken(invite, 'PeerV7');
+
+      host.store.addAiModelToRoom(room.id, {
+        id: `local-openai:${embUrl}|local-coder`,
+        provider: 'local-openai',
+        model: `${embUrl}|local-coder`,
+        label: 'Local Coder',
+        mention: '@local-coder',
+        ready: true,
+        note: 'test',
+      });
+      const tight = await host.hub.postMessageAsUser(
+        room.id,
+        host.fed.getLocalUser().id,
+        'called elloh.py@local make a new file',
+      );
+      assert.equal(tight.aiTriggered, true, 'Tight mention elloh.py@local must trigger @local-coder');
+
+      const emailMsg = await host.hub.postMessageAsUser(
+        room.id,
+        host.fed.getLocalUser().id,
+        'email me at test@local.com please',
+      );
+      assert.equal(emailMsg.aiTriggered, false, 'Email address test@local.com must NOT trigger @local-coder');
+
+      const hostMsg = await host.fed.sendMessage(room.key, 'Original host text');
+      const edited = await host.fed.editMessage(room.key, hostMsg.id, 'Edited host text');
+      assert.equal(edited.content, 'Edited host text');
+      assert.ok(edited.editedAt);
+
+      // Non-admin PeerV7 gets 403 trying to edit OR delete Owner's message
+      await assert.rejects(() => f1.fed.editMessage(j1.key, hostMsg.id, 'Hijacked'), /Forbidden/);
+      await assert.rejects(() => f1.fed.deleteMessage(j1.key, hostMsg.id), /Forbidden/);
+
+      // PeerV7 CAN edit & delete their own message
+      const peerMsg = await f1.fed.sendMessage(j1.key, 'Peer msg');
+      await waitFor(async () => host.store.listMessages(room.id).some((m) => m.content === 'Peer msg'));
+      const savedPeerMsg = host.store.listMessages(room.id).find((m) => m.content === 'Peer msg');
+      const peerEdited = await f1.fed.editMessage(j1.key, savedPeerMsg.id, 'Peer msg v2');
+      assert.equal(peerEdited.content, 'Peer msg v2');
+      await f1.fed.deleteMessage(j1.key, savedPeerMsg.id);
+      assert.equal(host.store.listMessages(room.id).some((m) => m.id === savedPeerMsg.id), false);
+
+      // Shared AI Project Notes saved via updateRoomSettings
+      await host.fed.updateRoomSettings(room.key, { notes: 'Always use TypeScript strict mode.' });
+      assert.equal(host.store.getHostedRoom(room.id).notes, 'Always use TypeScript strict mode.');
+      assert.ok(peerMsg);
+    } finally {
+      await f1.fed.shutdown();
+      await host.fed.shutdown();
+      await new Promise((r) => mockEmbedded.close(r));
+      await new Promise((r) => mockHalluc.close(r));
+      await new Promise((r) => mockGem503.close(r));
+      await new Promise((r) => mockGemAllDown.close(r));
+      fs.rmSync(hostDir, { recursive: true, force: true });
+      fs.rmSync(f1Dir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+  }
+});

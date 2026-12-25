@@ -12,6 +12,7 @@ import {
 import {
   clearModelDiscoveryCache,
   discoverModels,
+  extractEmbeddedToolCalls,
   ROOM_TOOL_SPECS,
   runGooglePkceSignIn,
   runRoomAi,
@@ -296,6 +297,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const suppressWatchUntil = new Map<string, number>();
   /** Maps cached peer-device editor temp file paths back to (roomKey, peerUserId, peerName, relPath) */
   const peerCacheMap = new Map<string, { roomKey: string; peerUserId: string; peerName: string; relPath: string }>();
+  /** Tracks AbortControllers for active local/remote-user AI streams so Stop works immediately */
+  const localStreamControllers = new Map<string, AbortController>();
   treeProvider.setActiveRoomKey(activeRoomKey);
 
   const ensureRoomWatcher = (roomKey: string, folderPath: string) => {
@@ -544,6 +547,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       hasFolder
         ? `User's local project mirror folder: \`${localFolder}\`. Read real files via tools before answering or editing.`
         : 'No local folder bound yet.',
+      'When asked to create, edit, patch, read, list, delete files or run commands, ALWAYS invoke the matching tool (`write_file`, `patch_file`, `read_file`, `list_files`, `delete_file`, `create_directory`, `move_file`, `run_command`).',
+      'NEVER claim you created, edited, saved, or deleted a file unless you ACTUALLY invoked a tool and received ok: true. Use the exact filename requested.',
       'Be concise, practical, and write clean production code.',
     ].join('\n\n');
 
@@ -554,7 +559,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         .slice(-16)
         .map((m) => ({
           role: m.senderType === 'ai' ? 'assistant' : 'user',
-          content: m.content,
+          content: m.content.length > 2400 ? `${m.content.slice(0, 2400)}\n... [truncated]` : m.content,
         })),
     ];
     const tools = hasFolder
@@ -562,6 +567,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       : undefined;
 
     let finalText = '';
+    let totalToolsExecuted = 0;
+    let nudgedHallucination = false;
+    const lastUserSoloText = [...history].reverse().find((m) => m.senderType === 'human')?.content || '';
     for (let step = 0; step < 8; step += 1) {
       surface.webview.postMessage({
         type: 'streamDelta',
@@ -591,10 +599,43 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }>) || [];
       const msg = choices[0]?.message || { role: 'assistant', content: '' };
       messages.push(msg as Record<string, unknown>);
-      const calls = msg.tool_calls || [];
+      const calls: Array<{ id?: string; function?: { name?: string; arguments?: string } }> = [
+        ...(msg.tool_calls || []),
+      ];
+
+      if (calls.length === 0 && hasFolder && msg.content) {
+        const embedded = extractEmbeddedToolCalls(String(msg.content));
+        if (embedded.calls.length > 0) {
+          for (const ec of embedded.calls) {
+            calls.push({ id: ec.id, function: { name: ec.name, arguments: JSON.stringify(ec.arguments) } });
+          }
+          messages.pop();
+          messages.push({
+            role: 'assistant',
+            content: embedded.cleanedText || null,
+            tool_calls: calls.map((c) => ({ id: c.id, type: 'function', function: c.function })),
+          });
+        }
+      }
 
       if (calls.length === 0) {
-        finalText = String(msg.content || '').trim() || 'Done.';
+        const msgStr = String(msg.content || '').replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim();
+        if (hasFolder && totalToolsExecuted === 0 && !nudgedHallucination) {
+          const asked = /\b(create|make|write|add|edit|update|modify|patch|delete|remove|rename|move|save)\b/i.test(lastUserSoloText);
+          const claimed =
+            /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|updated|modified|deleted|removed|made|patched)\b/i.test(msgStr) ||
+            /\bcreated\s+(a\s+)?(new\s+)?[^\n]*file/i.test(msgStr);
+          if (asked && claimed) {
+            nudgedHallucination = true;
+            messages.push({
+              role: 'user',
+              content:
+                'SYSTEM VERIFICATION FAILED: You did NOT invoke any file tool, so NOTHING was changed on disk. Call the exact tool now inside <tool_call>{"name":"write_file","arguments":{"path":"<exact_filename>","content":"..."}}</tool_call>.',
+            });
+            continue;
+          }
+        }
+        finalText = msgStr || 'Done.';
         break;
       }
 
@@ -606,6 +647,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         } catch {
           args = {};
         }
+        totalToolsExecuted += 1;
         thoughts.push(name);
         if (!READ_ONLY_TOOLS.has(name) && !localFullPerms) {
           const confirm = await vscode.window.showWarningMessage(
@@ -663,12 +705,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const lower = text.toLowerCase();
     const ready = models.filter((m) => m.ready);
     const sorted = [...ready].sort((a, b) => b.mention.length - a.mention.length);
+    const makeMentionRe = (escaped: string) =>
+      new RegExp(`(?:^|[\\s.,;:!?()\\[\\]{}'"\`]|(?<=\\.[a-z0-9]{1,5}))${escaped}(?![a-z0-9_.-]*\\.[a-z]{2,})(?![a-z0-9_-])`);
     for (const m of sorted) {
       const escaped = m.mention.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`(?:^|\\s)${escaped}(?:\\b|$)`).test(lower)) return m;
-      if (m.provider === 'orchestrator' && /(?:^|\s)@flash(?:\b|$)/.test(lower)) return m;
-      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
-      if ((m.provider === 'local-openai' || m.provider === 'ollama') && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/.test(lower)) return m;
+      if (makeMentionRe(escaped).test(lower)) return m;
+      if (m.provider === 'orchestrator' && makeMentionRe('@flash').test(lower)) return m;
+      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && makeMentionRe('@agy').test(lower)) return m;
+      if ((m.provider === 'local-openai' || m.provider === 'ollama') && makeMentionRe('@(?:local|local-coder|coder)').test(lower)) return m;
     }
     return null;
   };
@@ -729,7 +773,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     // In hosted shared channels, Host's hub already runs models added to the room;
     // in remote shared channels, Host's hub runs shared local GPU models (@local-coder / @local / @ai) concurrently!
     if (channelId !== 'solo' && roomKey.startsWith('local:')) return;
-    if (channelId !== 'solo' && isRemoteRoom && /(?:^|\s)@(ai|local|local-coder|coder)(?:\b|$)/i.test(userText)) return;
+    if (channelId !== 'solo' && isRemoteRoom && /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local|local-coder|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(userText)) return;
 
     const bundle = await federation.getRoomBundle(roomKey, false);
     const me = federation.getLocalUser();
@@ -761,6 +805,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const isLocalGpuPicked = picked.provider === 'local-openai' || picked.provider === 'ollama';
 
     const streamId = `local_stream_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const localAbort = new AbortController();
+    localStreamControllers.set(streamId, localAbort);
     const isSharedRemote = channelId !== 'solo' && isRemoteRoom;
     const sharedSenderName = `${picked.label} (via ${me.name})`;
     const emitStream = (text: string, done: boolean) => {
@@ -801,6 +847,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         catchUpMode: false,
         triggerMessageId,
         allowAutoTools: localFullPerms,
+        signal: localAbort.signal,
         vsCodeLm: vsCodeLmBridge,
         onStatus: (_st, detail) => {
           surface.webview.postMessage({ type: 'toast', message: detail });
@@ -940,6 +987,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       await broadcastAllSurfaces(false);
     } catch (err) {
+      localStreamControllers.delete(streamId);
+      if (localAbort.signal.aborted || (err instanceof Error && /abort/i.test(err.name))) {
+        emitStream('', true);
+        surface.webview.postMessage({ type: 'toast', message: `Stopped ${picked.label}.` });
+        return;
+      }
       const errText = `**${picked.label}** error: ${err instanceof Error ? err.message : String(err)}`;
       emitStream(errText, true);
       if (channelId === 'solo') {
@@ -964,6 +1017,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         surface.webview.postMessage({ type: 'toast', message: errText });
         await broadcastAllSurfaces(false);
       }
+    } finally {
+      localStreamControllers.delete(streamId);
     }
   };
 
@@ -1299,7 +1354,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               } else {
                 const localDir = getLocalFolderForRoom(roomKey);
                 if (localDir) writeJailedSyncPayloads(localDir, [{ path: name, content, encoding }]);
-                await federation.writeProjectFile(roomKey, name, isBin ? buf.toString('utf8') : content);
+                await federation.syncPushRemoteRoom(roomKey, [name]);
               }
               uploaded += 1;
             } catch {
@@ -1400,12 +1455,181 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           surface.webview.postMessage({ type: 'toast', message: 'Updated your shared PC folder live!' });
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'updateRoomSettings' && roomKey) {
-          const patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean } = {};
+          const patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean; notes?: string } = {};
           if (typeof msg.autoApproveLocalAi === 'boolean') patch.autoApproveLocalAi = msg.autoApproveLocalAi;
           if (typeof msg.baseModelId === 'string') patch.baseModelId = msg.baseModelId;
           if (typeof msg.baseModelAutoReply === 'boolean') patch.baseModelAutoReply = msg.baseModelAutoReply;
+          if (typeof msg.notes === 'string') patch.notes = msg.notes;
           await federation.updateRoomSettings(roomKey, patch);
+          if (typeof msg.notes === 'string') {
+            surface.webview.postMessage({ type: 'toast', message: 'Saved shared AI project notes!' });
+          }
           await broadcastAllSurfaces(false);
+        } else if (msg.type === 'createProjectFolder' && roomKey) {
+          const relDir = await vscode.window.showInputBox({
+            title: 'Create Folder in Shared Project',
+            prompt: 'Relative directory path (e.g. src/components)',
+            placeHolder: 'src/utils',
+          });
+          if (!relDir?.trim()) return;
+          const localDir = getLocalFolderForRoom(roomKey);
+          if (!localDir) {
+            surface.webview.postMessage({ type: 'toast', message: 'No project folder bound yet.' });
+            return;
+          }
+          const execRes = executeRoomTool(localDir, 'create_directory', { path: relDir.trim() });
+          if (!execRes.ok) {
+            surface.webview.postMessage({ type: 'toast', message: execRes.output });
+            return;
+          }
+          if (roomKey.startsWith('local:')) {
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length));
+          } else {
+            await federation.syncPushRemoteRoom(roomKey).catch(() => {});
+          }
+          await refreshManifestAndSync(roomKey, false);
+          surface.webview.postMessage({ type: 'toast', message: `Created folder ${relDir.trim()}` });
+        } else if (msg.type === 'deleteProjectFile' && roomKey) {
+          const relPath = String(msg.path || '').trim();
+          const targetPeerId = typeof msg.peerUserId === 'string' ? msg.peerUserId : '';
+          if (!relPath) return;
+          const confirm = await vscode.window.showWarningMessage(
+            `Delete "${relPath}" from ${targetPeerId ? "teammate's shared folder" : 'the shared project'}?`,
+            { modal: true },
+            'Delete',
+          );
+          if (confirm !== 'Delete') return;
+          if (targetPeerId) {
+            await federation.deletePeerFile(roomKey, targetPeerId, relPath);
+            const mf = await federation.fetchPeerFiles(roomKey, targetPeerId).catch(() => null);
+            if (mf) surface.webview.postMessage({ type: 'peerFilesLoaded', roomKey, peerUserId: targetPeerId, manifest: mf });
+          } else {
+            const localDir = getLocalFolderForRoom(roomKey);
+            if (localDir) {
+              writeJailedSyncPayloads(localDir, [{ path: relPath, content: '', encoding: 'utf8', deleted: true }]);
+            }
+            if (roomKey.startsWith('local:')) {
+              hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), [relPath]);
+            } else {
+              await federation.syncPushRemoteRoom(roomKey, [relPath]).catch(() => {});
+            }
+            await refreshManifestAndSync(roomKey, false);
+          }
+          surface.webview.postMessage({ type: 'toast', message: `Deleted ${relPath}` });
+        } else if (msg.type === 'openFileUri') {
+          const rawUri = String(msg.uri || '');
+          try {
+            const fsPath = vscode.Uri.parse(rawUri).fsPath;
+            const resolved = path.resolve(fsPath);
+            if (!fs.existsSync(resolved)) {
+              surface.webview.postMessage({ type: 'toast', message: `File not found: ${path.basename(resolved)}` });
+              return;
+            }
+            if (isSensitiveFilePath(resolved)) {
+              surface.webview.postMessage({ type: 'toast', message: 'Blocked opening sensitive credential file.' });
+              return;
+            }
+            const allowedRoots: string[] = [];
+            if (roomKey) {
+              const roomDir = getLocalFolderForRoom(roomKey);
+              if (roomDir) allowedRoots.push(path.resolve(roomDir));
+            }
+            allowedRoots.push(path.resolve(path.join(context.globalStorageUri.fsPath, 'peer-cache')));
+            for (const wf of vscode.workspace.workspaceFolders || []) {
+              allowedRoots.push(path.resolve(wf.uri.fsPath));
+            }
+            const allowed = allowedRoots.some((root) => resolved === root || resolved.startsWith(root + path.sep));
+            if (!allowed) {
+              surface.webview.postMessage({ type: 'toast', message: 'Blocked opening file outside active workspace/project.' });
+              return;
+            }
+            await vscode.window.showTextDocument(vscode.Uri.file(resolved), { preview: false });
+          } catch (err) {
+            surface.webview.postMessage({ type: 'toast', message: err instanceof Error ? err.message : 'Could not open file link.' });
+          }
+        } else if (msg.type === 'openExternalUrl') {
+          const url = String(msg.url || '').trim();
+          if (/^https?:\/\//i.test(url)) {
+            await vscode.env.openExternal(vscode.Uri.parse(url));
+          }
+        } else if (msg.type === 'saveCodeBlockToFile' && roomKey) {
+          const lang = String(msg.lang || '').toLowerCase();
+          const extMap: Record<string, string> = {
+            python: 'py', py: 'py', typescript: 'ts', ts: 'ts', tsx: 'tsx',
+            javascript: 'js', js: 'js', jsx: 'jsx', json: 'json', html: 'html',
+            css: 'css', bash: 'sh', sh: 'sh', shell: 'sh', c: 'c', cpp: 'cpp',
+            rust: 'rs', rs: 'rs', go: 'go', java: 'java', sql: 'sql', yaml: 'yaml', yml: 'yml', md: 'md',
+          };
+          const defExt = extMap[lang] || 'txt';
+          const relPath = await vscode.window.showInputBox({
+            title: 'Save Code Block to Project File',
+            prompt: 'Relative path inside the bound project folder',
+            value: `snippet.${defExt}`,
+          });
+          if (!relPath?.trim()) return;
+          const localDir = getLocalFolderForRoom(roomKey);
+          if (!localDir) {
+            surface.webview.postMessage({ type: 'toast', message: 'No project folder bound yet.' });
+            return;
+          }
+          const execRes = executeRoomTool(localDir, 'write_file', { path: relPath.trim(), content: String(msg.text || '') });
+          if (!execRes.ok) {
+            surface.webview.postMessage({ type: 'toast', message: execRes.output });
+            return;
+          }
+          if (roomKey.startsWith('local:')) {
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), [relPath.trim()]);
+          } else {
+            await federation.syncPushRemoteRoom(roomKey, [relPath.trim()]).catch(() => {});
+          }
+          await refreshManifestAndSync(roomKey, false);
+          const full = resolveJailedPath(localDir, relPath.trim());
+          await vscode.window.showTextDocument(vscode.Uri.file(full), { preview: false });
+          surface.webview.postMessage({ type: 'toast', message: `Saved ${relPath.trim()}!` });
+        } else if (msg.type === 'editMessage' && roomKey) {
+          const msgId = String(msg.messageId || '');
+          const curText = String(msg.currentContent || '');
+          const updated = await vscode.window.showInputBox({
+            title: 'Edit Message',
+            value: curText,
+            prompt: 'Update your message text',
+          });
+          if (!updated?.trim() || updated.trim() === curText.trim()) return;
+          await federation.editMessage(roomKey, msgId, updated.trim());
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'deleteMessage' && roomKey) {
+          const msgId = String(msg.messageId || '');
+          const confirm = await vscode.window.showWarningMessage(
+            'Delete this message for everyone in the channel?',
+            { modal: true },
+            'Delete',
+          );
+          if (confirm !== 'Delete') return;
+          await federation.deleteMessage(roomKey, msgId);
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'stopAiStream' && roomKey) {
+          const streamId = String(msg.streamId || '');
+          const ctrl = localStreamControllers.get(streamId);
+          if (ctrl) {
+            ctrl.abort();
+            localStreamControllers.delete(streamId);
+          } else if (streamId) {
+            await federation.cancelStream(roomKey, streamId);
+          }
+          surface.webview.postMessage({ type: 'toast', message: 'Stopping AI generation...' });
+        } else if (msg.type === 'clearSoloChat' && roomKey) {
+          store.clearSoloMessages(roomKey);
+          await broadcastAllSurfaces(false);
+          surface.webview.postMessage({ type: 'toast', message: 'Cleared private Solo AI chat.' });
+        } else if (msg.type === 'retryPrompt' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          const prompt = String(msg.content || '').trim();
+          if (!prompt) return;
+          const sentMsg = await federation.sendMessage(roomKey, prompt, null, chId, []);
+          await broadcastAllSurfaces(false);
+          if (!roomKey.startsWith('local:') && /@[a-zA-Z0-9._-]+/.test(prompt)) {
+            runLocalUserAi(roomKey, chId, prompt, surface, sentMsg.id).catch(() => {});
+          }
         } else if (msg.type === 'toggleLocalAiFullPerms' && roomKey) {
           await federation.setAutoApproveLocalAi(roomKey, Boolean(msg.enabled));
           await broadcastAllSurfaces(false);
@@ -1548,7 +1772,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const sentMsg = await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId, attachments);
             await broadcastAllSurfaces(false);
             // If this is a remote GC and the user mentioned one of THEIR own AI models (@neon, @carbon, @gemini, etc.), run it locally and stream + post live to everyone!
-            if (!roomKey.startsWith('local:') && /@[a-zA-Z0-9._-]+/.test(String(msg.content || ''))) {
+            if (!roomKey.startsWith('local:') && /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(String(msg.content || ''))) {
               runLocalUserAi(roomKey, chId, String(msg.content || ''), surface, sentMsg.id).catch(() => {});
             }
           }
@@ -1961,6 +2185,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
       if (!chosen?.[0]) return;
       store.updateHostedRoom(key.slice('local:'.length), { folderPath: chosen[0].fsPath });
+      ensureRoomWatcher(key, chosen[0].fsPath);
+      await refreshManifestAndSync(key, false);
       await broadcastAllSurfaces(false);
     }),
 

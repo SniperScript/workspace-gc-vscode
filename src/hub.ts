@@ -154,6 +154,11 @@ export class CyberproofHostHub extends EventEmitter {
   private readonly activeAiRuns = new Map<string, Map<string, string>>();
   /** Fine-grained per-file write mutex so concurrent edits to DIFFERENT files run in parallel without race conditions */
   private readonly fileLocks = new Map<string, Promise<void>>();
+  /** AbortControllers for active AI streams so users can press Stop mid-generation */
+  private readonly activeStreamControllers = new Map<
+    string,
+    { roomId: string; channelId: string; senderName: string; controller: AbortController }
+  >();
   private readonly pendingApprovals = new Map<
     string,
     { roomId: string; resolve: (result: { decision: 'approved' | 'denied'; output?: string }) => void }
@@ -1093,7 +1098,7 @@ export class CyberproofHostHub extends EventEmitter {
   updateRoomSettingsAsActor(
     roomId: string,
     actorUserId: string,
-    patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean },
+    patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean; notes?: string },
   ): RoomSummary {
     if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
       throw new Error('Forbidden: Only Group Chat admins can change room AI settings.');
@@ -1318,12 +1323,12 @@ export class CyberproofHostHub extends EventEmitter {
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
 
     let matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
-    const wantsBaseAiAlias = /(?:^|\s)@(ai|local-coder|local|coder)(?:\b|$)/i.test(cleanText);
+    const wantsBaseAiAlias = /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local-coder|local|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(cleanText);
     const wantsBaseAutoReply =
       !matchedAi &&
       channelId === 'general' &&
       Boolean(room.baseModelAutoReply) &&
-      !/(?:^|\s)@[a-zA-Z0-9._-]+/.test(cleanText);
+      !/(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(cleanText);
 
     // Match room's Base Model (`#general` base model or `@ai` / `@local-coder` alias)
     if (!matchedAi && (wantsBaseAiAlias || wantsBaseAutoReply)) {
@@ -1370,18 +1375,70 @@ export class CyberproofHostHub extends EventEmitter {
     return updated;
   }
 
+  editMessageAsUser(roomId: string, actorUserId: string, messageId: string, content: string) {
+    const existing = this.opts.store.listMessages(roomId).find((m) => m.id === messageId);
+    if (!existing) throw new Error('Message not found.');
+    if (existing.senderType !== 'human' || existing.senderId !== actorUserId) {
+      throw new Error('Forbidden: You can only edit your own messages.');
+    }
+    const clean = String(content || '').trim();
+    if (!clean) throw new Error('Edited message cannot be empty.');
+    const updated = this.opts.store.editMessage(roomId, messageId, clean);
+    if (!updated) throw new Error('Message not found.');
+    this.broadcastToChannel(roomId, updated.channelId || 'general', { type: 'message_updated', message: updated });
+    return updated;
+  }
+
+  deleteMessageAsUser(roomId: string, actorUserId: string, messageId: string) {
+    const existing = this.opts.store.listMessages(roomId).find((m) => m.id === messageId);
+    if (!existing) throw new Error('Message not found.');
+    const isSender = existing.senderType === 'human' && existing.senderId === actorUserId;
+    const isAdmin = this.opts.store.isRoomAdmin(roomId, actorUserId);
+    if (!isSender && !isAdmin) {
+      throw new Error('Forbidden: Only the sender or a Group Admin can delete this message.');
+    }
+    const removed = this.opts.store.deleteMessage(roomId, messageId);
+    if (!removed) throw new Error('Message not found.');
+    this.broadcastToChannel(roomId, removed.channelId || 'general', {
+      type: 'message_deleted',
+      roomId,
+      channelId: removed.channelId || 'general',
+      messageId,
+    });
+    return removed;
+  }
+
+  cancelStream(roomId: string, streamId: string): boolean {
+    const entry = this.activeStreamControllers.get(streamId);
+    if (!entry || entry.roomId !== roomId) return false;
+    entry.controller.abort();
+    this.activeStreamControllers.delete(streamId);
+    this.broadcastToChannel(roomId, entry.channelId, {
+      type: 'message_stream',
+      roomId,
+      channelId: entry.channelId,
+      streamId,
+      senderName: entry.senderName,
+      text: '',
+      done: true,
+    });
+    return true;
+  }
+
   private matchMentionedModel(models: AiModelDescriptor[], text: string): AiModelDescriptor | null {
     if (!models.length) return null;
     const lower = text.toLowerCase();
     const sorted = [...models].sort((a, b) => b.mention.length - a.mention.length);
+    const makeMentionRe = (escaped: string) =>
+      new RegExp(`(?:^|[\\s.,;:!?()\\[\\]{}'"\`]|(?<=\\.[a-z0-9]{1,5}))${escaped}(?![a-z0-9_.-]*\\.[a-z]{2,})(?![a-z0-9_-])`);
     for (const m of sorted) {
       const escaped = m.mention.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`(?:^|\\s)${escaped}(?:\\b|$)`).test(lower)) {
+      if (makeMentionRe(escaped).test(lower)) {
         return m;
       }
-      if (m.provider === 'orchestrator' && /(?:^|\s)@flash(?:\b|$)/.test(lower)) return m;
-      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
-      if ((m.provider === 'local-openai' || m.provider === 'ollama') && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/.test(lower)) return m;
+      if (m.provider === 'orchestrator' && makeMentionRe('@flash').test(lower)) return m;
+      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && makeMentionRe('@agy').test(lower)) return m;
+      if ((m.provider === 'local-openai' || m.provider === 'ollama') && makeMentionRe('@(?:local|local-coder|coder)').test(lower)) return m;
     }
     return null;
   }
@@ -1687,42 +1744,77 @@ export class CyberproofHostHub extends EventEmitter {
     };
 
     const streamId = `stream_${runId}`;
+    const controller = new AbortController();
+    this.activeStreamControllers.set(streamId, {
+      roomId,
+      channelId,
+      senderName: model.label,
+      controller,
+    });
     let lastStreamEmit = 0;
     const isLocalGpuModel = model.provider === 'local-openai' || model.provider === 'ollama';
     const allowAutoTools =
       (isLocalGpuModel && room.autoApproveLocalAi !== false && Boolean(this.opts.getLocalAiFullPerms?.())) ||
       !this.opts.getRequireSelfApproval();
-    const aiRes = await runRoomAi({
-      model,
-      roomName: room.name,
-      folderPath: room.folderPath,
-      branchName: room.branchName,
-      notes: room.notes,
-      messages: allMessages,
-      secrets,
-      cfg: this.opts.getAiConfig(),
-      catchUpMode,
-      triggerMessageId,
-      allowAutoTools,
-      invokeTool,
-      onStatus: (st, detail) => this.setRoomStatus(roomId, st, detail),
-      onStreamDelta: (_delta, fullText) => {
-        const now = Date.now();
-        if (now - lastStreamEmit >= 75) {
-          lastStreamEmit = now;
-          this.broadcastToChannel(roomId, channelId, {
-            type: 'message_stream',
-            roomId,
-            channelId,
-            streamId,
-            senderName: model.label,
-            text: fullText,
-            done: false,
-          });
-        }
-      },
-      vsCodeLm: this.opts.vsCodeLm,
-    });
+    let aiRes;
+    try {
+      aiRes = await runRoomAi({
+        model,
+        roomName: room.name,
+        folderPath: room.folderPath,
+        branchName: room.branchName,
+        notes: room.notes,
+        messages: allMessages,
+        secrets,
+        cfg: this.opts.getAiConfig(),
+        catchUpMode,
+        triggerMessageId,
+        allowAutoTools,
+        signal: controller.signal,
+        invokeTool,
+        onStatus: (st, detail) => this.setRoomStatus(roomId, st, detail),
+        onStreamDelta: (_delta, fullText) => {
+          const now = Date.now();
+          if (now - lastStreamEmit >= 75) {
+            lastStreamEmit = now;
+            this.broadcastToChannel(roomId, channelId, {
+              type: 'message_stream',
+              roomId,
+              channelId,
+              streamId,
+              senderName: model.label,
+              text: fullText,
+              done: false,
+            });
+          }
+        },
+        vsCodeLm: this.opts.vsCodeLm,
+      });
+    } catch (err) {
+      this.broadcastToChannel(roomId, channelId, {
+        type: 'message_stream',
+        roomId,
+        channelId,
+        streamId,
+        senderName: model.label,
+        text: '',
+        done: true,
+      });
+      if (controller.signal.aborted || (err instanceof Error && /abort/i.test(err.name))) {
+        const stopMsg = this.opts.store.addMessage(roomId, {
+          channelId,
+          senderType: 'system',
+          senderId: null,
+          senderName: 'System',
+          content: `Stopped **${model.label}** response.`,
+        });
+        this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: stopMsg });
+        return;
+      }
+      throw err;
+    } finally {
+      this.activeStreamControllers.delete(streamId);
+    }
     this.broadcastToChannel(roomId, channelId, {
       type: 'message_stream',
       roomId,
@@ -1732,6 +1824,10 @@ export class CyberproofHostHub extends EventEmitter {
       text: aiRes.content,
       done: true,
     });
+    // Ensure teammates immediately pull files created/edited by Host's agy-cli / antigravity (@neon/@carbon)
+    if (model.provider === 'agy-cli' || model.provider === 'antigravity') {
+      this.notifyHostedFilesChanged(roomId);
+    }
 
     if (aiRes.usage && aiRes.usage.totalTokens > 0) {
       this.opts.store.recordTokenUsage({
@@ -2089,6 +2185,38 @@ export class CyberproofHostHub extends EventEmitter {
       return;
     }
 
+    if (method === 'PATCH' && sub.startsWith('messages/') && !sub.slice('messages/'.length).includes('/')) {
+      const msgId = decodeURIComponent(sub.slice('messages/'.length));
+      const body = await readBodyLimited(req);
+      try {
+        const updated = this.editMessageAsUser(roomId, claims.userId, msgId, String(body.content || ''));
+        sendJson(res, 200, updated);
+      } catch (err) {
+        const m = err instanceof Error ? err.message : 'Forbidden.';
+        sendJson(res, /not found/i.test(m) ? 404 : /empty/i.test(m) ? 400 : 403, { detail: m });
+      }
+      return;
+    }
+
+    if (method === 'DELETE' && sub.startsWith('messages/') && !sub.slice('messages/'.length).includes('/')) {
+      const msgId = decodeURIComponent(sub.slice('messages/'.length));
+      try {
+        const removed = this.deleteMessageAsUser(roomId, claims.userId, msgId);
+        sendJson(res, 200, { deleted: true, messageId: removed.id });
+      } catch (err) {
+        const m = err instanceof Error ? err.message : 'Forbidden.';
+        sendJson(res, /not found/i.test(m) ? 404 : 403, { detail: m });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub.startsWith('streams/') && sub.endsWith('/cancel')) {
+      const streamId = decodeURIComponent(sub.slice('streams/'.length, -'/cancel'.length));
+      const cancelled = this.cancelStream(roomId, streamId);
+      sendJson(res, 200, { cancelled });
+      return;
+    }
+
     // --- WhatsApp-Style Admin, Locked Names, Polls & Scheduled Prompts ---
 
     if (method === 'DELETE' && sub === '') {
@@ -2417,10 +2545,11 @@ export class CyberproofHostHub extends EventEmitter {
     if (method === 'POST' && sub === 'settings') {
       const body = await readBodyLimited(req);
       try {
-        const patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean } = {};
+        const patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean; notes?: string } = {};
         if (typeof body.autoApproveLocalAi === 'boolean') patch.autoApproveLocalAi = body.autoApproveLocalAi;
         if (typeof body.baseModelId === 'string') patch.baseModelId = body.baseModelId;
         if (typeof body.baseModelAutoReply === 'boolean') patch.baseModelAutoReply = body.baseModelAutoReply;
+        if (typeof body.notes === 'string') patch.notes = body.notes;
         const updatedRoom = this.updateRoomSettingsAsActor(roomId, claims.userId, patch);
         sendJson(res, 200, { room: updatedRoom });
       } catch (err) {

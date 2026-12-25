@@ -403,6 +403,36 @@ export class FederationManager extends EventEmitter {
     return client.togglePin(messageId);
   }
 
+  async editMessage(roomKey: string, messageId: string, content: string): Promise<ChatMessage> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      return this.hub.editMessageAsUser(roomId, this.getLocalUser().id, messageId, content);
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.editMessage(messageId, content);
+  }
+
+  async deleteMessage(roomKey: string, messageId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      this.hub.deleteMessageAsUser(roomId, this.getLocalUser().id, messageId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.deleteMessage(messageId);
+  }
+
+  async cancelStream(roomKey: string, streamId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.cancelStream(roomKey.slice('local:'.length), streamId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (client) await client.cancelStream(streamId);
+  }
+
   sendTyping(roomKey: string, isTyping: boolean, channelId = 'general'): void {
     if (!roomKey.startsWith('local:')) {
       this.remoteClients.get(roomKey)?.sendTyping(isTyping, channelId);
@@ -548,7 +578,7 @@ export class FederationManager extends EventEmitter {
 
   async updateRoomSettings(
     roomKey: string,
-    patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean },
+    patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean; notes?: string },
   ): Promise<void> {
     if (roomKey.startsWith('local:')) {
       this.hub.updateRoomSettingsAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, patch);

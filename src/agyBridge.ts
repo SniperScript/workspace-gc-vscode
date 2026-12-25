@@ -496,6 +496,8 @@ interface ActiveTurn {
   thoughts: string[];
   toolEvents: ToolEventRecord[];
   onDelta?: (delta: string, fullText: string) => void;
+  turnTimer?: NodeJS.Timeout | null;
+  resetTurnTimer?: () => void;
   resolve: (res: AgyRunResult) => void;
   reject: (err: Error) => void;
 }
@@ -583,6 +585,7 @@ class WarmAgySession {
       if (!turn) return;
 
       if (obj.event === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+        turn.resetTurnTimer?.();
         const su = obj.step_update as Record<string, unknown>;
         if (typeof su.conversation_id === 'string' && !this.conversationId) {
           this.conversationId = su.conversation_id;
@@ -614,6 +617,10 @@ class WarmAgySession {
           completionTokens = Number(u.output_tokens || 0);
           thinkingTokens = Number(u.thinking_tokens || 0);
           totalTokens = Number(u.total_tokens || promptTokens + completionTokens + thinkingTokens);
+        }
+        if (turn.turnTimer) {
+          clearTimeout(turn.turnTimer);
+          turn.turnTimer = null;
         }
         this.activeTurn = null;
         this.touchIdle();
@@ -648,20 +655,34 @@ class WarmAgySession {
       }
       this.touchIdle();
       return new Promise<AgyRunResult>((resolve, reject) => {
-        this.activeTurn = {
+        const turn: ActiveTurn = {
           streamedText: '',
           thoughts: [],
           toolEvents: [],
           onDelta,
+          turnTimer: null,
           resolve,
           reject,
         };
+        const resetTurnTimer = () => {
+          if (turn.turnTimer) clearTimeout(turn.turnTimer);
+          turn.turnTimer = setTimeout(() => {
+            if (this.activeTurn === turn) {
+              this.activeTurn = null;
+              this.dispose();
+              reject(new Error('Antigravity CLI turn timed out after 180s of inactivity.'));
+            }
+          }, 180_000);
+        };
+        turn.resetTurnTimer = resetTurnTimer;
+        resetTurnTimer();
+        this.activeTurn = turn;
         const payload = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n';
         this.child!.stdin!.write(payload, 'utf8', (err) => {
-          if (err && this.activeTurn) {
-            const t = this.activeTurn;
+          if (err && this.activeTurn === turn) {
+            if (turn.turnTimer) clearTimeout(turn.turnTimer);
             this.activeTurn = null;
-            t.reject(err);
+            turn.reject(err);
           }
         });
       });

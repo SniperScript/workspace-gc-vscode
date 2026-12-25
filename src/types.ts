@@ -193,6 +193,7 @@ export interface ChatMessage {
   reactions?: Record<string, string[]>;
   pinned?: boolean;
   clientMsgId?: string;
+  editedAt?: string;
   createdAt: string;
 }
 

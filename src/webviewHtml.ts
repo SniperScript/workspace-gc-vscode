@@ -568,20 +568,80 @@ export function buildChatWebviewHtml(): string {
     }
 
     .sys-pill {
-      font-size: 0.8em;
+      font-size: 0.82em;
       color: var(--gc-muted);
       text-align: center;
-      padding: 4px 12px;
-      border-radius: var(--gc-radius-pill);
-      background: color-mix(in srgb, var(--gc-card) 75%, transparent);
+      padding: 6px 13px;
+      border-radius: 14px;
+      background: color-mix(in srgb, var(--gc-card) 78%, transparent);
       border: 1px solid var(--gc-border);
-      max-width: 90%;
+      max-width: 92%;
+      word-break: break-word;
+    }
+    .sys-pill.err {
+      text-align: left;
+      color: var(--gc-fg);
+      background: color-mix(in srgb, var(--gc-deleted) 10%, var(--gc-card));
+      border-color: color-mix(in srgb, var(--gc-deleted) 48%, var(--gc-border));
+      padding: 9px 13px;
+      border-radius: 14px;
+    }
+    .err-head {
+      font-weight: 700;
+      color: var(--gc-deleted);
+      margin-bottom: 3px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .err-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+      flex-wrap: wrap;
+    }
+    .file-link-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 7px;
+      border: 1px solid color-mix(in srgb, var(--gc-link) 38%, var(--gc-border));
+      background: color-mix(in srgb, var(--gc-link) 12%, transparent);
+      color: var(--gc-link);
+      font-family: var(--gc-code-font);
+      font-size: 0.88em;
+      cursor: pointer;
+      vertical-align: baseline;
+    }
+    .file-link-chip:hover {
+      background: color-mix(in srgb, var(--gc-link) 22%, transparent);
+    }
+    .ext-link {
+      color: var(--gc-link);
+      text-decoration: underline;
+      text-decoration-color: color-mix(in srgb, var(--gc-link) 45%, transparent);
+    }
+    .md-h { font-weight: 700; margin: 6px 0 3px 0; line-height: 1.3; }
+    .md-h1 { font-size: 1.15em; }
+    .md-h2 { font-size: 1.07em; }
+    .md-h3 { font-size: 1.0em; }
+    .md-list { margin: 4px 0 4px 18px; padding: 0; }
+    .md-list li { margin: 2px 0; }
+    .md-quote {
+      border-left: 3px solid var(--gc-link);
+      padding: 3px 9px;
+      margin: 4px 0;
+      color: var(--gc-muted);
+      background: color-mix(in srgb, var(--gc-bg) 45%, transparent);
+      border-radius: 2px 8px 8px 2px;
     }
 
     .reply-quote {
       border-left: 3px solid var(--gc-link);
       background: color-mix(in srgb, var(--gc-bg) 55%, transparent);
-      border-radius: 8px;
+      border-radius: 3px 10px 10px 3px;
       padding: 4px 9px;
       font-size: 0.82em;
       color: var(--gc-muted);
@@ -1119,6 +1179,85 @@ export function buildChatWebviewHtml(): string {
     .base-ai-pill:hover {
       border-color: var(--gc-link);
     }
+    .search-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--gc-border);
+      background: color-mix(in srgb, var(--gc-card) 82%, var(--gc-bg));
+      flex-shrink: 0;
+    }
+    .search-bar input {
+      flex: 1;
+      padding: 5px 10px;
+      border-radius: var(--gc-radius-pill);
+      border: 1px solid var(--gc-border);
+      background: var(--gc-input-bg);
+      color: var(--gc-input-fg);
+      font-size: 0.86em;
+      outline: none;
+    }
+    .search-bar input:focus { border-color: var(--gc-link); }
+    .unread-dot {
+      display: inline-block;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 99px;
+      background: var(--gc-accent);
+      color: var(--gc-accent-fg);
+      font-size: 0.72em;
+      font-weight: 700;
+      line-height: 16px;
+      text-align: center;
+      margin-left: 4px;
+    }
+    .jump-btn {
+      position: fixed;
+      right: 18px;
+      bottom: 108px;
+      z-index: 35;
+      background: var(--gc-card);
+      color: var(--gc-fg);
+      border: 1px solid var(--gc-link);
+      border-radius: var(--gc-radius-pill);
+      padding: 5px 12px;
+      font-size: 0.8em;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    }
+    .jump-btn:hover { background: var(--gc-hover); }
+    .stop-stream-btn {
+      background: color-mix(in srgb, var(--gc-deleted) 18%, transparent);
+      color: var(--gc-deleted);
+      border: 1px solid color-mix(in srgb, var(--gc-deleted) 48%, transparent);
+      border-radius: var(--gc-radius-pill);
+      padding: 1px 8px;
+      font-size: 0.76em;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .stop-stream-btn:hover { background: color-mix(in srgb, var(--gc-deleted) 30%, transparent); }
+    .file-del-btn {
+      background: transparent;
+      border: none;
+      color: var(--gc-muted);
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 6px;
+      opacity: 0;
+      font-size: 0.85em;
+    }
+    .file-row:hover .file-del-btn { opacity: 1; }
+    .file-del-btn:hover { color: var(--gc-deleted); background: color-mix(in srgb, var(--gc-deleted) 14%, transparent); }
+    .edited-tag {
+      font-size: 0.84em;
+      color: var(--gc-muted);
+      font-style: italic;
+      margin-left: 4px;
+    }
   </style>
 </head>
 <body>
@@ -1167,6 +1306,12 @@ export function buildChatWebviewHtml(): string {
     let acTriggerStart = -1;
     let busyAddModels = new Set();
     let lastTypingSent = 0;
+    let searchOpen = false;
+    let searchQuery = '';
+    let unreadByChannel = {};
+    let seenMsgIds = new Set();
+    let initializedSeenRoom = '';
+    let showJumpBtn = false;
 
     function showToast(text) {
       toastMsg = text;
@@ -1256,21 +1401,48 @@ export function buildChatWebviewHtml(): string {
     }
 
     function highlightCode(raw) {
-      let s = esc(raw);
-      const placeholders = [];
-      const stash = (cls, match) => {
-        const idx = placeholders.length;
-        placeholders.push('<span class="' + cls + '">' + match + '</span>');
-        return '\\x00TOK' + idx + '\\x00';
-      };
-      s = s.replace(/(\\/\\/.*$|#.*$)/gm, (m) => stash('tok-com', m));
-      s = s.replace(/(&quot;(?:\\\\.|[^&quot;\\\\])*&quot;|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)/g, (m) => stash('tok-str', m));
-      s = s.replace(/\\b(const|let|var|function|return|if|else|for|while|class|interface|type|export|import|from|async|await|try|catch|new|def|struct|void|int|float|uint8_t|uint32_t|public|private|package)\\b/g, '<span class="tok-kw">$1</span>');
-      s = s.replace(/\\b(\\d+(?:\\.\\d+)?)\\b/g, '<span class="tok-num">$1</span>');
-      s = s.replace(/\\b([A-Z][A-Za-z0-9_]{1,})\\b/g, '<span class="tok-type">$1</span>');
-      s = s.replace(/\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()/g, '<span class="tok-fn">$1</span>');
-      s = s.replace(/\\x00TOK(\\d+)\\x00/g, (_m, i) => placeholders[Number(i)] || '');
-      return s;
+      const src = String(raw || '');
+      const re = /(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*|#[^\\n]*)|("(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)|\\b(const|let|var|function|return|if|else|for|while|class|interface|type|export|import|from|async|await|try|catch|finally|new|def|elif|pass|with|as|lambda|struct|void|int|float|double|bool|true|false|null|None|True|False|self|this|uint8_t|uint32_t|public|private|package|fn|pub|mut|match)\\b|\\b(\\d+(?:\\.\\d+)?)\\b|\\b([A-Z][A-Za-z0-9_]{1,})\\b|\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()/g;
+      let out = '';
+      let last = 0;
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        if (m.index > last) out += esc(src.slice(last, m.index));
+        const tok = esc(m[0]);
+        if (m[1]) out += '<span class="tok-com">' + tok + '</span>';
+        else if (m[2]) out += '<span class="tok-str">' + tok + '</span>';
+        else if (m[3]) out += '<span class="tok-kw">' + tok + '</span>';
+        else if (m[4]) out += '<span class="tok-num">' + tok + '</span>';
+        else if (m[5]) out += '<span class="tok-type">' + tok + '</span>';
+        else if (m[6]) out += '<span class="tok-fn">' + tok + '</span>';
+        else out += tok;
+        last = re.lastIndex;
+      }
+      if (last < src.length) out += esc(src.slice(last));
+      return out;
+    }
+
+    function formatInlineMd(text) {
+      const segments = String(text || '').split(/(\`[^\`]+\`)/g);
+      return segments.map((seg) => {
+        if (seg.startsWith('\`') && seg.endsWith('\`') && seg.length >= 2) {
+          return '<code class="inline">' + esc(seg.slice(1, -1)) + '</code>';
+        }
+        let h = esc(seg);
+        // Markdown file:/// links -> clickable VS Code open chip
+        h = h.replace(/\\[([^\\]]+)\\]\\((file:\\/\\/\\/[^\\s)]+)\\)/g, (_m, lbl, uri) => {
+          return '<button class="file-link-chip" data-open-uri="' + uri + '" data-tip="Open file in VS Code">📄 ' + lbl + '</button>';
+        });
+        // Markdown https:// / http:// links -> safe external link
+        h = h.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, (_m, lbl, url) => {
+          return '<a class="ext-link" href="#" data-open-ext="' + url + '" data-tip="Open in browser: ' + url + '">' + lbl + ' ↗</a>';
+        });
+        h = h.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+        h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+        h = h.replace(/(^|[\\s(>])\\*([^\\s*][^*]*?)\\*(?=[\\s.,;:!?)]|$)/g, '$1<em>$2</em>');
+        h = h.replace(/(^|[\\s.,;:!?([{"'])((?:@[a-zA-Z0-9._-]+))/g, '$1<span class="mention-chip">$2</span>');
+        return h;
+      }).join('');
     }
 
     function renderMarkdown(rawText) {
@@ -1286,18 +1458,52 @@ export function buildChatWebviewHtml(): string {
           return '<div class="code-wrap">'
             + '<div class="code-head"><span>' + esc(lang || 'code') + '</span>'
             + '<div class="code-actions">'
-            + '<button class="code-btn" data-copy-code="' + b64 + '">Copy</button>'
-            + '<button class="code-btn" data-insert-code="' + b64 + '">Insert</button>'
+            + '<button class="code-btn" data-copy-code="' + b64 + '" data-tip="Copy code block">Copy</button>'
+            + '<button class="code-btn" data-insert-code="' + b64 + '" data-tip="Insert at editor cursor">Insert</button>'
+            + '<button class="code-btn" data-save-code="' + b64 + '" data-save-lang="' + esc(lang || '') + '" data-tip="Save directly as a file in your project">Save</button>'
             + '</div></div>'
             + '<pre class="code-body"><code>' + highlightCode(code) + '</code></pre>'
             + '</div>';
         }
-        let html = esc(part);
-        html = html.replace(/\`([^\`]+)\`/g, '<code class="inline">$1</code>');
-        html = html.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
-        html = html.replace(/(^|\\s)(@[a-zA-Z0-9._-]+)/g, '$1<span class="mention-chip">$2</span>');
-        html = html.replace(/\\n/g, '<br/>');
-        return html ? '<p>' + html + '</p>' : '';
+        const lines = part.split('\\n');
+        let out = '';
+        let inUl = false;
+        let inOl = false;
+        const closeLists = () => {
+          if (inUl) { out += '</ul>'; inUl = false; }
+          if (inOl) { out += '</ol>'; inOl = false; }
+        };
+        for (const rawLine of lines) {
+          const line = rawLine;
+          const hMatch = line.match(/^(#{1,3})\\s+(.+)$/);
+          const ulMatch = line.match(/^\\s*[-*]\\s+(.+)$/);
+          const olMatch = line.match(/^\\s*\\d+\\.\\s+(.+)$/);
+          const qMatch = line.match(/^\\s*>\\s?(.*)$/);
+          if (hMatch) {
+            closeLists();
+            const lvl = hMatch[1].length;
+            out += '<div class="md-h md-h' + lvl + '">' + formatInlineMd(hMatch[2]) + '</div>';
+          } else if (ulMatch) {
+            if (inOl) { out += '</ol>'; inOl = false; }
+            if (!inUl) { out += '<ul class="md-list">'; inUl = true; }
+            out += '<li>' + formatInlineMd(ulMatch[1]) + '</li>';
+          } else if (olMatch) {
+            if (inUl) { out += '</ul>'; inUl = false; }
+            if (!inOl) { out += '<ol class="md-list">'; inOl = true; }
+            out += '<li>' + formatInlineMd(olMatch[1]) + '</li>';
+          } else if (qMatch) {
+            closeLists();
+            out += '<div class="md-quote">' + formatInlineMd(qMatch[1]) + '</div>';
+          } else if (!line.trim()) {
+            closeLists();
+            if (out && !out.endsWith('<br/>')) out += '<div style="height:5px;"></div>';
+          } else {
+            closeLists();
+            out += '<p>' + formatInlineMd(line) + '</p>';
+          }
+        }
+        closeLists();
+        return out;
       }).join('');
     }
 
@@ -1477,6 +1683,7 @@ export function buildChatWebviewHtml(): string {
             : '')
           + '<div class="row">'
           + (!activePeer ? '<button class="btn-primary" id="doCreateFile" data-tip="Create a new file inside the shared project">+ New File</button>' : '')
+          + (!activePeer ? '<button class="btn-sec" id="doCreateFolder" data-tip="Create a new folder inside the shared project">+ Folder</button>' : '')
           + '<button class="btn-sec" id="doUploadFiles" data-tip="Upload local file(s) into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">+ Upload Files</button>'
           + '<button class="btn-sec" id="doUploadFolder" data-tip="Upload an entire local folder into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">+ Upload Folder</button>'
           + (!activePeer ? '<button class="btn-sec" id="doSyncPull" data-tip="Pull latest changes from Host">⬇ Pull Now</button>' : '')
@@ -1490,12 +1697,14 @@ export function buildChatWebviewHtml(): string {
             ? filtered.slice(0, 120).map((f) =>
                 activePeer
                   ? '<div class="file-row" data-open-peer-file="' + esc(f.path) + '" data-peer-id="' + esc(activePeer.userId) + '" data-peer-name="' + esc(activePeer.userName) + '" data-tip="Open ' + esc(activePeer.userName) + '/' + esc(f.path) + ' in VS Code (Ctrl+S writes back to their PC)">'
-                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ' + esc(f.path) + '</span>'
+                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">📄 ' + esc(f.path) + '</span>'
                     + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
+                    + (activePeer.writable ? '<button class="file-del-btn" data-del-file="' + esc(f.path) + '" data-del-peer="' + esc(activePeer.userId) + '" data-tip="Delete from ' + esc(activePeer.userName) + '&#39;s PC">🗑</button>' : '')
                     + '</div>'
                   : '<div class="file-row" data-open-file="' + esc(f.path) + '" data-tip="Open in VS Code Editor (auto-syncs on save)">'
-                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ' + esc(f.path) + '</span>'
+                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">📄 ' + esc(f.path) + '</span>'
                     + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
+                    + '<button class="file-del-btn" data-del-file="' + esc(f.path) + '" data-del-peer="" data-tip="Delete file from shared project">🗑</button>'
                     + '</div>'
               ).join('')
             : '<div class="muted" style="padding:12px 4px;text-align:center;">'
@@ -1603,6 +1812,11 @@ export function buildChatWebviewHtml(): string {
               + (isSub && !canManage ? '<button class="btn-sec" data-leave-chan="' + esc(c.id) + '">Exit</button>' : '')
               + '</div></div>';
           }).join('')
+          + '<div style="font-weight:700;margin-top:12px;">Shared AI Project Notes</div>'
+          + (amAdmin
+            ? '<textarea id="roomNotesInput" class="field" rows="3" placeholder="Tech stack, coding conventions, branch rules — injected into every AI model&#39;s system prompt...">' + esc(room.notes || '') + '</textarea>'
+              + '<div class="row"><button class="btn-sec" id="doSaveRoomNotes">Save AI Notes</button></div>'
+            : '<div class="muted" style="margin-top:4px;padding:7px 10px;border-radius:10px;background:var(--gc-bg);border:1px solid var(--gc-border);">' + (room.notes ? esc(room.notes) : 'No shared AI project notes set by Admins yet.') + '</div>')
           + '<div style="font-weight:700;margin-top:12px;">Connected AI Models (' + (room.aiModels || []).length + ')</div>'
           + ((room.aiModels || []).length
             ? '<div class="row">' + room.aiModels.map((m) => '<span class="badge">' + esc(m.label) + ' (' + esc(m.mention) + ')</span>').join('') + '</div>'
@@ -1872,32 +2086,66 @@ export function buildChatWebviewHtml(): string {
     function renderMessages(bundle) {
       const chId = state.activeChannelId || 'general';
       const isSolo = chId === 'solo';
-      const messages = isSolo
+      const rawMessages = isSolo
         ? (state.soloMessages || [])
         : (bundle.messages || []).filter((m) => (m.channelId || 'general') === chId);
+      const qSearch = searchOpen ? searchQuery.trim().toLowerCase() : '';
+      const messages = qSearch
+        ? rawMessages.filter((m) =>
+            String(m.content || '').toLowerCase().includes(qSearch) ||
+            String(m.senderName || '').toLowerCase().includes(qSearch)
+          )
+        : rawMessages;
       const pendingApprovals = isSolo
         ? []
         : (bundle.approvals || []).filter((a) => a.status === 'pending' && (a.channelId || 'general') === chId);
-      const byId = new Map(messages.map((m) => [m.id, m]));
+      const byId = new Map(rawMessages.map((m) => [m.id, m]));
       const admins = bundle.room.adminUserIds || [bundle.room.hostUserId];
+      const hasLocalGpu = (bundle.room.aiModels || []).some((mm) => mm.provider === 'local-openai' || mm.provider === 'ollama');
 
       let html = '';
       if (isSolo) {
-        html += '<div class="msg-row system"><div class="sys-pill">🔒 Private Solo AI Chat · Only visible on your machine · Uses your own account quota</div></div>';
+        html += '<div class="msg-row system"><div class="sys-pill">🔒 Private Solo AI Chat · Only visible on your machine · Uses your own account quota <button class="act-btn" id="btnClearSolo" data-tip="Clear private Solo AI history" style="margin-left:8px;">Clear</button></div></div>';
       }
       if (!messages.length && !pendingApprovals.length) {
         html += '<div class="empty-state">'
-          + '<div class="empty-title">' + (isSolo ? '🔒 Private Solo AI' : '💬 #' + esc(bundle.room.name)) + '</div>'
+          + '<div class="empty-title">' + (qSearch ? '🔍 No matching messages' : (isSolo ? '🔒 Private Solo AI' : '💬 #' + esc(bundle.room.name))) + '</div>'
           + '<div class="muted">'
-          + (isSolo
-            ? 'Ask your personal AI anything about this project privately without notifying teammates.'
-            : 'Chat with teammates like WhatsApp, paste screenshots with Ctrl+V, create 📊 polls, ⏰ schedule prompts, or @mention an AI model to code together.')
+          + (qSearch
+            ? 'No messages matched "' + esc(searchQuery) + '".'
+            : (isSolo
+              ? 'Ask your personal AI anything about this project privately without notifying teammates.'
+              : 'Chat with teammates like WhatsApp, paste screenshots with Ctrl+V, create 📊 polls, ⏰ schedule prompts, or @mention an AI model to code together.'))
           + '</div></div>';
       }
 
+      let lastHumanPrompt = '';
       for (const m of messages) {
+        if (m.senderType === 'human' && m.content) lastHumanPrompt = m.content;
         if (m.senderType === 'system') {
-          html += '<div class="msg-row system"><div class="sys-pill">' + renderMarkdown(m.content) + '</div></div>';
+          const isErrSys = /\\berror\\b|\\(50[0234]\\)|\\(429\\)|\\(400\\)|UNAVAILABLE/i.test(String(m.content || ''));
+          if (isErrSys) {
+            const isCloudBusy = /gemini|503|429|UNAVAILABLE|demand/i.test(String(m.content || ''));
+            const retryB64 = btoa(unescape(encodeURIComponent(lastHumanPrompt || '')));
+            const localPrompt = lastHumanPrompt
+              ? '@local-coder ' + lastHumanPrompt.replace(/@[a-zA-Z0-9._-]+/g, '').trim()
+              : '';
+            const localB64 = btoa(unescape(encodeURIComponent(localPrompt)));
+            html += '<div class="msg-row system"><div class="sys-pill err">'
+              + '<div class="err-head">⚠ Model Error</div>'
+              + '<div class="msg-body">' + renderMarkdown(m.content) + '</div>'
+              + (lastHumanPrompt && !isSolo
+                ? '<div class="err-actions">'
+                  + '<button class="btn-sec" style="padding:3px 10px;font-size:0.86em;" data-retry-prompt="' + retryB64 + '" data-tip="Re-send the previous prompt">↻ Retry</button>'
+                  + (isCloudBusy && hasLocalGpu
+                    ? '<button class="btn-primary" style="padding:3px 10px;font-size:0.86em;" data-retry-prompt="' + localB64 + '" data-tip="Switch to your fast unlimited Local GPU Coding AI">⚡ Ask @local-coder</button>'
+                    : '')
+                  + '</div>'
+                : '')
+              + '</div></div>';
+          } else {
+            html += '<div class="msg-row system"><div class="sys-pill">' + renderMarkdown(m.content) + '</div></div>';
+          }
           continue;
         }
         const isMe = m.senderType === 'human' && m.senderId === state.myUserId;
@@ -1955,7 +2203,7 @@ export function buildChatWebviewHtml(): string {
             : '<span style="color:var(--gc-link)">You</span>')
           + (m.pinned ? '<span>📌</span>' : '')
           + '</span>'
-          + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (isMe ? '<span class="ticks">✓✓</span>' : '') + '</span>'
+          + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">✓✓</span>' : '') + '</span>'
           + '</div>'
           + (quoted ? '<div class="reply-quote"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
           + (m.poll ? pollHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>')
@@ -1970,6 +2218,8 @@ export function buildChatWebviewHtml(): string {
           + '<button class="act-btn" data-rx-msg="' + esc(m.id) + '" data-rx-em="🔥">🔥</button>'
           + (!isSolo ? '<button class="act-btn" data-reply="' + esc(m.id) + '">Reply</button>' : '')
           + (!isSolo ? '<button class="act-btn" data-pin="' + esc(m.id) + '">' + (m.pinned ? 'Unpin' : 'Pin') + '</button>' : '')
+          + (!isSolo && isMe && !m.poll ? '<button class="act-btn" data-edit-msg="' + esc(m.id) + '" data-edit-cur="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '" data-tip="Edit message">✎</button>' : '')
+          + (!isSolo && (isMe || isAmAdmin()) ? '<button class="act-btn" data-del-msg="' + esc(m.id) + '" data-tip="Delete message" style="color:var(--gc-deleted);">🗑</button>' : '')
           + '<button class="act-btn" data-copy-msg="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '">Copy</button>'
           + (isMe ? '<button class="act-btn" data-handoff="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '">→ AGY</button>' : '')
           + '</div>'
@@ -2006,7 +2256,8 @@ export function buildChatWebviewHtml(): string {
         out += '<div class="msg-row ai">'
           + '<div class="avatar" style="background:var(--gc-accent)">✦</div>'
           + '<div class="msg-col"><div class="bubble">'
-          + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(ls.senderName || 'AI') + '</span><span class="pulse-dot"></span></div>'
+          + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(ls.senderName || 'AI') + '</span>'
+          + '<span style="display:inline-flex;align-items:center;gap:6px;"><span class="pulse-dot"></span><button class="stop-stream-btn" data-stop-stream="' + esc(ls.streamId || '') + '" data-tip="Stop generating">⏹ Stop</button></span></div>'
           + '<div class="msg-body">' + renderMarkdown(ls.text || 'Thinking...') + '</div>'
           + '</div></div></div>';
       }
@@ -2037,6 +2288,11 @@ export function buildChatWebviewHtml(): string {
       const stream = document.getElementById('stream');
       const nearBottom = !stream || (stream.scrollHeight - stream.scrollTop - stream.clientHeight < 90);
       host.innerHTML = renderLiveStreamsHtml(chId);
+      host.querySelectorAll('[data-stop-stream]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'stopAiStream', streamId: btn.getAttribute('data-stop-stream') });
+        });
+      });
       if (stream && nearBottom) stream.scrollTop = stream.scrollHeight;
     }
 
@@ -2081,6 +2337,7 @@ export function buildChatWebviewHtml(): string {
           : '')
         + '</div>'
         + '<div class="icon-row">'
+        + (room ? '<button class="tbtn ' + (searchOpen ? 'active' : '') + '" id="btnToggleSearch" data-tip="Search messages in this channel (Ctrl+F)">🔍</button>' : '')
         + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">📁 Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
         + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" data-tip="Live Cross-Platform Antigravity Usage">'
         + ringSvg(quotaBadge.pct, quotaBadge.disabled, 16)
@@ -2103,7 +2360,7 @@ export function buildChatWebviewHtml(): string {
             const isSub = c.kind === 'subgroup';
             const canManage = isSub && (amAdmin || c.createdByUserId === state.myUserId);
             return '<span class="chan-tab-wrap">'
-              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" data-tip="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + '</button>'
+              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" data-tip="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + (!isActive && unreadByChannel[c.id] ? '<span class="unread-dot">' + unreadByChannel[c.id] + '</span>' : '') + '</button>'
               + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" data-tip="Manage sub-group members &amp; settings">⚙</button>' : '')
               + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" data-tip="Remove sub-group">✕</button>' : '')
               + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" data-tip="Exit sub-group">↪</button>' : '')
@@ -2114,6 +2371,14 @@ export function buildChatWebviewHtml(): string {
           + (state.activeChannelId === 'general' && (room.baseModelId || (room.aiModels || []).some((m) => m.provider === 'local-openai'))
             ? '<button class="base-ai-pill ' + (baseAuto ? '' : 'off') + '" id="btnToggleBaseAuto" data-tip="' + (amAdmin ? 'Click to toggle automatic base AI replies in #general (when ON, messages reply automatically without @mention)' : 'Base AI for #general (Admin controls Auto ON/OFF)') + '">⚡ Base: ' + esc(baseMention) + ' · Auto: ' + (baseAuto ? 'ON' : 'OFF') + '</button>'
             : '')
+          + '</div>';
+      }
+
+      // In-Chat Search Bar
+      if (room && searchOpen) {
+        html += '<div class="search-bar">'
+          + '<input id="chatSearchInput" value="' + esc(searchQuery) + '" placeholder="Search messages in #' + esc(state.activeChannelId) + '..." />'
+          + '<button class="tbtn" id="btnCloseSearch" data-tip="Close search">✕</button>'
           + '</div>';
       }
 
@@ -2141,9 +2406,19 @@ export function buildChatWebviewHtml(): string {
       }
       html += '</div>';
 
+      // Floating Jump-to-Latest Button
+      if (room && showJumpBtn) {
+        html += '<button class="jump-btn" id="btnJumpLatest" data-tip="Scroll to latest message">↓ Latest</button>';
+      }
+
       // Floating Curvy Composer
       if (room) {
-        const aiChips = (room.aiModels || []).slice(0, 5);
+        const seenMentions = new Set();
+        const aiChips = (room.aiModels || []).filter((m) => {
+          if (seenMentions.has(m.mention)) return false;
+          seenMentions.add(m.mention);
+          return true;
+        }).slice(0, 6);
 
         html += '<div class="composer-wrap">'
           + '<div id="statusLineHost">' + renderStatusLineHtml() + '</div>'
@@ -2165,7 +2440,7 @@ export function buildChatWebviewHtml(): string {
           + '<button class="pill-mini" id="btnAddSel" data-tip="Insert active VS Code selection">+ Code</button>'
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive WhatsApp poll">📊 Poll</button>' : '')
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" data-tip="Schedule AI prompts">⏰ Schedule</button>' : '')
-          + aiChips.map((m) => '<button class="pill-mini" data-insert-mention="' + esc(m.mention) + '">✦ ' + esc(m.mention) + '</button>').join('')
+          + aiChips.map((m) => '<button class="pill-mini" data-insert-mention="' + esc(m.mention) + '" data-tip="' + esc(m.label) + ' (' + esc(m.provider) + ')">✦ ' + esc(m.mention) + '</button>').join('')
           + '</div>'
           + '<button id="sendBtn" class="send-btn" data-tip="Send message">'
           + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>'
@@ -2199,12 +2474,43 @@ export function buildChatWebviewHtml(): string {
       lastRenderedDrawer = drawer;
     }
 
+    const SLASH_COMMANDS = [
+      { mention: '/files', label: 'Open Shared Project Files drawer', provider: 'command' },
+      { mention: '/invite', label: 'Copy Invite / Go Live tunnel', provider: 'command' },
+      { mention: '/poll', label: 'Create a WhatsApp-style group poll', provider: 'command' },
+      { mention: '/schedule', label: 'Schedule a recurring AI prompt', provider: 'command' },
+      { mention: '/notes', label: 'Open Shared AI Project Notes in Group Info', provider: 'command' },
+      { mention: '/solo', label: 'Switch to private Solo AI chat', provider: 'command' },
+      { mention: '/clear', label: 'Clear private Solo AI history', provider: 'command' },
+      { mention: '/help', label: 'Show Workspace (XC) quick shortcuts', provider: 'command' },
+    ];
+
     function updateAutocomplete(textarea) {
       const box = document.getElementById('acContainer');
       if (!box || !textarea) return;
       const pos = textarea.selectionStart || 0;
       const before = textarea.value.slice(0, pos);
-      const match = before.match(/(?:^|\\s)@([a-zA-Z0-9._-]*)$/);
+      const slashMatch = before.match(/^\\/([a-zA-Z]*)$/);
+      if (slashMatch) {
+        const q = slashMatch[1].toLowerCase();
+        acTriggerStart = 0;
+        acItems = SLASH_COMMANDS.filter((c) => c.mention.slice(1).startsWith(q));
+        if (!acItems.length) { box.innerHTML = ''; return; }
+        acIdx = Math.min(acIdx, acItems.length - 1);
+        box.innerHTML = '<div class="ac-menu">' + acItems.map((m, i) =>
+          '<div class="ac-item ' + (i === acIdx ? 'active' : '') + '" data-ac-pick="' + i + '">'
+          + '<span><strong>' + esc(m.mention) + '</strong> · ' + esc(m.label) + '</span>'
+          + '<span class="muted">slash</span></div>'
+        ).join('') + '</div>';
+        box.querySelectorAll('[data-ac-pick]').forEach((el) => {
+          el.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            applyAutocomplete(textarea, Number(el.getAttribute('data-ac-pick')));
+          });
+        });
+        return;
+      }
+      const match = before.match(/(?:^|[\\s.,;:!?([{"']|(?<=\\.[a-z0-9]{1,5}))@([a-zA-Z0-9._-]*)$/);
       if (!match) {
         acItems = [];
         box.innerHTML = '';
@@ -2235,23 +2541,35 @@ export function buildChatWebviewHtml(): string {
       });
     }
 
-    function applyAutocomplete(textarea, idx) {
-      const picked = acItems[idx];
-      if (!picked || !textarea) return;
-      const pos = textarea.selectionStart || textarea.value.length;
-      const next = textarea.value.slice(0, acTriggerStart) + picked.mention + ' ' + textarea.value.slice(pos);
-      textarea.value = next;
-      draftText = next;
-      acItems = [];
-      const box = document.getElementById('acContainer');
-      if (box) box.innerHTML = '';
-      textarea.focus();
+    function runSlashCommand(cmd) {
+      const clean = cmd.toLowerCase().trim();
+      if (clean === '/files') { drawer = 'files'; vscode.postMessage({ type: 'refreshFiles' }); render(); return true; }
+      if (clean === '/invite') { drawer = 'invite'; render(); return true; }
+      if (clean === '/poll') { drawer = 'poll'; render(); return true; }
+      if (clean === '/schedule') { drawer = 'schedule'; render(); return true; }
+      if (clean === '/notes') { drawer = 'info'; render(); return true; }
+      if (clean === '/solo') { state.activeChannelId = 'solo'; vscode.postMessage({ type: 'selectChannel', channelId: 'solo' }); render(); return true; }
+      if (clean === '/clear') {
+        if (state.activeChannelId === 'solo') vscode.postMessage({ type: 'clearSoloChat' });
+        else showToast('Use /clear inside 🔒 Solo AI to clear private history.');
+        return true;
+      }
+      if (clean === '/help') {
+        showToast('Commands: /files /invite /poll /schedule /notes /solo /clear · Ctrl+F search');
+        return true;
+      }
+      return false;
     }
 
     function doSend() {
       const input = document.getElementById('msgInput');
       const text = input ? input.value.trim() : draftText.trim();
       if (!text && !pendingAttachments.length) return;
+      if (text.startsWith('/') && !pendingAttachments.length && runSlashCommand(text)) {
+        draftText = '';
+        if (input) { input.value = ''; input.style.height = 'auto'; }
+        return;
+      }
       const atts = pendingAttachments.slice();
       draftText = '';
       pendingAttachments = [];
@@ -2296,11 +2614,142 @@ export function buildChatWebviewHtml(): string {
         btn.addEventListener('click', () => {
           const ch = btn.getAttribute('data-chan');
           state.activeChannelId = ch;
+          delete unreadByChannel[ch];
           drawer = null;
           vscode.postMessage({ type: 'selectChannel', channelId: ch });
           render();
         });
       });
+
+      const btnToggleSearch = document.getElementById('btnToggleSearch');
+      if (btnToggleSearch) {
+        btnToggleSearch.addEventListener('click', () => {
+          searchOpen = !searchOpen;
+          if (!searchOpen) searchQuery = '';
+          render();
+          if (searchOpen) {
+            const inp = document.getElementById('chatSearchInput');
+            if (inp) inp.focus();
+          }
+        });
+      }
+      const btnCloseSearch = document.getElementById('btnCloseSearch');
+      if (btnCloseSearch) {
+        btnCloseSearch.addEventListener('click', () => { searchOpen = false; searchQuery = ''; render(); });
+      }
+      const chatSearchInput = document.getElementById('chatSearchInput');
+      if (chatSearchInput) {
+        chatSearchInput.addEventListener('input', () => {
+          searchQuery = chatSearchInput.value;
+          render();
+          const re = document.getElementById('chatSearchInput');
+          if (re) { re.focus(); re.setSelectionRange(searchQuery.length, searchQuery.length); }
+        });
+      }
+
+      const btnClearSolo = document.getElementById('btnClearSolo');
+      if (btnClearSolo) btnClearSolo.addEventListener('click', () => vscode.postMessage({ type: 'clearSoloChat' }));
+
+      const doCreateFolder = document.getElementById('doCreateFolder');
+      if (doCreateFolder) doCreateFolder.addEventListener('click', () => vscode.postMessage({ type: 'createProjectFolder' }));
+
+      document.querySelectorAll('[data-del-file]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          vscode.postMessage({
+            type: 'deleteProjectFile',
+            path: btn.getAttribute('data-del-file'),
+            peerUserId: btn.getAttribute('data-del-peer') || '',
+          });
+        });
+      });
+
+      const doSaveRoomNotes = document.getElementById('doSaveRoomNotes');
+      if (doSaveRoomNotes) {
+        doSaveRoomNotes.addEventListener('click', () => {
+          const val = ((document.getElementById('roomNotesInput') || {}).value || '');
+          vscode.postMessage({ type: 'updateRoomSettings', notes: val });
+        });
+      }
+
+      document.querySelectorAll('[data-edit-msg]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cur = decodeURIComponent(escape(atob(btn.getAttribute('data-edit-cur') || '')));
+          vscode.postMessage({ type: 'editMessage', messageId: btn.getAttribute('data-edit-msg'), currentContent: cur });
+        });
+      });
+
+      document.querySelectorAll('[data-del-msg]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'deleteMessage', messageId: btn.getAttribute('data-del-msg') });
+        });
+      });
+
+      document.querySelectorAll('[data-stop-stream]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'stopAiStream', streamId: btn.getAttribute('data-stop-stream') });
+        });
+      });
+
+      document.querySelectorAll('[data-retry-prompt]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const txt = decodeURIComponent(escape(atob(btn.getAttribute('data-retry-prompt') || '')));
+          if (txt) {
+            vscode.postMessage({ type: 'retryPrompt', channelId: state.activeChannelId || 'general', content: txt });
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-open-uri]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'openFileUri', uri: btn.getAttribute('data-open-uri') });
+        });
+      });
+
+      document.querySelectorAll('[data-open-ext]').forEach((a) => {
+        a.addEventListener('click', (e) => {
+          e.preventDefault();
+          vscode.postMessage({ type: 'openExternalUrl', url: a.getAttribute('data-open-ext') });
+        });
+      });
+
+      document.querySelectorAll('[data-save-code]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const txt = decodeURIComponent(escape(atob(btn.getAttribute('data-save-code') || '')));
+          vscode.postMessage({ type: 'saveCodeBlockToFile', text: txt, lang: btn.getAttribute('data-save-lang') || '' });
+        });
+      });
+
+      const streamEl = document.getElementById('stream');
+      if (streamEl) {
+        streamEl.addEventListener('scroll', () => {
+          const dist = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+          const want = dist > 140;
+          if (want !== showJumpBtn) {
+            showJumpBtn = want;
+            const existing = document.getElementById('btnJumpLatest');
+            if (want && !existing) {
+              const b = document.createElement('button');
+              b.id = 'btnJumpLatest';
+              b.className = 'jump-btn';
+              b.textContent = '↓ Latest';
+              b.addEventListener('click', () => { streamEl.scrollTop = streamEl.scrollHeight; showJumpBtn = false; b.remove(); });
+              const rootEl = document.getElementById('root');
+              if (rootEl) rootEl.appendChild(b);
+            } else if (!want && existing) {
+              existing.remove();
+            }
+          }
+        });
+      }
+      const btnJumpLatest = document.getElementById('btnJumpLatest');
+      if (btnJumpLatest && streamEl) {
+        btnJumpLatest.addEventListener('click', () => {
+          streamEl.scrollTop = streamEl.scrollHeight;
+          showJumpBtn = false;
+          btnJumpLatest.remove();
+        });
+      }
 
       const doCreateRoom = document.getElementById('doCreateRoom');
       if (doCreateRoom) {
@@ -2884,6 +3333,26 @@ export function buildChatWebviewHtml(): string {
           typingPeers = {};
           selectedFilePeerId = '';
           peerManifests = {};
+          unreadByChannel = {};
+          seenMsgIds = new Set();
+          initializedSeenRoom = '';
+          showJumpBtn = false;
+        }
+        // Track unread counts for inactive channels when new messages arrive
+        const incomingMsgs = (state.bundle && state.bundle.messages) || [];
+        if (initializedSeenRoom !== state.activeRoomKey) {
+          seenMsgIds = new Set(incomingMsgs.map((m) => m.id));
+          initializedSeenRoom = state.activeRoomKey;
+        } else {
+          for (const m of incomingMsgs) {
+            if (!seenMsgIds.has(m.id)) {
+              seenMsgIds.add(m.id);
+              const ch = m.channelId || 'general';
+              if (ch !== state.activeChannelId && m.senderType !== 'system') {
+                unreadByChannel[ch] = (unreadByChannel[ch] || 0) + 1;
+              }
+            }
+          }
         }
         render();
       } else if (msg.type === 'peerFilesLoaded') {
@@ -3004,6 +3473,20 @@ export function buildChatWebviewHtml(): string {
         activeTarget = null;
       }, true);
     })();
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        searchOpen = true;
+        render();
+        const inp = document.getElementById('chatSearchInput');
+        if (inp) inp.focus();
+      } else if (e.key === 'Escape' && searchOpen) {
+        searchOpen = false;
+        searchQuery = '';
+        render();
+      }
+    });
 
     vscode.postMessage({ type: 'ready' });
   </script>

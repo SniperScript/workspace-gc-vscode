@@ -82,6 +82,25 @@ export const ROOM_TOOL_SPECS = [
     },
   },
   {
+    name: 'patch_file',
+    description:
+      'Surgical search-and-replace inside an existing file in the bound project folder. Always read_file first so old_text matches verbatim.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative file path' },
+        old_text: { type: 'string', description: 'Exact existing text to replace' },
+        new_text: { type: 'string', description: 'Replacement text' },
+        target_users: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+        },
+      },
+      required: ['path', 'old_text', 'new_text'],
+    },
+  },
+  {
     name: 'delete_file',
     description: 'Delete a file or directory inside the bound project folder (requires target approval).',
     parameters: {
@@ -700,6 +719,179 @@ function summarizeCompletedActions(messages: ChatMessage[]): string[] {
   return done.slice(-15);
 }
 
+const DEFAULT_ALLOWED_TOOL_NAMES = new Set(ROOM_TOOL_SPECS.map((t) => t.name));
+
+/**
+ * Turns verbose API JSON error payloads into a clean 1-line human-readable error string.
+ */
+export function formatApiError(provider: string, status: number, rawBody: string): string {
+  const trimmed = String(rawBody || '').trim();
+  let msg = '';
+  let statusCode = '';
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: string; status?: string; code?: number };
+      message?: string;
+      detail?: string;
+    };
+    if (parsed.error && typeof parsed.error === 'object') {
+      msg = String(parsed.error.message || '').trim();
+      statusCode = String(parsed.error.status || '').trim();
+    } else if (typeof parsed.message === 'string') {
+      msg = parsed.message.trim();
+    } else if (typeof parsed.detail === 'string') {
+      msg = parsed.detail.trim();
+    }
+  } catch {
+    msg = trimmed.replace(/\s+/g, ' ').slice(0, 220);
+  }
+  const cleanMsg = (msg || 'Unexpected error').replace(/\s+/g, ' ').slice(0, 220);
+  const tag = statusCode ? ` ${statusCode}` : '';
+  return `${provider} error (${status}${tag}): ${cleanMsg}`;
+}
+
+export interface EmbeddedToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+function coerceToolCallObject(
+  raw: unknown,
+  allowedNames: Set<string>,
+  idx: number,
+): EmbeddedToolCall | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const fnObj = obj.function && typeof obj.function === 'object' ? (obj.function as Record<string, unknown>) : obj;
+  const name = typeof fnObj.name === 'string' ? fnObj.name.trim() : '';
+  if (!name || !allowedNames.has(name)) return null;
+  const rawArgs = fnObj.arguments ?? fnObj.args ?? fnObj.parameters ?? {};
+  let args: Record<string, unknown> = {};
+  if (typeof rawArgs === 'string') {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        args = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    args = rawArgs as Record<string, unknown>;
+  }
+  return {
+    id: `emb_${Date.now()}_${idx}`,
+    name,
+    arguments: args,
+  };
+}
+
+function parseJsonToolCandidate(
+  jsonText: string,
+  allowedNames: Set<string>,
+  startIdx: number,
+): EmbeddedToolCall[] {
+  const clean = jsonText.trim();
+  if (!clean) return [];
+  try {
+    const parsed = JSON.parse(clean);
+    if (Array.isArray(parsed)) {
+      const out: EmbeddedToolCall[] = [];
+      for (const item of parsed) {
+        const coerced = coerceToolCallObject(item, allowedNames, startIdx + out.length);
+        if (coerced) out.push(coerced);
+      }
+      return out;
+    }
+    const single = coerceToolCallObject(parsed, allowedNames, startIdx);
+    return single ? [single] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Recovers tool calls emitted as plain text by local GGUF models (e.g. Qwen2.5-Coder)
+ * inside `<tool_call>...</tool_call>`, fenced ```` ```json ... ``` ```` blocks, or bare JSON objects.
+ */
+export function extractEmbeddedToolCalls(
+  text: string,
+  allowedNames: Set<string> = DEFAULT_ALLOWED_TOOL_NAMES,
+): { calls: EmbeddedToolCall[]; cleanedText: string } {
+  const calls: EmbeddedToolCall[] = [];
+  let cleaned = String(text || '');
+
+  // 1. <tool_call>...</tool_call> blocks
+  cleaned = cleaned.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi, (full, inner: string) => {
+    const found = parseJsonToolCandidate(inner, allowedNames, calls.length);
+    if (found.length > 0) {
+      calls.push(...found);
+      return '';
+    }
+    return full;
+  });
+
+  // 2. Fenced ```json ... ``` or ``` ... ``` blocks containing valid tool JSON
+  if (calls.length === 0) {
+    cleaned = cleaned.replace(/```(?:json)?\s*\n([\s\S]*?)\n?```/gi, (full, inner: string) => {
+      const found = parseJsonToolCandidate(inner, allowedNames, calls.length);
+      if (found.length > 0) {
+        calls.push(...found);
+        return '';
+      }
+      return full;
+    });
+  }
+
+  // 3. Balanced bare JSON objects containing `"name": "<allowedTool>"`
+  if (calls.length === 0) {
+    const ranges: Array<[number, number]> = [];
+    let i = 0;
+    while (i < cleaned.length) {
+      const open = cleaned.indexOf('{', i);
+      if (open < 0) break;
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      let end = -1;
+      for (let j = open; j < cleaned.length; j += 1) {
+        const ch = cleaned[j];
+        if (esc) { esc = false; continue; }
+        if (inStr) {
+          if (ch === '\\') esc = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') inStr = true;
+        else if (ch === '{') depth += 1;
+        else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) { end = j; break; }
+        }
+      }
+      if (end < 0) break;
+      const slice = cleaned.slice(open, end + 1);
+      if (/"name"\s*:/.test(slice)) {
+        const found = parseJsonToolCandidate(slice, allowedNames, calls.length);
+        if (found.length > 0) {
+          calls.push(...found);
+          ranges.push([open, end + 1]);
+        }
+      }
+      i = end + 1;
+    }
+    if (ranges.length > 0) {
+      for (let r = ranges.length - 1; r >= 0; r -= 1) {
+        const [s, e] = ranges[r];
+        cleaned = `${cleaned.slice(0, s)}${cleaned.slice(e)}`;
+      }
+    }
+  }
+
+  return { calls, cleanedText: cleaned.trim() };
+}
+
 function buildSystemPrompt(
   roomName: string,
   folderPath: string,
@@ -728,7 +920,10 @@ function buildSystemPrompt(
     'Rules:',
     '1. Never prefix your response with "[Model Name]:".',
     '2. Read real files via tools before making claims about the project.',
-    '3. Keep responses concise, technical, and clear.',
+    '3. When asked to create, edit, patch, read, list, search, move, delete files, or run commands in the project folder, ALWAYS invoke the matching tool (`write_file`, `patch_file`, `read_file`, `list_files`, `delete_file`, `create_directory`, `move_file`, `run_command`).',
+    '4. NEVER claim you created, edited, saved, or deleted a file unless you ACTUALLY invoked a tool in this turn and received `ok: true`. Printing code in a markdown block does NOT save it to disk.',
+    '5. Always use the exact filename and path requested by the user.',
+    '6. Keep responses concise, technical, and clear.',
     folderCtx,
     notes ? `Shared Room Notes:\n${notes}` : '',
     completedSection,
@@ -757,15 +952,22 @@ function buildTurns(
       relevant = relevant.slice(0, trigIdx + 1);
     }
   }
+  // Keep recent context lean (max 28 messages) so local 7B models stay fast and never mimic stale filenames
+  if (relevant.length > 28) {
+    relevant = relevant.slice(-28);
+  }
   const turns: ConversationTurn[] = relevant.map((m, idx) => {
     const isLast = idx === relevant.length - 1;
+    const isOlder = idx < relevant.length - 6;
+    const capText = (t: string) =>
+      isOlder && t.length > 2400 ? `${t.slice(0, 2400)}\n... [truncated]` : t;
     if (m.senderType === 'ai') {
-      return { role: 'assistant' as const, text: m.content };
+      return { role: 'assistant' as const, text: capText(m.content) };
     }
     const prefix = !catchUpMode && isLast ? '[LATEST MESSAGE DIRECTED TO YOU] ' : '';
     return {
       role: 'user' as const,
-      text: `${prefix}${m.senderName}: ${m.content}`,
+      text: `${prefix}${m.senderName}: ${capText(m.content)}`,
       attachments: m.attachments,
     };
   });
@@ -815,8 +1017,9 @@ export async function runRoomAi(params: {
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   onStreamDelta?: (delta: string, fullText: string) => void;
   vsCodeLm?: VsCodeLmBridge;
+  signal?: AbortSignal;
 }): Promise<AiRunResult> {
-  const { model, messages, secrets, cfg, catchUpMode, triggerMessageId, allowAutoTools, invokeTool, onStatus, onStreamDelta } = params;
+  const { model, messages, secrets, cfg, catchUpMode, triggerMessageId, allowAutoTools, invokeTool, onStatus, onStreamDelta, signal } = params;
   const thoughts: string[] = [];
   const hasFolder = Boolean(params.folderPath);
   const systemPrompt = buildSystemPrompt(
@@ -900,6 +1103,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -949,6 +1153,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -964,6 +1169,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -978,6 +1184,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -994,6 +1201,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -1009,6 +1217,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -1024,6 +1233,7 @@ export async function runRoomAi(params: {
       thoughts,
       onStatus,
       onStreamDelta,
+      signal,
     });
   }
 
@@ -1055,6 +1265,8 @@ export async function runGeminiLoop(opts: {
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   onStreamDelta?: (delta: string, fullText: string) => void;
   baseUrlOverride?: string;
+  signal?: AbortSignal;
+  retryDelayMs?: number;
 }): Promise<AiRunResult> {
   const apiKey = opts.secrets.geminiApiKey;
   const oauthToken = opts.secrets.googleAccessToken || (!apiKey ? tryReadGcloudAccessToken() : '');
@@ -1218,53 +1430,70 @@ export async function runGeminiLoop(opts: {
     return { parts: collectedParts, usage };
   };
 
-  let disableThinkingConfig = false;
-  for (let step = 0; step < 8; step += 1) {
-    opts.onStatus('thinking', `${activeModelId} streaming (step ${step + 1})...`);
-    const isFlashModel = /^gemini-(2\.5|3(\.\d+)?)-flash(?!-lite)/i.test(activeModelId);
-    const buildBody = (withThinkingBudget: boolean) =>
-      JSON.stringify({
-        systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-        contents,
-        generationConfig: {
-          temperature: 0.25,
-          ...(withThinkingBudget && isFlashModel ? { thinkingConfig: { thinkingBudget: 512 } } : {}),
-        },
-        ...(toolsPayload ? { tools: toolsPayload } : {}),
-      });
-
-    let bodyStr = buildBody(!disableThinkingConfig);
-    let resp = await fetch(buildUrl(activeModelId, true), {
-      method: 'POST',
-      headers,
-      body: bodyStr,
+  const disabledThinkingModels = new Set<string>();
+  const isFlashModelFor = (mId: string) => /^gemini-(2\.5|3(\.\d+)?)-flash(?!-lite)/i.test(mId);
+  const buildBodyFor = (mId: string, withThinkingBudget: boolean) =>
+    JSON.stringify({
+      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.25,
+        ...(withThinkingBudget && isFlashModelFor(mId) ? { thinkingConfig: { thinkingBudget: 512 } } : {}),
+      },
+      ...(toolsPayload ? { tools: toolsPayload } : {}),
     });
 
-    // If thinkingConfig is unsupported by this endpoint/model, retry cleanly without it once
-    if (resp.status === 400 && !disableThinkingConfig && isFlashModel) {
-      const peek = await resp.clone().text().catch(() => '');
+  const sendGeminiStep = async (mId: string): Promise<Response> => {
+    const useThink = isFlashModelFor(mId) && !disabledThinkingModels.has(mId);
+    let r = await fetch(buildUrl(mId, true), {
+      method: 'POST',
+      headers,
+      body: buildBodyFor(mId, useThink),
+      signal: opts.signal,
+    });
+    if (r.status === 400 && useThink) {
+      const peek = await r.clone().text().catch(() => '');
       if (/thinkingConfig|thinkingBudget|thinking_config|thinking_budget/i.test(peek)) {
-        disableThinkingConfig = true;
-        bodyStr = buildBody(false);
-        resp = await fetch(buildUrl(activeModelId, true), {
+        disabledThinkingModels.add(mId);
+        r = await fetch(buildUrl(mId, true), {
           method: 'POST',
           headers,
-          body: bodyStr,
+          body: buildBodyFor(mId, false),
+          signal: opts.signal,
         });
       }
     }
+    return r;
+  };
 
-    // Auto-heal 429 (Quota), 404 (Deprecated/Missing), or 503 (Busy) using fast working Flash fallbacks!
-    while ((resp.status === 429 || resp.status === 404 || resp.status === 503) && fallbacksUsed < 2) {
+  const retryDelay = opts.retryDelayMs ?? 750;
+  for (let step = 0; step < 8; step += 1) {
+    opts.onStatus('thinking', `${activeModelId} streaming (step ${step + 1})...`);
+    let resp = await sendGeminiStep(activeModelId);
+
+    // First retry the same model once after a brief backoff on transient 500/502/503/504 spikes
+    if (resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 504) {
+      opts.thoughts.push(`${activeModelId} returned HTTP ${resp.status}, retrying once...`);
+      await new Promise((r) => setTimeout(r, retryDelay));
+      resp = await sendGeminiStep(activeModelId);
+    }
+
+    // Auto-heal 429 (Quota), 404 (Deprecated/Missing), or 500/502/503/504 (Busy) across stable Flash fallbacks
+    while (
+      (resp.status === 429 || resp.status === 404 || resp.status === 500 || resp.status === 502 || resp.status === 503 || resp.status === 504) &&
+      fallbacksUsed < 4
+    ) {
       const prevStatus = resp.status;
       const prevModel = activeModelId;
       fallbacksUsed += 1;
       const live = opts.baseUrlOverride ? [] : await fetchLiveGeminiModels(opts.secrets);
       const candidates = [
         ...live.filter((m) => /flash/i.test(m) && !/preview|exp/i.test(m)),
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
         'gemini-3.8-flash',
         'gemini-3.6-flash',
-        'gemini-2.5-flash',
         ...live,
       ];
       const fallback = candidates.find((m) => !triedModels.has(m));
@@ -1273,16 +1502,12 @@ export async function runGeminiLoop(opts: {
       activeModelId = fallback;
       opts.thoughts.push(`Auto-switched ${prevModel} (HTTP ${prevStatus}) -> ${fallback}`);
       opts.onStatus('thinking', `Switched to ${fallback} (HTTP ${prevStatus} fallback)...`);
-      resp = await fetch(buildUrl(activeModelId, true), {
-        method: 'POST',
-        headers,
-        body: bodyStr,
-      });
+      resp = await sendGeminiStep(activeModelId);
     }
 
     if (!resp.ok) {
       const errText = await resp.text();
-      throw new Error(`Gemini error (${resp.status}): ${errText.slice(0, 260)}`);
+      throw new Error(formatApiError('Gemini', resp.status, errText));
     }
 
     const parsed = await parseGeminiResponse(resp);
@@ -1373,6 +1598,7 @@ async function runOllamaLoop(opts: {
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   onStreamDelta?: (delta: string, fullText: string) => void;
+  signal?: AbortSignal;
 }): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/api/chat`;
   const messages: Array<Record<string, unknown>> = [
@@ -1391,9 +1617,10 @@ async function runOllamaLoop(opts: {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: opts.modelId, messages, stream: false, ...(tools ? { tools } : {}) }),
+      signal: opts.signal,
     });
     if (!resp.ok) {
-      throw new Error(`Ollama error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
+      throw new Error(formatApiError('Ollama', resp.status, await resp.text()));
     }
     const data = (await resp.json()) as {
       prompt_eval_count?: number;
@@ -1466,6 +1693,7 @@ export async function runOpenAiCompatLoop(opts: {
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   onStreamDelta?: (delta: string, fullText: string) => void;
+  signal?: AbortSignal;
 }): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
   // Local text/code llama-server models (e.g. Qwen2.5-Coder without mmproj) throw HTTP 500 if image_url is sent!
@@ -1500,6 +1728,9 @@ export async function runOpenAiCompatLoop(opts: {
   let promptTokens = 0;
   let completionTokens = 0;
   let totalTokens = 0;
+  let totalToolsExecuted = 0;
+  let nudgedHallucination = false;
+  const lastUserTurnText = [...opts.history].reverse().find((h) => h.role === 'user')?.text || '';
 
   for (let step = 0; step < 8; step += 1) {
     opts.onStatus('thinking', `${opts.modelId} streaming (step ${step + 1})...`);
@@ -1517,6 +1748,7 @@ export async function runOpenAiCompatLoop(opts: {
         ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
         ...(tools ? { tools, tool_choice: 'auto' } : {}),
       }),
+      signal: opts.signal,
     });
     if (!resp.ok) {
       const errTxt = await resp.text();
@@ -1537,12 +1769,13 @@ export async function runOpenAiCompatLoop(opts: {
             ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
             ...(tools ? { tools, tool_choice: 'auto' } : {}),
           }),
+          signal: opts.signal,
         });
         if (!resp.ok) {
-          throw new Error(`Model server error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
+          throw new Error(formatApiError('Model server', resp.status, await resp.text()));
         }
       } else {
-        throw new Error(`Model server error (${resp.status}): ${errTxt.slice(0, 240)}`);
+        throw new Error(formatApiError('Model server', resp.status, errTxt));
       }
     }
 
@@ -1585,7 +1818,15 @@ export async function runOpenAiCompatLoop(opts: {
           const delta = chunk.choices?.[0]?.delta;
           if (delta?.content) {
             msgContent += delta.content;
-            opts.onStreamDelta?.(delta.content, msgContent);
+            const trimmedStart = msgContent.trimStart();
+            const looksLikeToolJson =
+              trimmedStart.startsWith('<tool_call') ||
+              (/^```(?:json)?\s*\n?\s*\{/.test(trimmedStart) && /"name"/.test(trimmedStart));
+            if (looksLikeToolJson) {
+              opts.onStreamDelta?.('', '⚙ Preparing tool call...');
+            } else {
+              opts.onStreamDelta?.(delta.content, msgContent);
+            }
           }
           if (Array.isArray(delta?.tool_calls)) {
             for (const tc of delta.tool_calls) {
@@ -1643,7 +1884,13 @@ export async function runOpenAiCompatLoop(opts: {
       }
       const msg = data.choices?.[0]?.message || { role: 'assistant', content: '' };
       msgContent = msg.content || '';
-      if (msgContent) opts.onStreamDelta?.(msgContent, msgContent);
+      if (msgContent) {
+        const trimmedStart = msgContent.trimStart();
+        const looksLikeToolJson =
+          trimmedStart.startsWith('<tool_call') ||
+          (/^```(?:json)?\s*\n?\s*\{/.test(trimmedStart) && /"name"/.test(trimmedStart));
+        opts.onStreamDelta?.(looksLikeToolJson ? '' : msgContent, looksLikeToolJson ? '⚙ Preparing tool call...' : msgContent);
+      }
       messages.push(msg);
       for (const tc of msg.tool_calls || []) {
         if (tc.function?.name) {
@@ -1655,14 +1902,52 @@ export async function runOpenAiCompatLoop(opts: {
       }
     }
 
+    // Recover tool calls emitted as plain text (<tool_call> or ```json {"name": ...} ```) by local GGUF models!
+    if (calls.length === 0 && opts.hasFolder && msgContent) {
+      const embedded = extractEmbeddedToolCalls(msgContent);
+      if (embedded.calls.length > 0) {
+        for (const ec of embedded.calls) {
+          calls.push({
+            id: ec.id,
+            function: { name: ec.name, arguments: JSON.stringify(ec.arguments) },
+          });
+        }
+        // Replace the trailing assistant message so `tool_calls` + `tool_call_id` pair properly in llama-server Jinja!
+        messages.pop();
+        messages.push({
+          role: 'assistant',
+          content: embedded.cleanedText || null,
+          tool_calls: calls.map((c) => ({ id: c.id, type: 'function', function: c.function })),
+        });
+      }
+    }
+
     if (calls.length === 0) {
+      // Anti-hallucination guardrail: if a model claims it created/edited a file without invoking ANY tool, force a real retry!
+      if (opts.hasFolder && totalToolsExecuted === 0 && !nudgedHallucination) {
+        const userAskedFileAction = /\b(create|make|write|add|edit|update|modify|patch|delete|remove|rename|move|save)\b/i.test(lastUserTurnText);
+        const modelClaimedDone =
+          /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|updated|modified|deleted|removed|made|patched)\b/i.test(msgContent) ||
+          /\bcreated\s+(a\s+)?(new\s+)?[^\n]*file/i.test(msgContent);
+        if (userAskedFileAction && modelClaimedDone) {
+          nudgedHallucination = true;
+          opts.thoughts.push('Verification guardrail caught unexecuted file claim — nudging real tool call');
+          messages.push({
+            role: 'user',
+            content:
+              'SYSTEM VERIFICATION FAILED: You did NOT invoke any file tool (write_file/patch_file/create_directory/delete_file), so NOTHING was changed on disk. Call the exact tool now inside <tool_call>{"name":"write_file","arguments":{"path":"<exact_filename>","content":"..."}}</tool_call> — do not just print a code block.',
+          });
+          continue;
+        }
+      }
+      const cleanFinal = msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim();
       return {
-        content: msgContent.trim() || 'Done.',
+        content: cleanFinal || 'Done.',
         thoughts: opts.thoughts.join('\n'),
         usage: {
           promptTokens: promptTokens || estimateTokens(opts.systemPrompt),
-          completionTokens: completionTokens || estimateTokens(msgContent),
-          totalTokens: totalTokens || estimateTokens(opts.systemPrompt) + estimateTokens(msgContent),
+          completionTokens: completionTokens || estimateTokens(cleanFinal),
+          totalTokens: totalTokens || estimateTokens(opts.systemPrompt) + estimateTokens(cleanFinal),
           model: opts.modelId,
         },
       };
@@ -1676,6 +1961,7 @@ export async function runOpenAiCompatLoop(opts: {
       } catch {
         args = {};
       }
+      totalToolsExecuted += 1;
       opts.thoughts.push(`${name}`);
       const res = await opts.invokeTool(name, args);
       messages.push({

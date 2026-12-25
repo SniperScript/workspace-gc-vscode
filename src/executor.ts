@@ -66,6 +66,15 @@ export function buildToolPreview(
     const oldContent = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
     return createTwoFilesPatch(`a/${rel}`, `b/${rel}`, oldContent, content, '', '');
   }
+  if (toolName === 'patch_file') {
+    const rel = String(toolArgs.path || '');
+    const oldText = String(toolArgs.old_text || '');
+    const newText = String(toolArgs.new_text || '');
+    const target = resolveJailedPath(root, rel);
+    const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : '';
+    const updated = oldText && existing.includes(oldText) ? existing.replace(oldText, () => newText) : existing;
+    return createTwoFilesPatch(`a/${rel}`, `b/${rel}`, existing, updated, '', '');
+  }
   if (toolName === 'delete_file') {
     const rel = String(toolArgs.path || '');
     const target = resolveJailedPath(root, rel);
@@ -201,6 +210,35 @@ export function executeRoomTool(
         filePath: rel,
         oldContent,
         newContent: content,
+        activeBranch,
+      };
+    }
+
+    if (toolName === 'patch_file') {
+      const rel = String(toolArgs.path || '').trim();
+      const oldText = String(toolArgs.old_text ?? '');
+      const newText = String(toolArgs.new_text ?? '');
+      if (!rel) return { ok: false, output: 'Missing file path.', activeBranch };
+      if (!oldText) return { ok: false, output: 'Missing non-empty old_text to replace.', activeBranch };
+      const target = resolveJailedPath(cwd, rel);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return { ok: false, output: `File not found: ${rel}`, activeBranch };
+      }
+      const oldContent = fs.readFileSync(target, 'utf8');
+      const idx = oldContent.indexOf(oldText);
+      if (idx < 0) {
+        return { ok: false, output: `old_text not found in ${rel}. Read the file first and match exact text.`, activeBranch };
+      }
+      const newContent = oldContent.slice(0, idx) + newText + oldContent.slice(idx + oldText.length);
+      fs.writeFileSync(target, newContent, 'utf8');
+      const diff = createTwoFilesPatch(`a/${rel}`, `b/${rel}`, oldContent, newContent, '', '');
+      return {
+        ok: true,
+        output: `Patched ${rel} (${oldText.length} -> ${newText.length} bytes).`,
+        diff,
+        filePath: rel,
+        oldContent,
+        newContent,
         activeBranch,
       };
     }
