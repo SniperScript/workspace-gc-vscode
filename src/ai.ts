@@ -156,6 +156,42 @@ export const ROOM_TOOL_SPECS = [
     description: 'Inspect uncommitted git diff in the bound project folder.',
     parameters: { type: 'object', properties: {} },
   },
+  {
+    name: 'peer_list_files',
+    description: 'List files inside an online teammate’s shared PC folder (specify peer_name, e.g. "sahaa").',
+    parameters: {
+      type: 'object',
+      properties: {
+        peer_name: { type: 'string', description: 'Teammate display name or userId sharing a folder' },
+      },
+      required: ['peer_name'],
+    },
+  },
+  {
+    name: 'peer_read_file',
+    description: 'Read a file directly from an online teammate’s shared PC folder.',
+    parameters: {
+      type: 'object',
+      properties: {
+        peer_name: { type: 'string', description: 'Teammate display name or userId' },
+        path: { type: 'string', description: 'Relative file path inside their shared folder' },
+      },
+      required: ['peer_name', 'path'],
+    },
+  },
+  {
+    name: 'peer_write_file',
+    description: 'Write or create a file directly inside an online teammate’s writable shared PC folder.',
+    parameters: {
+      type: 'object',
+      properties: {
+        peer_name: { type: 'string', description: 'Teammate display name or userId' },
+        path: { type: 'string', description: 'Relative file path inside their shared folder' },
+        content: { type: 'string', description: 'Complete file contents' },
+      },
+      required: ['peer_name', 'path', 'content'],
+    },
+  },
 ];
 
 export function findCliBinary(name: string): string | null {
@@ -714,7 +750,9 @@ function buildTurns(
 ): ConversationTurn[] {
   let relevant = messages.filter((m) => m.senderType !== 'system');
   if (triggerMessageId) {
-    const trigIdx = relevant.findIndex((m) => m.id === triggerMessageId);
+    const trigIdx = relevant.findIndex(
+      (m) => m.id === triggerMessageId || (m.clientMsgId && m.clientMsgId === triggerMessageId),
+    );
     if (trigIdx >= 0) {
       relevant = relevant.slice(0, trigIdx + 1);
     }
@@ -772,12 +810,13 @@ export async function runRoomAi(params: {
   cfg: AiRuntimeConfig;
   catchUpMode: boolean;
   triggerMessageId?: string;
+  allowAutoTools?: boolean;
   invokeTool: ToolInvoker;
   onStatus: (state: RoomStatus['state'], detail: string) => void;
   onStreamDelta?: (delta: string, fullText: string) => void;
   vsCodeLm?: VsCodeLmBridge;
 }): Promise<AiRunResult> {
-  const { model, messages, secrets, cfg, catchUpMode, triggerMessageId, invokeTool, onStatus, onStreamDelta } = params;
+  const { model, messages, secrets, cfg, catchUpMode, triggerMessageId, allowAutoTools, invokeTool, onStatus, onStreamDelta } = params;
   const thoughts: string[] = [];
   const hasFolder = Boolean(params.folderPath);
   const systemPrompt = buildSystemPrompt(
@@ -828,6 +867,7 @@ export async function runRoomAi(params: {
       modelSlug: model.model,
       cwd: params.folderPath || undefined,
       prompt: promptText,
+      skipPermissions: Boolean(allowAutoTools),
       onDelta: onStreamDelta,
     });
     return {
@@ -884,6 +924,7 @@ export async function runRoomAi(params: {
             modelSlug: model.model && !model.model.includes('/') ? model.model : undefined,
             cwd: params.folderPath || undefined,
             prompt: promptText,
+            skipPermissions: Boolean(allowAutoTools),
             onDelta: onStreamDelta,
           });
           return { content: res.content, thoughts: res.thoughts, usage: res.usage };
@@ -1077,14 +1118,22 @@ export async function runGeminiLoop(opts: {
   const triedModels = new Set<string>([activeModelId]);
   let fallbacksUsed = 0;
 
+  type GeminiRawPart = Record<string, unknown> & {
+    text?: string;
+    thought?: boolean;
+    thoughtSignature?: string;
+    thought_signature?: string;
+    functionCall?: { name: string; args: Record<string, unknown> };
+  };
+
   const parseGeminiResponse = async (
     resp: Response,
   ): Promise<{
-    parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }>;
+    parts: GeminiRawPart[];
     usage?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; totalTokenCount?: number };
   }> => {
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-    const collectedParts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }> = [];
+    const collectedParts: GeminiRawPart[] = [];
     let usage: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; totalTokenCount?: number } | undefined;
 
     if (!contentType.includes('text/event-stream') || !resp.body) {
@@ -1098,12 +1147,12 @@ export async function runGeminiLoop(opts: {
         candidates?: Array<{
           content?: {
             role: string;
-            parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }>;
+            parts: GeminiRawPart[];
           };
         }>;
       };
       const parts = data.candidates?.[0]?.content?.parts || [];
-      const text = parts.map((p) => p.text || '').join('');
+      const text = parts.filter((p) => !p.thought).map((p) => p.text || '').join('');
       if (text) opts.onStreamDelta?.(text, text);
       return { parts, usage: data.usageMetadata };
     }
@@ -1128,19 +1177,24 @@ export async function runGeminiLoop(opts: {
           };
           candidates?: Array<{
             content?: {
-              parts?: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }>;
+              parts?: GeminiRawPart[];
             };
           }>;
         };
         if (chunk.usageMetadata) usage = chunk.usageMetadata;
         const parts = chunk.candidates?.[0]?.content?.parts || [];
         for (const p of parts) {
-          if (typeof p.text === 'string' && p.text) {
-            streamedText += p.text;
-            collectedParts.push({ text: p.text });
-            opts.onStreamDelta?.(p.text, streamedText);
-          } else if (p.functionCall) {
-            collectedParts.push({ functionCall: p.functionCall });
+          if (p.functionCall) {
+            // Preserve the FULL raw part object verbatim (including thoughtSignature / thought_signature)!
+            collectedParts.push({ ...p });
+          } else if (typeof p.text === 'string' && p.text) {
+            if (!p.thought) {
+              streamedText += p.text;
+              opts.onStreamDelta?.(p.text, streamedText);
+            }
+            collectedParts.push({ ...p });
+          } else if (p.thoughtSignature || p.thought_signature) {
+            collectedParts.push({ ...p });
           }
         }
       } catch {
@@ -1164,20 +1218,41 @@ export async function runGeminiLoop(opts: {
     return { parts: collectedParts, usage };
   };
 
+  let disableThinkingConfig = false;
   for (let step = 0; step < 8; step += 1) {
     opts.onStatus('thinking', `${activeModelId} streaming (step ${step + 1})...`);
-    const bodyStr = JSON.stringify({
-      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-      contents,
-      generationConfig: { temperature: 0.25 },
-      ...(toolsPayload ? { tools: toolsPayload } : {}),
-    });
+    const isFlashModel = /^gemini-(2\.5|3(\.\d+)?)-flash(?!-lite)/i.test(activeModelId);
+    const buildBody = (withThinkingBudget: boolean) =>
+      JSON.stringify({
+        systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+        contents,
+        generationConfig: {
+          temperature: 0.25,
+          ...(withThinkingBudget && isFlashModel ? { thinkingConfig: { thinkingBudget: 512 } } : {}),
+        },
+        ...(toolsPayload ? { tools: toolsPayload } : {}),
+      });
 
+    let bodyStr = buildBody(!disableThinkingConfig);
     let resp = await fetch(buildUrl(activeModelId, true), {
       method: 'POST',
       headers,
       body: bodyStr,
     });
+
+    // If thinkingConfig is unsupported by this endpoint/model, retry cleanly without it once
+    if (resp.status === 400 && !disableThinkingConfig && isFlashModel) {
+      const peek = await resp.clone().text().catch(() => '');
+      if (/thinkingConfig|thinkingBudget|thinking_config|thinking_budget/i.test(peek)) {
+        disableThinkingConfig = true;
+        bodyStr = buildBody(false);
+        resp = await fetch(buildUrl(activeModelId, true), {
+          method: 'POST',
+          headers,
+          body: bodyStr,
+        });
+      }
+    }
 
     // Auto-heal 429 (Quota), 404 (Deprecated/Missing), or 503 (Busy) using fast working Flash fallbacks!
     while ((resp.status === 429 || resp.status === 404 || resp.status === 503) && fallbacksUsed < 2) {
@@ -1230,12 +1305,32 @@ export async function runGeminiLoop(opts: {
       };
     }
 
-    // Consolidate text parts before pushing back into conversation turns
+    // Preserve FULL raw functionCall parts (including thoughtSignature / thought_signature) for Gemini 3.x!
     const fnCalls = parsed.parts.filter((p) => p.functionCall);
-    const fullText = parsed.parts.map((p) => p.text || '').join('');
+    const fullText = parsed.parts.filter((p) => !p.thought).map((p) => p.text || '').join('');
     const modelParts: Array<Record<string, unknown>> = [];
-    if (fullText) modelParts.push({ text: fullText });
-    for (const fc of fnCalls) modelParts.push({ functionCall: fc.functionCall });
+    if (fnCalls.length === 0) {
+      if (fullText) modelParts.push({ text: fullText });
+    } else {
+      // Preserve order & every field (thoughtSignature / thought_signature) verbatim on model parts!
+      let nonThoughtText = '';
+      for (const p of parsed.parts) {
+        if (p.functionCall) {
+          if (nonThoughtText) {
+            modelParts.push({ text: nonThoughtText });
+            nonThoughtText = '';
+          }
+          modelParts.push({ ...p });
+        } else if (p.thought) {
+          modelParts.push({ ...p });
+        } else if (typeof p.text === 'string' && p.text) {
+          nonThoughtText += p.text;
+        } else if (p.thoughtSignature || p.thought_signature) {
+          modelParts.push({ ...p });
+        }
+      }
+      if (nonThoughtText) modelParts.push({ text: nonThoughtText });
+    }
     contents.push({ role: 'model', parts: modelParts });
 
     if (fnCalls.length === 0) {
@@ -1373,25 +1468,32 @@ export async function runOpenAiCompatLoop(opts: {
   onStreamDelta?: (delta: string, fullText: string) => void;
 }): Promise<AiRunResult> {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
-  const messages: Array<Record<string, unknown>> = [
+  // Local text/code llama-server models (e.g. Qwen2.5-Coder without mmproj) throw HTTP 500 if image_url is sent!
+  const isLocalHostServer = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(opts.baseUrl);
+  const buildMessages = (allowVision: boolean): Array<Record<string, unknown>> => [
     { role: 'system', content: opts.systemPrompt },
     ...opts.history.map((h) => {
       const imgs = (h.attachments || []).filter((a) => a.kind === 'image' && a.dataBase64 && a.mimeType);
       if (imgs.length > 0 && h.role === 'user') {
-        return {
-          role: 'user',
-          content: [
-            { type: 'text', text: h.text },
-            ...imgs.map((a) => ({
-              type: 'image_url',
-              image_url: { url: `data:${a.mimeType};base64,${a.dataBase64}` },
-            })),
-          ],
-        };
+        if (allowVision) {
+          return {
+            role: 'user',
+            content: [
+              { type: 'text', text: h.text },
+              ...imgs.map((a) => ({
+                type: 'image_url',
+                image_url: { url: `data:${a.mimeType};base64,${a.dataBase64}` },
+              })),
+            ],
+          };
+        }
+        const imgNote = imgs.map((a) => `[Image attached: ${a.name}]`).join(' ');
+        return { role: 'user', content: `${h.text}${h.text ? '\n' : ''}${imgNote}` };
       }
       return { role: h.role, content: h.text };
     }),
   ];
+  let messages = buildMessages(!isLocalHostServer);
   const tools = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))
     : undefined;
@@ -1401,7 +1503,7 @@ export async function runOpenAiCompatLoop(opts: {
 
   for (let step = 0; step < 8; step += 1) {
     opts.onStatus('thinking', `${opts.modelId} streaming (step ${step + 1})...`);
-    const resp = await fetch(endpoint, {
+    let resp = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1417,7 +1519,31 @@ export async function runOpenAiCompatLoop(opts: {
       }),
     });
     if (!resp.ok) {
-      throw new Error(`Model server error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
+      const errTxt = await resp.text();
+      // Auto-heal if any server rejects image_url (e.g. local GGUF without mmproj)
+      if (/image input is not supported|mmproj|vision/i.test(errTxt) && step === 0) {
+        messages = buildMessages(false);
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: opts.modelId,
+            messages,
+            temperature: 0.2,
+            stream: Boolean(opts.onStreamDelta),
+            ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
+            ...(tools ? { tools, tool_choice: 'auto' } : {}),
+          }),
+        });
+        if (!resp.ok) {
+          throw new Error(`Model server error (${resp.status}): ${(await resp.text()).slice(0, 240)}`);
+        }
+      } else {
+        throw new Error(`Model server error (${resp.status}): ${errTxt.slice(0, 240)}`);
+      }
     }
 
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();

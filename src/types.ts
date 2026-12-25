@@ -2,8 +2,18 @@ export interface UserIdentity {
   id: string;
   name: string;
   email?: string;
+  deviceId?: string;
   authProvider?: 'local' | 'google' | 'github';
   createdAt: string;
+}
+
+export interface PeerSharedFolderInfo {
+  userId: string;
+  userName: string;
+  folderName: string;
+  writable: boolean;
+  online: boolean;
+  isHost: boolean;
 }
 
 export type TunnelProviderName = 'auto' | 'serveo' | 'cloudflared' | 'localtunnel' | 'localhost.run';
@@ -280,8 +290,11 @@ export interface RoomSummary {
   branchName: string;
   allowPeerDirectEdit: boolean;
   autoApproveLocalAi: boolean;
+  baseModelId?: string;
+  baseModelAutoReply?: boolean;
   filesRevision: number;
   sharedLocalModels?: AiModelDescriptor[];
+  peerShares?: PeerSharedFolderInfo[];
   notes: string;
   messageCount: number;
   lastMessagePreview: string;
@@ -311,6 +324,9 @@ export interface JoinedRemoteRoomRecord {
   projectTag: string;
   /** Optional local VS Code folder bound by this peer for solo AI & approved cross-machine edits */
   localFolderPath?: string;
+  /** Optional explicit folder on this peer's PC shared back to the team */
+  sharedFolderPath?: string;
+  allowTeamPeerFs?: boolean;
   joinedAt: string;
 }
 

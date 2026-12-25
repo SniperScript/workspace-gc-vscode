@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import { EventEmitter } from 'events';
 import * as http from 'http';
 import * as os from 'os';
+import * as path from 'path';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   discoverModels,
@@ -32,6 +33,7 @@ import type {
   ChatMessage,
   ChatPoll,
   NameChangeRequest,
+  PeerSharedFolderInfo,
   ProjectSyncManifest,
   ProviderSecrets,
   RoomApproval,
@@ -155,6 +157,17 @@ export class CyberproofHostHub extends EventEmitter {
   private readonly pendingApprovals = new Map<
     string,
     { roomId: string; resolve: (result: { decision: 'approved' | 'denied'; output?: string }) => void }
+  >();
+  /** Online peer-shared PC folders: roomId -> userId -> { folderName, writable } */
+  private readonly peerShares = new Map<string, Map<string, { folderName: string; writable: boolean }>>();
+  /** In-flight bidirectional WebSocket RPC requests for peer directory read/write */
+  private readonly pendingPeerFs = new Map<
+    string,
+    {
+      resolve: (data: unknown) => void;
+      reject: (err: Error) => void;
+      timer: NodeJS.Timeout;
+    }
   >();
   private readonly joinLimiter = new SlidingWindowRateLimiter(80, 60_000);
   private readonly apiLimiter = new SlidingWindowRateLimiter(2400, 60_000);
@@ -411,6 +424,41 @@ export class CyberproofHostHub extends EventEmitter {
                   } catch {
                     // ignore invalid poll
                   }
+                } else if (msg.type === 'ai_stream') {
+                  const chId = typeof msg.channelId === 'string' ? msg.channelId : 'general';
+                  if (this.opts.store.canUserAccessChannel(claims.roomId, chId, claims.userId)) {
+                    this.broadcastToChannel(claims.roomId, chId, {
+                      type: 'message_stream',
+                      roomId: claims.roomId,
+                      channelId: chId,
+                      streamId: String(msg.streamId || `peer_stream_${claims.userId}`),
+                      senderName: String(msg.senderName || 'AI Assistant'),
+                      text: String(msg.text || ''),
+                      done: Boolean(msg.done),
+                    });
+                  }
+                } else if (msg.type === 'peer_share_register') {
+                  const folderName = String(msg.folderName || '').trim().slice(0, 80);
+                  const writable = msg.writable !== false;
+                  if (!this.peerShares.has(claims.roomId)) {
+                    this.peerShares.set(claims.roomId, new Map());
+                  }
+                  const map = this.peerShares.get(claims.roomId)!;
+                  if (folderName) {
+                    map.set(claims.userId, { folderName, writable });
+                  } else {
+                    map.delete(claims.userId);
+                  }
+                  this.broadcastScopedRoomSummaries(claims.roomId);
+                } else if (msg.type === 'peer_fs_res') {
+                  const reqId = String(msg.reqId || '');
+                  const waiter = this.pendingPeerFs.get(reqId);
+                  if (waiter) {
+                    clearTimeout(waiter.timer);
+                    this.pendingPeerFs.delete(reqId);
+                    if (msg.ok) waiter.resolve(msg.data);
+                    else waiter.reject(new Error(String(msg.error || 'Peer file operation failed.')));
+                  }
                 } else if (msg.type === 'ping') {
                   ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
                 }
@@ -421,6 +469,15 @@ export class CyberproofHostHub extends EventEmitter {
 
             ws.on('close', () => {
               this.sockets.delete(client);
+              const stillOnline = Array.from(this.sockets).some(
+                (s) => s.roomId === claims.roomId && s.userId === claims.userId && s.ws.readyState === WebSocket.OPEN,
+              );
+              if (!stillOnline) {
+                const map = this.peerShares.get(claims.roomId);
+                if (map && map.delete(claims.userId)) {
+                  this.broadcastScopedRoomSummaries(claims.roomId);
+                }
+              }
               this.broadcastToRoom(claims.roomId, {
                 type: 'presence',
                 roomId: claims.roomId,
@@ -514,13 +571,83 @@ export class CyberproofHostHub extends EventEmitter {
     });
   }
 
+  getRoomPeerShares(roomId: string): PeerSharedFolderInfo[] {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) return [];
+    const onlineSet = new Set(this.getOnlineUserIdsForRoom(roomId));
+    const shares: PeerSharedFolderInfo[] = [];
+    const hostUser = this.opts.store.getUser(room.hostUserId);
+    shares.push({
+      userId: room.hostUserId,
+      userName: hostUser?.name || 'Host',
+      folderName: room.folderPath ? path.basename(room.folderPath) : 'Unbound',
+      writable: Boolean(room.folderPath),
+      online: true,
+      isHost: true,
+    });
+    const map = this.peerShares.get(roomId);
+    if (map) {
+      for (const [uid, info] of map.entries()) {
+        if (uid === room.hostUserId || !room.members.includes(uid)) continue;
+        if (!onlineSet.has(uid)) continue;
+        const u = this.opts.store.getUser(uid);
+        shares.push({
+          userId: uid,
+          userName: u?.name || 'Peer',
+          folderName: info.folderName,
+          writable: info.writable,
+          online: true,
+          isHost: false,
+        });
+      }
+    }
+    return shares;
+  }
+
+  async requestPeerFs<T = unknown>(
+    roomId: string,
+    targetUserId: string,
+    op: 'list' | 'read' | 'write' | 'delete',
+    payload: Record<string, unknown> = {},
+  ): Promise<T> {
+    const sock = Array.from(this.sockets).find(
+      (s) => s.roomId === roomId && s.userId === targetUserId && s.ws.readyState === WebSocket.OPEN,
+    );
+    if (!sock) {
+      throw new Error('Teammate is offline or has not connected their shared folder.');
+    }
+    const reqId = `pfs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPeerFs.delete(reqId);
+        reject(new Error('Timed out waiting for teammate’s computer to respond (12s).'));
+      }, 12_000);
+      this.pendingPeerFs.set(reqId, {
+        resolve: (data) => resolve(data as T),
+        reject,
+        timer,
+      });
+      try {
+        sock.ws.send(JSON.stringify({ type: 'peer_fs_req', reqId, op, ...payload }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingPeerFs.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   getHostedRoomSummary(roomId: string, viewerUserId?: string): RoomSummary | null {
-    return this.opts.store.hydrateHostedRoom(
+    const summary = this.opts.store.hydrateHostedRoom(
       roomId,
       this.getShareBaseUrl(),
       this.getOnlineUserIdsForRoom(roomId),
       viewerUserId,
     );
+    if (summary) {
+      summary.peerShares = this.getRoomPeerShares(roomId);
+    }
+    return summary;
   }
 
   getHostedRoomBundle(roomId: string, viewerUserId?: string): RoomBundle | null {
@@ -963,14 +1090,22 @@ export class CyberproofHostHub extends EventEmitter {
     return models.filter((m) => m.ready && (m.provider === 'local-openai' || m.provider === 'ollama'));
   }
 
-  setAutoApproveLocalAiAsActor(roomId: string, actorUserId: string, enabled: boolean): RoomSummary {
+  updateRoomSettingsAsActor(
+    roomId: string,
+    actorUserId: string,
+    patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean },
+  ): RoomSummary {
     if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
-      throw new Error('Forbidden: Only Group Chat admins can change Local AI permissions.');
+      throw new Error('Forbidden: Only Group Chat admins can change room AI settings.');
     }
-    this.opts.store.updateHostedRoom(roomId, { autoApproveLocalAi: enabled });
+    this.opts.store.updateHostedRoom(roomId, patch);
     const summary = this.getHostedRoomSummary(roomId)!;
     this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
     return summary;
+  }
+
+  setAutoApproveLocalAiAsActor(roomId: string, actorUserId: string, enabled: boolean): RoomSummary {
+    return this.updateRoomSettingsAsActor(roomId, actorUserId, { autoApproveLocalAi: enabled });
   }
 
   async addAiToHostedRoom(
@@ -1183,14 +1318,29 @@ export class CyberproofHostHub extends EventEmitter {
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
 
     let matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
-    // If someone mentions @local / @local-coder / @coder and Host has a ready Local GPU AI, auto-match it!
-    if (!matchedAi && /(?:^|\s)@(local-coder|local|coder)(?:\b|$)/i.test(cleanText)) {
-      const hostLocals = await this.getHostSharedLocalModels().catch(() => []);
-      if (hostLocals.length > 0) {
-        matchedAi = hostLocals[0];
-        this.opts.store.addAiModelToRoom(roomId, matchedAi);
-        const summary = this.getHostedRoomSummary(roomId);
-        if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    const wantsBaseAiAlias = /(?:^|\s)@(ai|local-coder|local|coder)(?:\b|$)/i.test(cleanText);
+    const wantsBaseAutoReply =
+      !matchedAi &&
+      channelId === 'general' &&
+      Boolean(room.baseModelAutoReply) &&
+      !/(?:^|\s)@[a-zA-Z0-9._-]+/.test(cleanText);
+
+    // Match room's Base Model (`#general` base model or `@ai` / `@local-coder` alias)
+    if (!matchedAi && (wantsBaseAiAlias || wantsBaseAutoReply)) {
+      if (room.baseModelId) {
+        matchedAi = room.aiModels.find((m) => m.id === room.baseModelId) || null;
+      }
+      if (!matchedAi) {
+        const hostLocals = await this.getHostSharedLocalModels().catch(() => []);
+        if (hostLocals.length > 0) {
+          matchedAi = hostLocals[0];
+          this.opts.store.addAiModelToRoom(roomId, matchedAi);
+          if (!room.baseModelId) {
+            this.opts.store.updateHostedRoom(roomId, { baseModelId: matchedAi.id });
+          }
+          const summary = this.getHostedRoomSummary(roomId);
+          if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+        }
       }
     }
     // Per-user billing & shared Host Local AI:
@@ -1372,6 +1522,53 @@ export class CyberproofHostHub extends EventEmitter {
 
       this.setRoomStatus(roomId, 'tool_call', `${model.label} → ${toolName}`);
 
+      // Peer Shared PC Folder Tools (bidirectional Host <-> Friend read/write!)
+      if (toolName === 'peer_list_files' || toolName === 'peer_read_file' || toolName === 'peer_write_file') {
+        const rawPeer = String(toolArgs.peer_name || '').trim().toLowerCase().replace(/^@/, '');
+        const shares = this.getRoomPeerShares(roomId);
+        const matchedShare = shares.find(
+          (s) =>
+            !s.isHost &&
+            (s.userId.toLowerCase() === rawPeer || s.userName.toLowerCase() === rawPeer || s.userName.toLowerCase().includes(rawPeer)),
+        );
+        if (!matchedShare) {
+          const available = shares.filter((s) => !s.isHost).map((s) => `${s.userName} (${s.folderName})`).join(', ') || 'none online';
+          const out = `No online peer shared folder matching "${rawPeer}". Available: ${available}`;
+          toolEvents.push({ tool: toolName, ok: false, preview: out });
+          return { ok: false, output: out };
+        }
+        try {
+          if (toolName === 'peer_list_files') {
+            const mf = await this.requestPeerFs<ProjectSyncManifest>(roomId, matchedShare.userId, 'list', {});
+            const files = (mf?.files || []).filter((f) => f.type === 'file').map((f) => f.path);
+            const out = files.join('\n') || '(empty peer folder)';
+            toolEvents.push({ tool: toolName, ok: true, preview: `${matchedShare.userName}: ${files.length} files`, targetName: matchedShare.userName });
+            return { ok: true, output: out };
+          }
+          if (toolName === 'peer_read_file') {
+            const f = await this.requestPeerFs<SyncFilePayload>(roomId, matchedShare.userId, 'read', {
+              path: String(toolArgs.path || ''),
+            });
+            const out = f.encoding === 'base64' ? '(binary file)' : f.content;
+            toolEvents.push({ tool: toolName, ok: true, preview: `${matchedShare.userName}/${f.path}`, targetName: matchedShare.userName });
+            return { ok: true, output: out };
+          }
+          const rel = String(toolArgs.path || '');
+          await this.requestPeerFs(roomId, matchedShare.userId, 'write', {
+            path: rel,
+            content: String(toolArgs.content || ''),
+            encoding: 'utf8',
+          });
+          const out = `Wrote ${rel} directly to ${matchedShare.userName}'s shared folder (${matchedShare.folderName}).`;
+          toolEvents.push({ tool: toolName, ok: true, preview: out, targetName: matchedShare.userName });
+          return { ok: true, output: out };
+        } catch (err) {
+          const out = err instanceof Error ? err.message : String(err);
+          toolEvents.push({ tool: toolName, ok: false, preview: out.slice(0, 140), targetName: matchedShare.userName });
+          return { ok: false, output: out };
+        }
+      }
+
       // Cross-machine & One-to-Many target resolution for mutating tools!
       const targetIds = READ_ONLY_TOOLS.has(toolName)
         ? [hostUser.id]
@@ -1491,6 +1688,10 @@ export class CyberproofHostHub extends EventEmitter {
 
     const streamId = `stream_${runId}`;
     let lastStreamEmit = 0;
+    const isLocalGpuModel = model.provider === 'local-openai' || model.provider === 'ollama';
+    const allowAutoTools =
+      (isLocalGpuModel && room.autoApproveLocalAi !== false && Boolean(this.opts.getLocalAiFullPerms?.())) ||
+      !this.opts.getRequireSelfApproval();
     const aiRes = await runRoomAi({
       model,
       roomName: room.name,
@@ -1502,6 +1703,7 @@ export class CyberproofHostHub extends EventEmitter {
       cfg: this.opts.getAiConfig(),
       catchUpMode,
       triggerMessageId,
+      allowAutoTools,
       invokeTool,
       onStatus: (st, detail) => this.setRoomStatus(roomId, st, detail),
       onStreamDelta: (_delta, fullText) => {
@@ -1601,25 +1803,40 @@ export class CyberproofHostHub extends EventEmitter {
         return;
       }
 
-      if (
-        typeof body.existingUserId === 'string' &&
-        room.revokedUserIds.includes(body.existingUserId)
-      ) {
+      const existingIdInput = typeof body.existingUserId === 'string' ? body.existingUserId : undefined;
+      const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : undefined;
+      const email = typeof body.email === 'string' ? body.email.trim() : undefined;
+      const rawName = String(body.name || 'Teammate').trim() || 'Teammate';
+
+      if (existingIdInput && room.revokedUserIds.includes(existingIdInput)) {
         sendJson(res, 403, { detail: 'Access to this Group Chat has been revoked by the host.' });
         return;
       }
 
-      const existingId = typeof body.existingUserId === 'string' ? body.existingUserId : undefined;
-      const existingUser = existingId ? this.opts.store.getUser(existingId) : null;
-      const nameLocked = existingId ? this.opts.store.isMemberNameLocked(roomId, existingId) : false;
-      const effectiveName = nameLocked && existingUser
-        ? existingUser.name
-        : String(body.name || 'Teammate').trim() || 'Teammate';
+      // Deduplicate returning/reconnecting users by userId, deviceId, email, or offline display name!
+      const matched = this.opts.store.findMatchingRoomMember(roomId, {
+        existingUserId: existingIdInput,
+        deviceId,
+        email,
+        name: rawName,
+        onlineUserIds: this.getOnlineUserIdsForRoom(roomId),
+      });
+
+      if (matched && room.revokedUserIds.includes(matched.id)) {
+        sendJson(res, 403, { detail: 'Access to this Group Chat has been revoked by the host.' });
+        return;
+      }
+
+      const resolvedId = matched ? matched.id : existingIdInput;
+      const existingUser = resolvedId ? this.opts.store.getUser(resolvedId) : null;
+      const nameLocked = resolvedId ? this.opts.store.isMemberNameLocked(roomId, resolvedId) : false;
+      const effectiveName = nameLocked && existingUser ? existingUser.name : rawName;
 
       const peer = this.opts.store.upsertPeerUser({
-        id: existingId,
+        id: resolvedId,
+        deviceId,
         name: effectiveName,
-        email: typeof body.email === 'string' ? body.email : undefined,
+        email,
         authProvider: body.authProvider === 'google' || body.authProvider === 'github' ? body.authProvider : 'local',
       });
 
@@ -1746,14 +1963,22 @@ export class CyberproofHostHub extends EventEmitter {
         return;
       }
       const user = this.opts.store.getUser(claims.userId);
+      const isError = Boolean(body.isError);
+      const rawReply = typeof body.replyToId === 'string' ? body.replyToId : null;
+      const resolvedReplyId = rawReply
+        ? (this.opts.store
+            .listMessages(roomId)
+            .find((m) => m.id === rawReply || (m.clientMsgId && m.clientMsgId === rawReply))?.id ?? rawReply)
+        : null;
       const aiMsg = this.opts.store.addMessage(roomId, {
         channelId,
-        senderType: 'ai',
-        senderId: String(body.modelId || 'peer-ai'),
-        senderName: String(body.modelLabel || 'AI Assistant'),
-        modelId: String(body.modelId || 'peer-ai'),
+        senderType: isError ? 'system' : 'ai',
+        senderId: isError ? null : String(body.modelId || 'peer-ai'),
+        senderName: isError ? 'System' : String(body.modelLabel || 'AI Assistant'),
+        modelId: isError ? null : String(body.modelId || 'peer-ai'),
         billedToUserId: claims.userId,
         billedToUserName: user?.name || 'Member',
+        replyToId: resolvedReplyId,
         tokenUsage:
           body.tokenUsage && typeof body.tokenUsage === 'object'
             ? (body.tokenUsage as { promptTokens: number; completionTokens: number; totalTokens: number; model: string })
@@ -2097,14 +2322,106 @@ export class CyberproofHostHub extends EventEmitter {
       return;
     }
 
+    // --- Bidirectional Peer Shared PC Folders (Host <-> Friends read/write!) ---
+
+    if (method === 'GET' && sub === 'peers/shares') {
+      sendJson(res, 200, { shares: this.getRoomPeerShares(roomId) });
+      return;
+    }
+
+    const peerFsMatch = sub.match(/^peers\/([^/]+)\/files(?:\/(content|write|delete))?$/);
+    if (peerFsMatch) {
+      const targetUserId = decodeURIComponent(peerFsMatch[1]);
+      const action = peerFsMatch[2] || '';
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room) {
+        sendJson(res, 404, { detail: 'Room not found.' });
+        return;
+      }
+      try {
+        if (targetUserId === room.hostUserId) {
+          if (!room.folderPath) {
+            sendJson(res, 400, { detail: 'Host has no folder bound.' });
+            return;
+          }
+          if (method === 'GET' && !action) {
+            sendJson(res, 200, buildProjectManifest(room.folderPath, roomId, room.filesRevision || 1));
+            return;
+          }
+          if (method === 'GET' && action === 'content') {
+            sendJson(res, 200, readJailedFileForSync(room.folderPath, u.searchParams.get('path') || ''));
+            return;
+          }
+          if (method === 'POST' && action === 'write') {
+            const body = await readBodyLimited(req);
+            const rel = String(body.path || '');
+            const r = await this.withFileLock(`${roomId}:${rel}`, () =>
+              writeJailedSyncPayloads(room.folderPath, [{
+                path: rel,
+                content: String(body.content || ''),
+                encoding: body.encoding === 'base64' ? 'base64' : 'utf8',
+              }]),
+            );
+            const rev = this.notifyHostedFilesChanged(roomId, r.written);
+            sendJson(res, 200, { ok: true, revision: rev, ...r });
+            return;
+          }
+          if (method === 'POST' && action === 'delete') {
+            const body = await readBodyLimited(req);
+            const rel = String(body.path || '');
+            const r = await this.withFileLock(`${roomId}:${rel}`, () =>
+              writeJailedSyncPayloads(room.folderPath, [{ path: rel, content: '', encoding: 'utf8', deleted: true }]),
+            );
+            const rev = this.notifyHostedFilesChanged(roomId, r.deleted);
+            sendJson(res, 200, { ok: true, revision: rev, ...r });
+            return;
+          }
+        } else {
+          if (method === 'GET' && !action) {
+            const mf = await this.requestPeerFs(roomId, targetUserId, 'list', {});
+            sendJson(res, 200, mf);
+            return;
+          }
+          if (method === 'GET' && action === 'content') {
+            const f = await this.requestPeerFs(roomId, targetUserId, 'read', {
+              path: u.searchParams.get('path') || '',
+            });
+            sendJson(res, 200, f);
+            return;
+          }
+          if (method === 'POST' && action === 'write') {
+            const body = await readBodyLimited(req);
+            const r = await this.requestPeerFs(roomId, targetUserId, 'write', {
+              path: String(body.path || ''),
+              content: String(body.content || ''),
+              encoding: body.encoding === 'base64' ? 'base64' : 'utf8',
+            });
+            sendJson(res, 200, r);
+            return;
+          }
+          if (method === 'POST' && action === 'delete') {
+            const body = await readBodyLimited(req);
+            const r = await this.requestPeerFs(roomId, targetUserId, 'delete', {
+              path: String(body.path || ''),
+            });
+            sendJson(res, 200, r);
+            return;
+          }
+        }
+      } catch (err) {
+        sendJson(res, 502, { detail: err instanceof Error ? err.message : 'Peer directory request failed.' });
+        return;
+      }
+    }
+
     if (method === 'POST' && sub === 'settings') {
       const body = await readBodyLimited(req);
       try {
-        const updatedRoom = this.setAutoApproveLocalAiAsActor(
-          roomId,
-          claims.userId,
-          Boolean(body.autoApproveLocalAi),
-        );
+        const patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean } = {};
+        if (typeof body.autoApproveLocalAi === 'boolean') patch.autoApproveLocalAi = body.autoApproveLocalAi;
+        if (typeof body.baseModelId === 'string') patch.baseModelId = body.baseModelId;
+        if (typeof body.baseModelAutoReply === 'boolean') patch.baseModelAutoReply = body.baseModelAutoReply;
+        const updatedRoom = this.updateRoomSettingsAsActor(roomId, claims.userId, patch);
         sendJson(res, 200, { room: updatedRoom });
       } catch (err) {
         sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });

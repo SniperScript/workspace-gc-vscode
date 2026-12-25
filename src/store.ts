@@ -39,6 +39,8 @@ export interface HostedRoomInternal {
   branchName: string;
   allowPeerDirectEdit: boolean;
   autoApproveLocalAi: boolean;
+  baseModelId: string;
+  baseModelAutoReply: boolean;
   filesRevision: number;
   notes: string;
   createdAt: string;
@@ -130,8 +132,20 @@ export class WorkspaceGcStore {
         if (!Array.isArray(room.nameLockedUserIds)) {
           room.nameLockedUserIds = [];
         }
+        if (!Array.isArray(room.members)) {
+          room.members = [room.hostUserId];
+        } else {
+          room.members = Array.from(new Set(room.members));
+          if (!room.members.includes(room.hostUserId)) room.members.unshift(room.hostUserId);
+        }
         if (room.autoApproveLocalAi === undefined) {
           room.autoApproveLocalAi = true;
+        }
+        if (room.baseModelId === undefined) {
+          room.baseModelId = '';
+        }
+        if (room.baseModelAutoReply === undefined) {
+          room.baseModelAutoReply = false;
         }
         if (!room.filesRevision || room.filesRevision < 1) {
           room.filesRevision = 1;
@@ -230,6 +244,7 @@ export class WorkspaceGcStore {
 
   upsertPeerUser(input: {
     id?: string;
+    deviceId?: string;
     name: string;
     email?: string;
     authProvider?: UserIdentity['authProvider'];
@@ -239,6 +254,7 @@ export class WorkspaceGcStore {
     if (input.id && this.data.users[input.id]) {
       this.data.users[input.id].name = cleanName;
       if (input.email) this.data.users[input.id].email = input.email;
+      if (input.deviceId) this.data.users[input.id].deviceId = input.deviceId;
       if (input.authProvider) this.data.users[input.id].authProvider = input.authProvider;
       this.save();
       return { ...this.data.users[input.id] };
@@ -247,12 +263,55 @@ export class WorkspaceGcStore {
       id: makeId('peer'),
       name: cleanName,
       email: input.email,
+      deviceId: input.deviceId,
       authProvider: input.authProvider || 'local',
       createdAt: new Date().toISOString(),
     };
     this.data.users[user.id] = user;
     this.save();
     return { ...user };
+  }
+
+  /**
+   * Prevents duplicate participant IDs when a user disconnects, restarts VS Code,
+   * or reconnects after Host's tunnel URL changes!
+   */
+  findMatchingRoomMember(
+    roomId: string,
+    opts: {
+      existingUserId?: string;
+      deviceId?: string;
+      email?: string;
+      name?: string;
+      onlineUserIds?: string[];
+    },
+  ): UserIdentity | null {
+    const room = this.data.hostedRooms[roomId];
+    if (!room) return null;
+    if (opts.existingUserId && room.members.includes(opts.existingUserId) && this.data.users[opts.existingUserId]) {
+      return this.data.users[opts.existingUserId];
+    }
+    const onlineSet = new Set(opts.onlineUserIds || []);
+    const cleanDev = (opts.deviceId || '').trim();
+    const cleanEmail = (opts.email || '').trim().toLowerCase();
+    const cleanName = (opts.name || '').trim().toLowerCase();
+
+    for (const uid of room.members) {
+      if (uid === room.hostUserId) continue;
+      const u = this.data.users[uid];
+      if (!u) continue;
+      if (cleanDev && u.deviceId && u.deviceId === cleanDev) return u;
+      if (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail) return u;
+    }
+    // Fallback: if a user with the exact same name is currently offline in this room, reuse their ID!
+    if (cleanName) {
+      for (const uid of room.members) {
+        if (uid === room.hostUserId || onlineSet.has(uid)) continue;
+        const u = this.data.users[uid];
+        if (u && u.name.trim().toLowerCase() === cleanName) return u;
+      }
+    }
+    return null;
   }
 
   getUser(userId: string): UserIdentity | null {
@@ -297,6 +356,8 @@ export class WorkspaceGcStore {
       branchName: `gc/${slugify(cleanName)}`,
       allowPeerDirectEdit: false,
       autoApproveLocalAi: true,
+      baseModelId: '',
+      baseModelAutoReply: false,
       filesRevision: 1,
       notes: '',
       createdAt: now,
@@ -339,6 +400,8 @@ export class WorkspaceGcStore {
       folderPath?: string;
       allowPeerDirectEdit?: boolean;
       autoApproveLocalAi?: boolean;
+      baseModelId?: string;
+      baseModelAutoReply?: boolean;
       notes?: string;
     },
   ): HostedRoomInternal | null {
@@ -357,6 +420,12 @@ export class WorkspaceGcStore {
     }
     if (patch.autoApproveLocalAi !== undefined) {
       room.autoApproveLocalAi = Boolean(patch.autoApproveLocalAi);
+    }
+    if (patch.baseModelId !== undefined) {
+      room.baseModelId = String(patch.baseModelId || '');
+    }
+    if (patch.baseModelAutoReply !== undefined) {
+      room.baseModelAutoReply = Boolean(patch.baseModelAutoReply);
     }
     if (patch.notes !== undefined) room.notes = String(patch.notes).slice(0, 8000);
     this.save();
@@ -733,6 +802,8 @@ export class WorkspaceGcStore {
       branchName: room.branchName,
       allowPeerDirectEdit: room.allowPeerDirectEdit,
       autoApproveLocalAi: room.autoApproveLocalAi !== false,
+      baseModelId: room.baseModelId || '',
+      baseModelAutoReply: Boolean(room.baseModelAutoReply),
       filesRevision: room.filesRevision || 1,
       notes: room.notes,
       messageCount: msgs.length,
@@ -756,6 +827,13 @@ export class WorkspaceGcStore {
     return Object.values(this.data.joinedRemoteRooms);
   }
 
+  findJoinedRemoteRoomByRemoteId(remoteRoomId: string): JoinedRemoteRoomRecord | null {
+    for (const rec of Object.values(this.data.joinedRemoteRooms)) {
+      if (rec.remoteRoomId === remoteRoomId) return rec;
+    }
+    return null;
+  }
+
   getJoinedRemoteRoom(key: string): JoinedRemoteRoomRecord | null {
     return this.data.joinedRemoteRooms[key] || null;
   }
@@ -771,6 +849,22 @@ export class WorkspaceGcStore {
     const rec = this.data.joinedRemoteRooms[key];
     if (!rec) return null;
     rec.localFolderPath = folderPath ? path.resolve(folderPath) : '';
+    this.save();
+    return rec;
+  }
+
+  updateRemoteRoomShareSettings(
+    key: string,
+    patch: { sharedFolderPath?: string; allowTeamPeerFs?: boolean },
+  ): JoinedRemoteRoomRecord | null {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec) return null;
+    if (patch.sharedFolderPath !== undefined) {
+      rec.sharedFolderPath = patch.sharedFolderPath ? path.resolve(patch.sharedFolderPath) : '';
+    }
+    if (patch.allowTeamPeerFs !== undefined) {
+      rec.allowTeamPeerFs = Boolean(patch.allowTeamPeerFs);
+    }
     this.save();
     return rec;
   }

@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.5.0',
+    'User-Agent': 'workspace-gc-vscode/0.6.0',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -81,6 +81,7 @@ export async function performRemoteJoin(params: {
       headers: buildHeaders(),
       body: JSON.stringify({
         roomSecret: params.roomSecret,
+        deviceId: params.localUser.id,
         name: params.localUser.name,
         email: params.localUser.email,
         authProvider: params.localUser.authProvider || 'local',
@@ -118,9 +119,42 @@ export class RemoteRoomClient extends EventEmitter {
   private reconnectAttempts = 0;
 
   private cachedBundle: RoomBundle | null = null;
+  private peerShareMeta: { folderName: string; writable: boolean } | null = null;
+  private peerFsHandler:
+    | ((req: { reqId: string; op: 'list' | 'read' | 'write' | 'delete'; path?: string; content?: string; encoding?: 'utf8' | 'base64' }) => Promise<unknown>)
+    | null = null;
 
   constructor(private record: JoinedRemoteRoomRecord) {
     super();
+  }
+
+  updateRecord(next: JoinedRemoteRoomRecord): void {
+    this.record = next;
+  }
+
+  setPeerFsHandler(
+    handler: (req: { reqId: string; op: 'list' | 'read' | 'write' | 'delete'; path?: string; content?: string; encoding?: 'utf8' | 'base64' }) => Promise<unknown>,
+  ): void {
+    this.peerFsHandler = handler;
+  }
+
+  registerPeerShare(folderName: string, writable: boolean): void {
+    this.peerShareMeta = folderName ? { folderName, writable } : null;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'peer_share_register', folderName, writable }));
+    }
+  }
+
+  sendAiStream(payload: {
+    channelId: string;
+    streamId: string;
+    senderName: string;
+    text: string;
+    done: boolean;
+  }): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'ai_stream', ...payload }));
+    }
   }
 
   getKey(): string {
@@ -411,6 +445,8 @@ export class RemoteRoomClient extends EventEmitter {
     modelId: string;
     modelLabel: string;
     content: string;
+    replyToId?: string | null;
+    isError?: boolean;
     thoughts?: string;
     toolEvents?: ChatMessage['toolEvents'];
     tokenUsage?: ChatMessage['tokenUsage'];
@@ -781,19 +817,90 @@ export class RemoteRoomClient extends EventEmitter {
     return (await resp.json()) as { revision: number; written: string[]; deleted: string[] };
   }
 
-  async setAutoApproveLocalAi(enabled: boolean): Promise<void> {
+  async updateRoomSettings(patch: {
+    autoApproveLocalAi?: boolean;
+    baseModelId?: string;
+    baseModelAutoReply?: boolean;
+  }): Promise<void> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/settings`,
       {
         method: 'POST',
         headers: buildHeaders(this.record.memberToken),
-        body: JSON.stringify({ autoApproveLocalAi: enabled }),
+        body: JSON.stringify(patch),
       },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
       throw new Error(err.detail || `Settings update failed (${resp.status})`);
+    }
+  }
+
+  async setAutoApproveLocalAi(enabled: boolean): Promise<void> {
+    await this.updateRoomSettings({ autoApproveLocalAi: enabled });
+  }
+
+  async fetchPeerFiles(peerUserId: string): Promise<ProjectSyncManifest> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files`,
+      { headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Peer file list failed (${resp.status})`);
+    }
+    return (await resp.json()) as ProjectSyncManifest;
+  }
+
+  async readPeerFile(peerUserId: string, relPath: string): Promise<SyncFilePayload> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files/content?path=${encodeURIComponent(relPath)}`,
+      { headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Peer file read failed (${resp.status})`);
+    }
+    return (await resp.json()) as SyncFilePayload;
+  }
+
+  async writePeerFile(
+    peerUserId: string,
+    relPath: string,
+    content: string,
+    encoding: 'utf8' | 'base64' = 'utf8',
+  ): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files/write`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ path: relPath, content, encoding }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Peer file write failed (${resp.status})`);
+    }
+  }
+
+  async deletePeerFile(peerUserId: string, relPath: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files/delete`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ path: relPath }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Peer file delete failed (${resp.status})`);
     }
   }
 
@@ -884,7 +991,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.5.0',
+        'User-Agent': 'workspace-gc-vscode/0.6.0',
       },
     });
     this.ws = ws;
@@ -895,6 +1002,9 @@ export class RemoteRoomClient extends EventEmitter {
       if (this.pollTimer) {
         clearInterval(this.pollTimer);
         this.pollTimer = null;
+      }
+      if (this.peerShareMeta) {
+        ws.send(JSON.stringify({ type: 'peer_share_register', ...this.peerShareMeta }));
       }
       this.emit('event', { type: 'connection', connected: true });
       this.fetchBundle().catch(() => {});
@@ -949,6 +1059,23 @@ export class RemoteRoomClient extends EventEmitter {
           this.cachedBundle.nameRequests = ev.nameRequests as NameChangeRequest[];
         } else if (ev.type === 'schedules_updated' && Array.isArray(ev.schedules) && this.cachedBundle) {
           this.cachedBundle.schedules = ev.schedules as ScheduledPrompt[];
+        } else if (ev.type === 'peer_fs_req' && ev.reqId) {
+          if (!this.peerFsHandler) {
+            ws.send(JSON.stringify({ type: 'peer_fs_res', reqId: ev.reqId, ok: false, error: 'Peer has no shared folder handler.' }));
+            return;
+          }
+          this.peerFsHandler(ev)
+            .then((data) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'peer_fs_res', reqId: ev.reqId, ok: true, data }));
+              }
+            })
+            .catch((err) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'peer_fs_res', reqId: ev.reqId, ok: false, error: err instanceof Error ? err.message : String(err) }));
+              }
+            });
+          return;
         } else if (ev.type === 'room_deleted') {
           this.revoked = true;
         }

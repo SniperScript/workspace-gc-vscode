@@ -6,6 +6,7 @@ import { performRemoteJoin, RemoteRoomClient } from './remoteClient';
 import { decodeInviteToken, encodeInviteToken } from './security';
 import { WorkspaceGcStore } from './store';
 import {
+  buildProjectManifest,
   collectLocalPayloadsForPush,
   computePathsToPull,
   ensureDefaultProjectFolder,
@@ -133,7 +134,9 @@ export class FederationManager extends EventEmitter {
   async joinRemoteRoomByToken(rawInviteToken: string, displayName?: string): Promise<RoomSummary> {
     const decoded = decodeInviteToken(rawInviteToken);
     const roomKey = `remote:${Buffer.from(`${decoded.h}|${decoded.r}`).toString('base64url')}`;
-    const existing = this.store.getJoinedRemoteRoom(roomKey);
+    const existing =
+      this.store.getJoinedRemoteRoom(roomKey) ||
+      this.store.findJoinedRemoteRoomByRemoteId(decoded.r);
     const me = this.getLocalUser();
     const chosenName = String(displayName || '').trim();
     const effectiveUser: UserIdentity = chosenName ? { ...me, name: chosenName.slice(0, 60) } : me;
@@ -145,6 +148,16 @@ export class FederationManager extends EventEmitter {
       localUser: effectiveUser,
       existingRemoteUserId: existing?.myRemoteUserId,
     });
+
+    // If host URL rotated (tunnel restarted), clean up old client record to prevent duplicates
+    if (existing && existing.key !== roomKey) {
+      const oldClient = this.remoteClients.get(existing.key);
+      if (oldClient) {
+        oldClient.dispose();
+        this.remoteClients.delete(existing.key);
+      }
+      this.store.removeJoinedRemoteRoom(existing.key);
+    }
 
     const rec: JoinedRemoteRoomRecord = {
       key: roomKey,
@@ -161,6 +174,8 @@ export class FederationManager extends EventEmitter {
           joined.bundle.room.name || decoded.n || 'project',
           decoded.r.slice(-5),
         ),
+      sharedFolderPath: existing?.sharedFolderPath,
+      allowTeamPeerFs: existing?.allowTeamPeerFs !== false,
       joinedAt: new Date().toISOString(),
     };
     this.store.saveJoinedRemoteRoom(rec);
@@ -176,6 +191,42 @@ export class FederationManager extends EventEmitter {
 
   private mountRemoteClient(rec: JoinedRemoteRoomRecord, initialBundle?: RoomBundle): RemoteRoomClient {
     const client = new RemoteRoomClient(rec);
+    client.setPeerFsHandler(async (req) => {
+      const latest = this.store.getJoinedRemoteRoom(rec.key) || rec;
+      const root = latest.sharedFolderPath || latest.localFolderPath || '';
+      if (!root || !fs.existsSync(root)) {
+        throw new Error('This teammate has not shared a folder yet.');
+      }
+      const writable = latest.allowTeamPeerFs !== false;
+      if (req.op === 'list') {
+        return buildProjectManifest(root, latest.remoteRoomId, 1);
+      }
+      if (req.op === 'read') {
+        return readJailedFileForSync(root, String(req.path || ''));
+      }
+      if (!writable) {
+        throw new Error('This teammate shared their folder as Read-Only.');
+      }
+      if (req.op === 'write') {
+        return writeJailedSyncPayloads(root, [
+          {
+            path: String(req.path || ''),
+            content: String(req.content || ''),
+            encoding: req.encoding === 'base64' ? 'base64' : 'utf8',
+          },
+        ]);
+      }
+      if (req.op === 'delete') {
+        return writeJailedSyncPayloads(root, [
+          { path: String(req.path || ''), content: '', encoding: 'utf8', deleted: true },
+        ]);
+      }
+      throw new Error(`Unsupported peer FS op: ${req.op}`);
+    });
+    const shareRoot = rec.sharedFolderPath || rec.localFolderPath || '';
+    if (shareRoot) {
+      client.registerPeerShare(path.basename(shareRoot), rec.allowTeamPeerFs !== false);
+    }
     client.on('event', (ev: Record<string, unknown>) => {
       this.emit('changed', rec.key, ev);
     });
@@ -280,6 +331,8 @@ export class FederationManager extends EventEmitter {
       modelId: string;
       modelLabel: string;
       content: string;
+      replyToId?: string | null;
+      isError?: boolean;
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
       tokenUsage?: ChatMessage['tokenUsage'];
@@ -288,6 +341,13 @@ export class FederationManager extends EventEmitter {
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Not connected to remote Group Chat.');
     return client.postAiReply(payload);
+  }
+
+  sendRemoteAiStream(
+    roomKey: string,
+    payload: { channelId: string; streamId: string; senderName: string; text: string; done: boolean },
+  ): void {
+    this.remoteClients.get(roomKey)?.sendAiStream(payload);
   }
 
   async requestRemoteApprovals(
@@ -483,13 +543,106 @@ export class FederationManager extends EventEmitter {
   }
 
   async setAutoApproveLocalAi(roomKey: string, enabled: boolean): Promise<void> {
+    await this.updateRoomSettings(roomKey, { autoApproveLocalAi: enabled });
+  }
+
+  async updateRoomSettings(
+    roomKey: string,
+    patch: { autoApproveLocalAi?: boolean; baseModelId?: string; baseModelAutoReply?: boolean },
+  ): Promise<void> {
     if (roomKey.startsWith('local:')) {
-      this.hub.setAutoApproveLocalAiAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, enabled);
+      this.hub.updateRoomSettingsAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, patch);
       return;
     }
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Remote Group Chat unavailable.');
-    await client.setAutoApproveLocalAi(enabled);
+    await client.updateRoomSettings(patch);
+  }
+
+  // --- Bidirectional Peer Shared PC Folders ---
+
+  setPeerShareFolder(
+    roomKey: string,
+    patch: { sharedFolderPath?: string; allowTeamPeerFs?: boolean },
+  ): void {
+    if (roomKey.startsWith('local:')) return;
+    const updated = this.store.updateRemoteRoomShareSettings(roomKey, patch);
+    const client = this.remoteClients.get(roomKey);
+    if (updated && client) {
+      client.updateRecord(updated);
+      const shareRoot = updated.sharedFolderPath || updated.localFolderPath || '';
+      client.registerPeerShare(shareRoot ? path.basename(shareRoot) : '', updated.allowTeamPeerFs !== false);
+    }
+  }
+
+  async fetchPeerFiles(roomKey: string, peerUserId: string): Promise<ProjectSyncManifest> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      const room = this.store.getHostedRoom(roomId);
+      if (!room) throw new Error('Room not found.');
+      if (peerUserId === room.hostUserId) return this.hub.getHostedRoomFilesManifest(roomId);
+      return this.hub.requestPeerFs<ProjectSyncManifest>(roomId, peerUserId, 'list', {});
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.fetchPeerFiles(peerUserId);
+  }
+
+  async readPeerFile(roomKey: string, peerUserId: string, relPath: string): Promise<SyncFilePayload> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      const room = this.store.getHostedRoom(roomId);
+      if (!room) throw new Error('Room not found.');
+      if (peerUserId === room.hostUserId) {
+        return readJailedFileForSync(room.folderPath, relPath);
+      }
+      return this.hub.requestPeerFs<SyncFilePayload>(roomId, peerUserId, 'read', { path: relPath });
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.readPeerFile(peerUserId, relPath);
+  }
+
+  async writePeerFile(
+    roomKey: string,
+    peerUserId: string,
+    relPath: string,
+    content: string,
+    encoding: 'utf8' | 'base64' = 'utf8',
+  ): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      const room = this.store.getHostedRoom(roomId);
+      if (!room) throw new Error('Room not found.');
+      if (peerUserId === room.hostUserId) {
+        writeJailedSyncPayloads(room.folderPath, [{ path: relPath, content, encoding }]);
+        this.hub.notifyHostedFilesChanged(roomId, [relPath]);
+        return;
+      }
+      await this.hub.requestPeerFs(roomId, peerUserId, 'write', { path: relPath, content, encoding });
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.writePeerFile(peerUserId, relPath, content, encoding);
+  }
+
+  async deletePeerFile(roomKey: string, peerUserId: string, relPath: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      const roomId = roomKey.slice('local:'.length);
+      const room = this.store.getHostedRoom(roomId);
+      if (!room) throw new Error('Room not found.');
+      if (peerUserId === room.hostUserId) {
+        writeJailedSyncPayloads(room.folderPath, [{ path: relPath, content: '', encoding: 'utf8', deleted: true }]);
+        this.hub.notifyHostedFilesChanged(roomId, [relPath]);
+        return;
+      }
+      await this.hub.requestPeerFs(roomId, peerUserId, 'delete', { path: relPath });
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.deletePeerFile(peerUserId, relPath);
   }
 
   // --- Shared File Explorer, Offline Auto Pull/Push Mirror & Host Shared Local AI ---

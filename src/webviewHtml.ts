@@ -288,7 +288,9 @@ export function buildChatWebviewHtml(): string {
       overflow-y: auto;
       flex-shrink: 0;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-      animation: slideDown 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .drawer.drawer-open-anim {
+      animation: slideDown 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
     }
     @keyframes slideDown {
       from { opacity: 0; transform: translateY(-6px); }
@@ -467,6 +469,9 @@ export function buildChatWebviewHtml(): string {
       color: #ffffff;
       user-select: none;
       margin-bottom: 2px;
+      overflow: hidden;
+      text-overflow: clip;
+      white-space: nowrap;
     }
 
     .msg-col {
@@ -498,11 +503,15 @@ export function buildChatWebviewHtml(): string {
       border-color: color-mix(in srgb, var(--gc-link) 32%, var(--gc-border));
       border-radius: 16px 16px 16px 6px;
     }
+    .msg-row.ai.err .bubble {
+      background: color-mix(in srgb, var(--gc-deleted) 10%, var(--gc-surface));
+      border-color: color-mix(in srgb, var(--gc-deleted) 48%, var(--gc-border));
+    }
 
     .msg-sender {
-      font-size: 0.78em;
+      font-size: 0.92em;
       font-weight: 700;
-      margin-bottom: 2px;
+      margin-bottom: 3px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -516,7 +525,7 @@ export function buildChatWebviewHtml(): string {
       min-width: 0;
     }
     .msg-time-top {
-      font-size: 0.9em;
+      font-size: 0.78em;
       font-weight: 500;
       color: var(--gc-muted);
       white-space: nowrap;
@@ -1027,6 +1036,89 @@ export function buildChatWebviewHtml(): string {
       background: var(--gc-link);
       animation: pulseDot 1s infinite;
     }
+
+    /* VS Code-aesthetic floating tooltip */
+    .gc-tooltip {
+      position: fixed;
+      z-index: 150;
+      pointer-events: none;
+      max-width: 280px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--vscode-editorHoverWidget-background, var(--gc-card));
+      color: var(--vscode-editorHoverWidget-foreground, var(--gc-fg));
+      border: 1px solid var(--vscode-editorHoverWidget-border, var(--gc-border));
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+      font-size: 0.8em;
+      line-height: 1.38;
+      white-space: normal;
+      opacity: 0;
+      transform: translateY(2px);
+      transition: opacity 0.1s ease, transform 0.1s ease;
+    }
+    .gc-tooltip.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Peer Shared Devices Switcher */
+    .device-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      margin-bottom: 8px;
+      padding-bottom: 2px;
+    }
+    .device-bar::-webkit-scrollbar { height: 3px; }
+    .device-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: var(--gc-radius-pill);
+      border: 1px solid var(--gc-border);
+      background: var(--gc-bg);
+      color: var(--gc-muted);
+      font-size: 0.8em;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.12s ease;
+    }
+    .device-pill:hover {
+      background: var(--gc-hover);
+      color: var(--gc-fg);
+    }
+    .device-pill.active {
+      background: color-mix(in srgb, var(--gc-accent) 20%, transparent);
+      border-color: color-mix(in srgb, var(--gc-accent) 55%, transparent);
+      color: var(--gc-fg);
+      font-weight: 600;
+    }
+    .base-ai-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: var(--gc-radius-pill);
+      border: 1px solid color-mix(in srgb, var(--gc-added) 38%, var(--gc-border));
+      background: color-mix(in srgb, var(--gc-added) 10%, transparent);
+      color: var(--gc-fg);
+      font-size: 0.78em;
+      font-weight: 600;
+      white-space: nowrap;
+      margin-left: auto;
+      cursor: pointer;
+    }
+    .base-ai-pill.off {
+      border-color: var(--gc-border);
+      background: transparent;
+      color: var(--gc-muted);
+    }
+    .base-ai-pill:hover {
+      border-color: var(--gc-link);
+    }
   </style>
 </head>
 <body>
@@ -1056,6 +1148,9 @@ export function buildChatWebviewHtml(): string {
     };
 
     let drawer = null; // null | 'files' | 'info' | 'invite' | 'models' | 'usage' | 'poll' | 'schedule' | 'create' | 'join' | 'channel' | 'editChannel'
+    let lastRenderedDrawer = null;
+    let selectedFilePeerId = ''; // '' = Host shared folder, otherwise peerUserId
+    let peerManifests = {}; // peerUserId -> ProjectSyncManifest
     let editingChannelId = '';
     let replyTo = null;
     let draftText = '';
@@ -1136,9 +1231,10 @@ export function buildChatWebviewHtml(): string {
     }
 
     function initials(name) {
-      const parts = String(name || '?').trim().split(/\s+/);
-      if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
-      return String(name || '?').slice(0, 2).toUpperCase();
+      const clean = String(name || '?').trim();
+      const parts = clean.split(/\\s+/).filter(Boolean);
+      if (parts.length >= 2) return ((parts[0][0] || '') + (parts[1][0] || '')).toUpperCase() || '?';
+      return clean.slice(0, 2).toUpperCase() || '?';
     }
 
     function ringSvg(pct, disabled, size = 18) {
@@ -1311,12 +1407,13 @@ export function buildChatWebviewHtml(): string {
 
     function renderDrawer() {
       if (!drawer) return '';
+      const dCls = drawer !== lastRenderedDrawer ? 'drawer drawer-open-anim' : 'drawer';
       const room = state.bundle ? state.bundle.room : null;
       const isHosted = room && room.kind === 'hosted';
       const amAdmin = isAmAdmin();
 
       if (drawer === 'create') {
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>✨ New Group Chat</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Creates an isolated coding Group Chat with its own dedicated project folder (auto-provisioned in <code>~/WorkspaceXC-Projects</code> if none is open — <strong>zero VS Code reload</strong>), auto-attached Local GPU AI, channels, polls &amp; offline sync.</div>'
           + '<input id="newRoomName" class="field" placeholder="e.g. proximity-mesh, hackathon-squad" />'
@@ -1326,50 +1423,92 @@ export function buildChatWebviewHtml(): string {
       }
 
       if (drawer === 'files' && room) {
-        const mf = state.projectManifest;
+        const peerShares = room.peerShares || [];
+        if (selectedFilePeerId && !peerShares.some((p) => p.userId === selectedFilePeerId)) {
+          selectedFilePeerId = '';
+        }
+        const activePeer = selectedFilePeerId ? peerShares.find((p) => p.userId === selectedFilePeerId) : null;
+        const mf = activePeer ? (peerManifests[activePeer.userId] || null) : state.projectManifest;
         const ss = state.syncStatus;
         const allFiles = (mf && mf.files ? mf.files : []).filter((f) => f.type === 'file');
         const q = fileFilterText.trim().toLowerCase();
         const filtered = q ? allFiles.filter((f) => f.path.toLowerCase().includes(q)) : allFiles;
         const fmtSize = (b) => b >= 1024 * 1024 ? (b / (1024 * 1024)).toFixed(1) + ' MB' : b >= 1024 ? (b / 1024).toFixed(1) + ' KB' : b + ' B';
-        return '<div class="drawer">'
+        const myShare = !isHosted ? peerShares.find((p) => p.userId === state.myUserId) : null;
+        const hostFolderLabel = (room.folderPath || '').split(/[\\/]/).filter(Boolean).pop() || 'project';
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head">'
-          + '<span>📁 Project Files &amp; Offline Sync (' + allFiles.length + ')</span>'
+          + '<span>📁 ' + (activePeer ? esc(activePeer.userName) + '&#39;s Shared Folder' : 'Project Files &amp; Offline Sync') + ' (' + allFiles.length + ')</span>'
           + '<div style="display:flex;gap:4px;align-items:center;">'
-          + (ss ? '<span class="sync-pill">' + (ss.state === 'syncing' ? '↻ Syncing' : ss.state === 'error' ? '⚠ Error' : '✓ Synced') + '</span>' : '')
+          + (!activePeer && ss ? '<span class="sync-pill">' + (ss.state === 'syncing' ? '↻ Syncing' : ss.state === 'error' ? '⚠ Error' : '✓ Synced') + '</span>' : '')
+          + (activePeer ? '<span class="sync-pill">' + (activePeer.writable ? 'R/W' : 'RO') + '</span>' : '')
           + '<button class="tbtn" data-close-drawer>✕</button></div></div>'
-          + '<div class="drawer-desc">Every member automatically keeps a synced offline copy on disk. Click any file to edit it directly in VS Code — saving (<code>Ctrl+S</code>) auto-pushes changes to the Host and auto-pulls to teammates!</div>'
-          + '<div class="card-row">'
-          + '<div style="min-width:0;">'
-          + '<div style="font-weight:600;">' + (isHosted ? 'Host Project Folder' : 'Your Offline Mirror Folder') + (mf && mf.branchName ? ' · <span class="mono">' + esc(mf.branchName) + '</span>' : '') + '</div>'
-          + '<div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;">' + esc(state.localMirrorPath || room.folderPath || 'Auto-provisioning...') + '</div>'
-          + (ss && ss.detail ? '<div class="muted">' + esc(ss.detail) + '</div>' : '')
+          + '<div class="device-bar">'
+          + '<button class="device-pill ' + (!activePeer ? 'active' : '') + '" data-file-peer="" data-tip="Browse &amp; sync Host&#39;s shared project folder">🖥 Host · ' + esc(hostFolderLabel) + '</button>'
+          + peerShares.map((p) =>
+              '<button class="device-pill ' + (selectedFilePeerId === p.userId ? 'active' : '') + '" data-file-peer="' + esc(p.userId) + '" data-tip="Browse ' + esc(p.userName) + '&#39;s shared PC folder (' + (p.writable ? 'Read/Write' : 'Read-Only') + ')">💻 ' + esc(p.userName) + ' · ' + esc(p.folderName || 'folder') + ' (' + (p.writable ? 'R/W' : 'RO') + ')</button>'
+            ).join('')
           + '</div>'
-          + '<button class="btn-sec" id="doChangeMirrorFolder" title="Switch folder live without reloading VS Code">Change Folder</button>'
+          + '<div class="drawer-desc">'
+          + (activePeer
+            ? 'Live view of <strong>' + esc(activePeer.userName) + '</strong>&#39;s shared PC folder. Click any file to open in VS Code — saving (<code>Ctrl+S</code>) writes directly to their PC' + (activePeer.writable ? '.' : ' (Read-Only mode).')
+            : 'Every member automatically keeps a synced offline copy on disk. Click any file to edit it directly in VS Code — saving (<code>Ctrl+S</code>) auto-pushes changes to the Host and auto-pulls to teammates!')
           + '</div>'
+          + (!activePeer
+            ? '<div class="card-row">'
+              + '<div style="min-width:0;">'
+              + '<div style="font-weight:600;">' + (isHosted ? 'Host Project Folder' : 'Your Offline Mirror Folder') + (mf && mf.branchName ? ' · <span class="mono">' + esc(mf.branchName) + '</span>' : '') + '</div>'
+              + '<div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;">' + esc(state.localMirrorPath || room.folderPath || 'Auto-provisioning...') + '</div>'
+              + (ss && ss.detail ? '<div class="muted">' + esc(ss.detail) + '</div>' : '')
+              + '</div>'
+              + '<button class="btn-sec" id="doChangeMirrorFolder" data-tip="Switch folder live without reloading VS Code">Change Folder</button>'
+              + '</div>'
+            : '')
+          + (!isHosted
+            ? '<div class="card-row">'
+              + '<div style="min-width:0;">'
+              + '<div style="font-weight:600;">💻 Share My PC Folder</div>'
+              + '<div class="muted">' + (myShare ? 'Sharing <strong>' + esc(myShare.folderName || 'folder') + '</strong> (' + (myShare.writable ? 'Team R/W' : 'Read-Only') + ')' : 'Let teammates browse &amp; edit a folder on your PC.') + '</div>'
+              + '</div>'
+              + '<div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">'
+              + '<label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;" data-tip="Allow teammates &amp; AI models to write into your shared folder"><input type="checkbox" id="chkAllowTeamPeerFs" ' + (myShare && myShare.writable ? 'checked' : '') + ' /> R/W</label>'
+              + '<button class="btn-sec" id="doPickMyShareFolder" data-tip="Pick a folder from your PC to share live with teammates">Pick Folder</button>'
+              + '</div></div>'
+            : '')
           + '<div class="row">'
-          + '<button class="btn-primary" id="doCreateFile">+ New File</button>'
-          + '<button class="btn-sec" id="doSyncPull">⬇ Pull Now</button>'
-          + '<button class="btn-sec" id="doSyncPush">⬆ Push Now</button>'
-          + (mf && mf.hasGitRemote ? '<button class="btn-sec" id="doGitSync">🔀 Git Pull/Push</button>' : '')
-          + '<button class="btn-sec" id="doRefreshFiles">↻</button>'
+          + (!activePeer ? '<button class="btn-primary" id="doCreateFile" data-tip="Create a new file inside the shared project">+ New File</button>' : '')
+          + '<button class="btn-sec" id="doUploadFiles" data-tip="Upload local file(s) into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">+ Upload Files</button>'
+          + '<button class="btn-sec" id="doUploadFolder" data-tip="Upload an entire local folder into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">+ Upload Folder</button>'
+          + (!activePeer ? '<button class="btn-sec" id="doSyncPull" data-tip="Pull latest changes from Host">⬇ Pull Now</button>' : '')
+          + (!activePeer ? '<button class="btn-sec" id="doSyncPush" data-tip="Push your local edits to Host">⬆ Push Now</button>' : '')
+          + (!activePeer && mf && mf.hasGitRemote ? '<button class="btn-sec" id="doGitSync" data-tip="Git pull &amp; push remote repo">🔀 Git Pull/Push</button>' : '')
+          + '<button class="btn-sec" id="doRefreshFiles" data-tip="Refresh file listing">↻</button>'
           + '</div>'
           + '<div class="row"><input id="fileFilterInput" class="field" value="' + esc(fileFilterText) + '" placeholder="Filter files (e.g. src/, .ts, .py)..." /></div>'
           + '<div class="file-list">'
           + (filtered.length
             ? filtered.slice(0, 120).map((f) =>
-                '<div class="file-row" data-open-file="' + esc(f.path) + '" title="Open in VS Code Editor (auto-syncs on save)">'
-                + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ' + esc(f.path) + '</span>'
-                + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
-                + '</div>'
+                activePeer
+                  ? '<div class="file-row" data-open-peer-file="' + esc(f.path) + '" data-peer-id="' + esc(activePeer.userId) + '" data-peer-name="' + esc(activePeer.userName) + '" data-tip="Open ' + esc(activePeer.userName) + '/' + esc(f.path) + ' in VS Code (Ctrl+S writes back to their PC)">'
+                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ' + esc(f.path) + '</span>'
+                    + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
+                    + '</div>'
+                  : '<div class="file-row" data-open-file="' + esc(f.path) + '" data-tip="Open in VS Code Editor (auto-syncs on save)">'
+                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ' + esc(f.path) + '</span>'
+                    + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
+                    + '</div>'
               ).join('')
-            : '<div class="muted" style="padding:12px 4px;text-align:center;">' + (allFiles.length ? 'No matching files.' : 'Folder is empty — click + New File or ask @local-coder to scaffold your project!') + '</div>')
+            : '<div class="muted" style="padding:12px 4px;text-align:center;">'
+              + (activePeer && !mf
+                ? 'Loading ' + esc(activePeer.userName) + '&#39;s shared folder...'
+                : (allFiles.length ? 'No matching files.' : 'Folder is empty — upload files or ask @local-coder to scaffold your project!'))
+              + '</div>')
           + '</div>'
           + '</div>';
       }
 
       if (drawer === 'join') {
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>🔗 Join Friend&#39;s Group Chat</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Paste the encrypted <code>wsvs1:...</code> invite token from your friend and choose your display name. <strong>Note:</strong> Your display name is locked after joining — only a Group Admin can change it later.</div>'
           + '<input id="joinTokenInput" class="field mono" placeholder="Paste wsvs1:... invite token" />'
@@ -1380,7 +1519,7 @@ export function buildChatWebviewHtml(): string {
 
       if (drawer === 'channel' && room) {
         const members = room.memberProfiles || [];
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span># New Community Sub-Group</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Works just like <strong>WhatsApp Communities</strong>: create a focused sub-group inside <strong>#' + esc(room.name) + '</strong> with selected members. Admins or the creator can edit members or remove it anytime.</div>'
           + '<input id="newChanName" class="field" placeholder="Sub-group name (e.g. backend-team, ui-fixes)" />'
@@ -1403,7 +1542,7 @@ export function buildChatWebviewHtml(): string {
         }
         const canManage = amAdmin || targetCh.createdByUserId === state.myUserId;
         const members = room.memberProfiles || [];
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>⚙ Manage Sub-Group · #' + esc(targetCh.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">WhatsApp Community sub-group settings — rename, add/remove members, exit sub-group, or permanently remove this sub-group.</div>'
           + (canManage
@@ -1430,7 +1569,7 @@ export function buildChatWebviewHtml(): string {
         const members = room.memberProfiles || [];
         const admins = room.adminUserIds || [room.hostUserId];
         const pendingNameReqs = ((state.bundle && state.bundle.nameRequests) || []).filter((r) => r.status === 'pending');
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>💬 Group Info · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Manage workspace overview, WhatsApp-style admin roles, locked display names, connected AI models, and room deletion.</div>'
           + '<div class="stat-grid">'
@@ -1527,7 +1666,7 @@ export function buildChatWebviewHtml(): string {
       if (drawer === 'invite' && room) {
         const t = state.tunnel;
         const live = t.status === 'running';
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>🌐 Invite Friends · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Share an encrypted 256-bit <code>wsvs1:...</code> invite token. For friends on different Wi-Fi / networks, turn on <strong>Go Live</strong> first so your room gets a verified public tunnel.</div>'
           + '<div class="row">'
@@ -1555,11 +1694,11 @@ export function buildChatWebviewHtml(): string {
         const agy = state.agyStatus || {};
         const groups = agy.groups || [];
         const tu = state.tokenUsage;
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head">'
           + '<span>Usage</span>'
           + '<div style="display:flex;gap:4px;align-items:center;">'
-          + '<button class="tbtn" id="doRefreshQuota" title="Refresh live Antigravity quota">↻ Refresh</button>'
+          + '<button class="tbtn" id="doRefreshQuota" data-tip="Refresh live Antigravity quota">↻ Refresh</button>'
           + '<button class="tbtn" data-close-drawer>✕</button>'
           + '</div></div>'
           + '<div class="drawer-desc">Live cross-platform Antigravity account limits synced directly from your Google account across Antigravity App, Web, CLI &amp; VS Code.</div>'
@@ -1610,7 +1749,7 @@ export function buildChatWebviewHtml(): string {
         const addedIds = new Set((room && room.aiModels || []).map((m) => m.id));
         const agy = state.agyStatus || {};
         const lAi = state.localAiStatus || {};
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>✦ AI Models (Local GPU Priority + Cloud)</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc"><strong>Local GPU Coding AI</strong> runs first with full read/write/shell permissions and <strong>4 concurrent slots</strong> — shared with all teammates in Main GC AND their private <code>🔒 Solo AI</code> chats (zero cloud queue lag!). Mention <code>@local-coder</code>, <code>@neon</code>, <code>@carbon</code>, etc.</div>'
           + '<div class="gpu-banner">'
@@ -1667,7 +1806,7 @@ export function buildChatWebviewHtml(): string {
       }
 
       if (drawer === 'poll' && room) {
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>📊 Create Group Poll</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Start a live WhatsApp-style poll in <strong>#' + esc(state.activeChannelId) + '</strong>. Everyone sees vote percentages update in real time.</div>'
           + '<input id="pollQuestion" class="field" placeholder="Ask a question (e.g. Which backend stack for v2?)" />'
@@ -1685,7 +1824,7 @@ export function buildChatWebviewHtml(): string {
       if (drawer === 'schedule' && room) {
         const schedules = (state.bundle && state.bundle.schedules) || [];
         const aiList = room.aiModels || [];
-        return '<div class="drawer">'
+        return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>⏰ Scheduled AI Prompts</span><button class="tbtn" data-close-drawer>✕</button></div>'
           + '<div class="drawer-desc">Automatically send a prompt to an AI model in this channel after a delay or on a recurring interval (e.g. automated standups, build checks, or reminders).</div>'
           + '<div class="row">'
@@ -1763,7 +1902,7 @@ export function buildChatWebviewHtml(): string {
         }
         const isMe = m.senderType === 'human' && m.senderId === state.myUserId;
         const isAi = m.senderType === 'ai';
-        const rowCls = isMe ? 'me' : (isAi ? 'ai' : 'other');
+        const rowCls = isMe ? 'me' : (isAi ? (m.isError ? 'ai err' : 'ai') : 'other');
         const quoted = m.replyToId ? byId.get(m.replyToId) : null;
         const isSenderOwner = m.senderId === bundle.room.hostUserId;
         const isSenderAdmin = m.senderId && admins.includes(m.senderId);
@@ -1928,22 +2067,22 @@ export function buildChatWebviewHtml(): string {
       // Top Header
       html += '<div class="topbar">'
         + '<div class="top-left">'
-        + '<div class="xc-badge" title="Workspace (XC)">XC</div>'
+        + '<div class="xc-badge" data-tip="Workspace (XC)">XC</div>'
         + (state.rooms.length
           ? '<select id="roomSelect" class="room-select">'
             + state.rooms.map((r) => '<option value="' + esc(r.key) + '"' + (r.key === state.activeRoomKey ? ' selected' : '') + '>#' + esc(r.name) + (r.kind === 'remote' ? ' ↗' : '') + '</option>').join('')
             + '</select>'
           : '<span style="font-weight:700;">Workspace (XC)</span>')
         + (room
-          ? '<button class="info-chip ' + (drawer === 'info' ? 'active' : '') + '" data-drawer="info" title="Group Info, Members, Admins &amp; Delete GC">'
+          ? '<button class="info-chip ' + (drawer === 'info' ? 'active' : '') + '" data-drawer="info" data-tip="Group Info, Members, Admins &amp; Delete GC">'
             + '<span class="dot ' + (room.connected ? '' : 'off') + '"></span>'
             + '<span>' + (room.onlineUserIds || []).length + '/' + (room.members || []).length + '</span>'
             + '<span>▾</span></button>'
           : '')
         + '</div>'
         + '<div class="icon-row">'
-        + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" title="Shared Project Files &amp; Offline Mirror Sync">📁 Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
-        + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" title="Live Cross-Platform Antigravity Usage">'
+        + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">📁 Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
+        + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" data-tip="Live Cross-Platform Antigravity Usage">'
         + ringSvg(quotaBadge.pct, quotaBadge.disabled, 16)
         + '<span>' + esc(quotaBadge.text) + '</span></button>'
         + (room ? '<button class="tbtn ' + (drawer === 'invite' ? 'active' : '') + '" data-drawer="invite">Invite</button>' : '')
@@ -1955,20 +2094,26 @@ export function buildChatWebviewHtml(): string {
       // Channel Tabs Bar (WhatsApp Communities style with quick sub-group manage/remove!)
       if (room) {
         const amAdmin = isAmAdmin();
+        const baseModelObj = room.baseModelId ? (room.aiModels || []).find((m) => m.id === room.baseModelId) : null;
+        const baseMention = baseModelObj ? baseModelObj.mention : '@local-coder';
+        const baseAuto = Boolean(room.baseModelAutoReply);
         html += '<div class="chan-bar">'
           + channels.map((c) => {
             const isActive = state.activeChannelId === c.id;
             const isSub = c.kind === 'subgroup';
             const canManage = isSub && (amAdmin || c.createdByUserId === state.myUserId);
             return '<span class="chan-tab-wrap">'
-              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" title="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + '</button>'
-              + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" title="Manage sub-group members &amp; settings">⚙</button>' : '')
-              + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" title="Remove sub-group">✕</button>' : '')
-              + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" title="Exit sub-group">↪</button>' : '')
+              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" data-tip="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + '</button>'
+              + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" data-tip="Manage sub-group members &amp; settings">⚙</button>' : '')
+              + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" data-tip="Remove sub-group">✕</button>' : '')
+              + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" data-tip="Exit sub-group">↪</button>' : '')
               + '</span>';
           }).join('')
           + '<button class="chan-tab solo ' + (state.activeChannelId === 'solo' ? 'active' : '') + '" data-chan="solo">🔒 Solo AI</button>'
           + '<button class="chan-tab" data-drawer="channel">+ Sub-Group</button>'
+          + (state.activeChannelId === 'general' && (room.baseModelId || (room.aiModels || []).some((m) => m.provider === 'local-openai'))
+            ? '<button class="base-ai-pill ' + (baseAuto ? '' : 'off') + '" id="btnToggleBaseAuto" data-tip="' + (amAdmin ? 'Click to toggle automatic base AI replies in #general (when ON, messages reply automatically without @mention)' : 'Base AI for #general (Admin controls Auto ON/OFF)') + '">⚡ Base: ' + esc(baseMention) + ' · Auto: ' + (baseAuto ? 'ON' : 'OFF') + '</button>'
+            : '')
           + '</div>';
       }
 
@@ -2016,13 +2161,13 @@ export function buildChatWebviewHtml(): string {
           + '<textarea id="msgInput" rows="1" placeholder="' + (state.activeChannelId === 'solo' ? 'Ask your private AI anything, or paste screenshot (Ctrl+V)...' : 'Message #' + esc(state.activeChannelId) + ', @mention AI, or paste screenshot (Ctrl+V)...') + '">' + esc(draftText) + '</textarea>'
           + '<div class="composer-bar">'
           + '<div class="composer-tools">'
-          + '<button class="pill-mini" id="btnPickImage" title="Attach image or screenshot (or press Ctrl+V)">📎 Image</button>'
-          + '<button class="pill-mini" id="btnAddSel" title="Insert active VS Code selection">+ Code</button>'
-          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" title="Create interactive WhatsApp poll">📊 Poll</button>' : '')
-          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" title="Schedule AI prompts">⏰ Schedule</button>' : '')
+          + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">📎 Image</button>'
+          + '<button class="pill-mini" id="btnAddSel" data-tip="Insert active VS Code selection">+ Code</button>'
+          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive WhatsApp poll">📊 Poll</button>' : '')
+          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" data-tip="Schedule AI prompts">⏰ Schedule</button>' : '')
           + aiChips.map((m) => '<button class="pill-mini" data-insert-mention="' + esc(m.mention) + '">✦ ' + esc(m.mention) + '</button>').join('')
           + '</div>'
-          + '<button id="sendBtn" class="send-btn" title="Send message">'
+          + '<button id="sendBtn" class="send-btn" data-tip="Send message">'
           + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>'
           + '</button>'
           + '</div></div></div>';
@@ -2051,6 +2196,7 @@ export function buildChatWebviewHtml(): string {
       }
       const stream = document.getElementById('stream');
       if (stream) stream.scrollTop = wasNearBottom ? stream.scrollHeight : prevScrollTop;
+      lastRenderedDrawer = drawer;
     }
 
     function updateAutocomplete(textarea) {
@@ -2270,7 +2416,76 @@ export function buildChatWebviewHtml(): string {
       if (doGitSync) doGitSync.addEventListener('click', () => vscode.postMessage({ type: 'gitSyncNow' }));
 
       const doRefreshFiles = document.getElementById('doRefreshFiles');
-      if (doRefreshFiles) doRefreshFiles.addEventListener('click', () => vscode.postMessage({ type: 'refreshFiles' }));
+      if (doRefreshFiles) {
+        doRefreshFiles.addEventListener('click', () => {
+          if (selectedFilePeerId) {
+            vscode.postMessage({ type: 'browsePeerFiles', peerUserId: selectedFilePeerId });
+          } else {
+            vscode.postMessage({ type: 'refreshFiles' });
+          }
+        });
+      }
+
+      const doUploadFiles = document.getElementById('doUploadFiles');
+      if (doUploadFiles) {
+        doUploadFiles.addEventListener('click', () => {
+          vscode.postMessage({ type: 'uploadProjectFiles', peerUserId: selectedFilePeerId || '' });
+        });
+      }
+
+      const doUploadFolder = document.getElementById('doUploadFolder');
+      if (doUploadFolder) {
+        doUploadFolder.addEventListener('click', () => {
+          vscode.postMessage({ type: 'uploadProjectFolder', peerUserId: selectedFilePeerId || '' });
+        });
+      }
+
+      document.querySelectorAll('[data-file-peer]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const peerId = btn.getAttribute('data-file-peer') || '';
+          selectedFilePeerId = peerId;
+          if (peerId) {
+            vscode.postMessage({ type: 'browsePeerFiles', peerUserId: peerId });
+          } else {
+            vscode.postMessage({ type: 'refreshFiles' });
+          }
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-open-peer-file]').forEach((row) => {
+        row.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'openPeerFile',
+            peerUserId: row.getAttribute('data-peer-id'),
+            peerName: row.getAttribute('data-peer-name'),
+            path: row.getAttribute('data-open-peer-file'),
+          });
+        });
+      });
+
+      const doPickMyShareFolder = document.getElementById('doPickMyShareFolder');
+      if (doPickMyShareFolder) {
+        doPickMyShareFolder.addEventListener('click', () => {
+          vscode.postMessage({ type: 'shareMyFolder', pickNew: true });
+        });
+      }
+
+      const chkAllowTeamPeerFs = document.getElementById('chkAllowTeamPeerFs');
+      if (chkAllowTeamPeerFs) {
+        chkAllowTeamPeerFs.addEventListener('change', () => {
+          vscode.postMessage({ type: 'shareMyFolder', writable: Boolean(chkAllowTeamPeerFs.checked) });
+        });
+      }
+
+      const btnToggleBaseAuto = document.getElementById('btnToggleBaseAuto');
+      if (btnToggleBaseAuto) {
+        btnToggleBaseAuto.addEventListener('click', () => {
+          if (!isAmAdmin()) return showToast('Only Group Admins can toggle Auto Base AI replies.');
+          const r = state.bundle && state.bundle.room;
+          vscode.postMessage({ type: 'updateRoomSettings', baseModelAutoReply: !(r && r.baseModelAutoReply) });
+        });
+      }
 
       const fileFilterInput = document.getElementById('fileFilterInput');
       if (fileFilterInput) {
@@ -2667,8 +2882,15 @@ export function buildChatWebviewHtml(): string {
         if (prevKey !== state.activeRoomKey) {
           liveStreams = {};
           typingPeers = {};
+          selectedFilePeerId = '';
+          peerManifests = {};
         }
         render();
+      } else if (msg.type === 'peerFilesLoaded') {
+        if ((!msg.roomKey || msg.roomKey === state.activeRoomKey) && msg.peerUserId) {
+          peerManifests[msg.peerUserId] = msg.manifest;
+          render();
+        }
       } else if (msg.type === 'agyStatus') {
         state.agyStatus = msg.agyStatus;
         render();
@@ -2718,6 +2940,70 @@ export function buildChatWebviewHtml(): string {
         showToast(msg.message);
       }
     });
+
+    // Sleek VS Code-aesthetic edge-clamped hover tooltip
+    (function setupGcTooltip() {
+      let tipEl = null;
+      let hideTimer = null;
+      let activeTarget = null;
+
+      function ensureTip() {
+        if (!tipEl) {
+          tipEl = document.createElement('div');
+          tipEl.id = 'gc-tooltip';
+          tipEl.className = 'gc-tooltip';
+          document.body.appendChild(tipEl);
+        }
+        return tipEl;
+      }
+
+      function positionTip(el, target) {
+        const rect = target.getBoundingClientRect();
+        const tipRect = el.getBoundingClientRect();
+        const pad = 8;
+        let left = rect.left + (rect.width - tipRect.width) / 2;
+        left = Math.max(pad, Math.min(window.innerWidth - tipRect.width - pad, left));
+        let top = rect.bottom + 7;
+        if (top + tipRect.height + pad > window.innerHeight) {
+          top = Math.max(pad, rect.top - tipRect.height - 7);
+        }
+        el.style.left = Math.round(left) + 'px';
+        el.style.top = Math.round(top) + 'px';
+      }
+
+      document.addEventListener('mouseover', (e) => {
+        const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+        if (!t) return;
+        const text = t.getAttribute('data-tip');
+        if (!text) return;
+        if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+        activeTarget = t;
+        const el = ensureTip();
+        el.textContent = text;
+        el.style.left = '-9999px';
+        el.style.top = '-9999px';
+        el.classList.add('visible');
+        positionTip(el, t);
+      });
+
+      document.addEventListener('mouseout', (e) => {
+        if (!activeTarget) return;
+        const related = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('[data-tip]') : null;
+        if (related === activeTarget) return;
+        activeTarget = null;
+        if (tipEl) tipEl.classList.remove('visible');
+      });
+
+      document.addEventListener('mousedown', () => {
+        activeTarget = null;
+        if (tipEl) tipEl.classList.remove('visible');
+      });
+
+      window.addEventListener('scroll', () => {
+        if (tipEl) tipEl.classList.remove('visible');
+        activeTarget = null;
+      }, true);
+    })();
 
     vscode.postMessage({ type: 'ready' });
   </script>

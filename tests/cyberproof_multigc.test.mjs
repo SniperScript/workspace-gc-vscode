@@ -1269,3 +1269,251 @@ test('8. v0.5.0: Shared File Explorer, Offline Auto Pull/Push Mirror, True Multi
     fs.rmSync(f2StoreDir, { recursive: true, force: true });
   }
 });
+
+test('9. v0.6.0: Avatar/Tooltip UI fixes, Gemini thought_signature, Local AI Vision-Safe, Duplicate IDs, Peer Shared R/W, Remote AI Stream/Error Sync & Base AI Auto-Reply', async () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const { runGeminiLoop, runOpenAiCompatLoop } = require('../out/ai.js');
+
+  // 1. Verify UNDEFINEDA avatar regex bug is fixed & zero native title= tooltips remain
+  const html = buildChatWebviewHtml();
+  assert.doesNotMatch(html, /title="/);
+  assert.match(html, /gc-tooltip/);
+  assert.match(html, /drawer-open-anim/);
+  const initMatch = html.match(/function initials\(name\)\s*\{[\s\S]*?\n\s{4}\}/);
+  assert.ok(initMatch, 'initials() function must exist in webviewHtml');
+  const evalInitials = new Function(`${initMatch[0]}; return initials;`)();
+  assert.equal(evalInitials('sahaa'), 'SA');
+  assert.equal(evalInitials('Aditya Saha'), 'AS');
+  assert.equal(evalInitials('   '), '?');
+
+  // 2. Verify Gemini 3.x thoughtSignature preservation on functionCall parts across multi-step tool loop
+  let gemStep = 0;
+  let step2SawThoughtSig = false;
+  const mockGemSig = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      gemStep += 1;
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      if (gemStep === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [
+                    {
+                      functionCall: { name: 'list_files', args: {} },
+                      thoughtSignature: 'sig_gemini3_abc123',
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      const contentsStr = JSON.stringify(body.contents || []);
+      if (contentsStr.includes('sig_gemini3_abc123')) {
+        step2SawThoughtSig = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Tool step 2 succeeded with thoughtSignature!' }] } }],
+          }),
+        );
+      } else {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 400, message: 'Function call is missing a thought_signature' } }));
+      }
+    });
+  });
+
+  // 3. Mock local llama-server that strictly REJECTS image_url with HTTP 500 mmproj error + handles base AI auto-reply
+  let localSawImageUrl = false;
+  const mockLocalTextOnly = http.createServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'Qwen2.5-Coder-7B-Instruct-OBLITERATED' }] }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      if (bodyStr.includes('image_url')) {
+        localSawImageUrl = true;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'image input is not supported - hint: provide the mmproj' } }));
+        return;
+      }
+      const body = JSON.parse(bodyStr);
+      const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: `Text-only OK: ${String(lastUser).slice(0, 80)}` } }],
+        }),
+      );
+    });
+  });
+
+  await new Promise((r) => mockGemSig.listen(0, '127.0.0.1', r));
+  await new Promise((r) => mockLocalTextOnly.listen(0, '127.0.0.1', r));
+  const gemPort = mockGemSig.address().port;
+  const localPort = mockLocalTextOnly.address().port;
+  const localUrl = `http://127.0.0.1:${localPort}/v1`;
+
+  const hostDir = mkTempDir('v6-host');
+  const f1Dir = mkTempDir('v6-f1');
+  const hostProj = mkTempDir('v6-host-proj');
+  const f1Share = mkTempDir('v6-f1-share');
+  fs.writeFileSync(path.join(f1Share, 'notes.txt'), 'hello from FriendOne PC\n');
+  fs.writeFileSync(path.join(f1Share, '.env'), 'SECRET=never-expose\n');
+
+  const mkNode = (storeDir, withLocal) => {
+    const s = new WorkspaceGcStore(storeDir);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: () => ({
+        ollamaUrl: 'http://127.0.0.1:65530',
+        lmStudioUrl: 'http://127.0.0.1:65530/v1',
+        localAiUrl: withLocal ? localUrl : 'http://127.0.0.1:65530/v1',
+        customOpenAiUrl: '',
+        customOpenAiModel: '',
+        googleCloudProject: '',
+        googleOAuthClientId: '',
+      }),
+      getRequireSelfApproval: () => true,
+      getLocalAiFullPerms: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+
+  const host = mkNode(hostDir, true);
+  const f1 = mkNode(f1Dir, false);
+
+  try {
+    // 2. Run Gemini tool loop with thoughtSignature
+    const gemRes = await runGeminiLoop({
+      modelId: 'gemini-3.5-flash',
+      secrets: { ...emptySecrets(), geminiApiKey: 'test-key' },
+      googleCloudProject: '',
+      systemPrompt: 'sys',
+      history: [{ role: 'user', text: 'list files' }],
+      hasFolder: true,
+      invokeTool: async () => ({ ok: true, output: '["README.md"]' }),
+      thoughts: [],
+      onStatus: () => {},
+      baseUrlOverride: `http://127.0.0.1:${gemPort}`,
+    });
+    assert.equal(step2SawThoughtSig, true);
+    assert.match(gemRes.content, /thoughtSignature/);
+
+    // 3. Run Local OpenAI server with PNG attachment -> strips image_url automatically, zero HTTP 500!
+    const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const localRes = await runOpenAiCompatLoop({
+      baseUrl: localUrl,
+      apiKey: 'local',
+      modelId: 'Qwen2.5-Coder-7B-Instruct-OBLITERATED',
+      systemPrompt: 'sys',
+      history: [
+        {
+          role: 'user',
+          text: 'Check this screenshot please',
+          attachments: [{ id: 'a1', kind: 'image', name: 'shot.png', mimeType: 'image/png', dataBase64: tinyPngB64 }],
+        },
+      ],
+      hasFolder: false,
+      invokeTool: async () => ({ ok: true, output: '' }),
+      thoughts: [],
+      onStatus: () => {},
+    });
+    assert.equal(localSawImageUrl, false);
+    assert.match(localRes.content, /Image attached: shot\.png/);
+
+    // 4. Duplicate Participant ID Prevention on rejoin using deviceId (even without existingUserId!)
+    await host.fed.initialize('HostOwner');
+    await f1.fed.initialize('FriendOne');
+    const room = host.fed.createHostedRoom({ name: 'SyncV6', folderPath: hostProj });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const j1 = await f1.fed.joinRemoteRoomByToken(invite, 'FriendOne');
+    const roomSecret = decodeInviteToken(invite).s;
+    const f1DeviceId = f1.fed.getLocalUser().deviceId || f1.fed.getLocalUser().id;
+    assert.ok(f1DeviceId);
+    const rejoinRes = await fetch(`http://127.0.0.1:${host.hub.getPort()}/api/rooms/${room.id}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomSecret, name: 'FriendOne', deviceId: f1DeviceId }),
+    });
+    assert.equal(rejoinRes.status, 200);
+    assert.equal(host.store.getHostedRoom(room.id).members.length, 2, 'Duplicate member created on deviceId rejoin!');
+
+    // 5. Bidirectional Peer Shared Folder RPC over WS (Host lists/reads/writes FriendOne's folder; jail blocks .env & ../)
+    await waitFor(async () => host.hub.getOnlineUserIdsForRoom(room.id).length >= 2);
+    f1.fed.setPeerShareFolder(j1.key, { sharedFolderPath: f1Share, allowTeamPeerFs: true });
+    const f1RemoteUid = f1.store.getJoinedRemoteRoom(j1.key).myRemoteUserId;
+    await waitFor(async () => host.hub.getRoomPeerShares(room.id).some((s) => s.userId === f1RemoteUid));
+
+    const peerManifest = await host.fed.fetchPeerFiles(room.key, f1RemoteUid);
+    assert.ok(peerManifest.files.some((f) => f.path === 'notes.txt'));
+    assert.equal(peerManifest.files.some((f) => f.path === '.env'), false);
+
+    const peerRead = await host.fed.readPeerFile(room.key, f1RemoteUid, 'notes.txt');
+    assert.equal(peerRead.content, 'hello from FriendOne PC\n');
+
+    await host.fed.writePeerFile(room.key, f1RemoteUid, 'from_host.ts', 'export const ok = true;\n', 'utf8');
+    assert.equal(fs.readFileSync(path.join(f1Share, 'from_host.ts'), 'utf8'), 'export const ok = true;\n');
+
+    await assert.rejects(() => host.fed.readPeerFile(room.key, f1RemoteUid, '.env'));
+    await assert.rejects(() => host.fed.readPeerFile(room.key, f1RemoteUid, '../secret.txt'));
+
+    // 6. Remote AI live ai_stream WS relay + error reply visibility on Host
+    const receivedStreams = [];
+    host.fed.on('changed', (_roomKey, ev) => {
+      if (ev && ev.type === 'message_stream') receivedStreams.push(ev);
+    });
+    f1.fed.sendRemoteAiStream(j1.key, {
+      channelId: 'general',
+      streamId: 'remote_neon_1',
+      senderName: 'Gemini Neon (FriendOne)',
+      text: 'Streaming live from friend PC...',
+      done: false,
+    });
+    await waitFor(async () => receivedStreams.some((s) => s.streamId === 'remote_neon_1'));
+
+    await f1.fed.postRemoteAiReply(j1.key, {
+      channelId: 'general',
+      modelId: 'agy-cli:neon',
+      modelLabel: 'Gemini Neon',
+      content: 'Remote Neon error: test visibility on Host',
+      isError: true,
+    });
+    const hostMsgs = host.store.listMessages(room.id);
+    assert.ok(hostMsgs.some((m) => m.content.includes('Remote Neon error: test visibility on Host')));
+
+    // 7. #general baseModelAutoReply auto-triggers Host's @local-coder without @mention
+    const localModelId = `local-openai:${localUrl}|Qwen2.5-Coder-7B-Instruct-OBLITERATED`;
+    await host.hub.addAiToHostedRoom(room.id, localModelId, false);
+    await host.fed.updateRoomSettings(room.key, { baseModelId: localModelId, baseModelAutoReply: true });
+    await f1.fed.sendMessage(j1.key, 'Plain message in general with auto base AI');
+    await waitFor(async () =>
+      host.store.listMessages(room.id).some((m) => m.senderType === 'ai' && m.content.includes('Text-only OK:')),
+    );
+  } finally {
+    await f1.fed.shutdown();
+    await host.fed.shutdown();
+    await new Promise((r) => mockGemSig.close(r));
+    await new Promise((r) => mockLocalTextOnly.close(r));
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(f1Dir, { recursive: true, force: true });
+    fs.rmSync(hostProj, { recursive: true, force: true });
+    fs.rmSync(f1Share, { recursive: true, force: true });
+  }
+});

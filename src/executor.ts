@@ -23,6 +23,8 @@ export const READ_ONLY_TOOLS = new Set([
   'search_code',
   'git_status',
   'git_diff',
+  'peer_list_files',
+  'peer_read_file',
 ]);
 
 function runGit(cwd: string, args: string[]): { ok: boolean; output: string } {
