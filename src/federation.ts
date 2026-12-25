@@ -4,6 +4,7 @@ import { performRemoteJoin, RemoteRoomClient } from './remoteClient';
 import { decodeInviteToken, encodeInviteToken } from './security';
 import { WorkspaceGcStore } from './store';
 import type {
+  ChatAttachment,
   ChatMessage,
   JoinedRemoteRoomRecord,
   RoomApproval,
@@ -182,6 +183,7 @@ export class FederationManager extends EventEmitter {
     content: string,
     replyToId: string | null = null,
     channelId = 'general',
+    attachments: ChatAttachment[] = [],
   ): Promise<ChatMessage> {
     if (roomKey.startsWith('local:')) {
       const roomId = roomKey.slice('local:'.length);
@@ -191,12 +193,14 @@ export class FederationManager extends EventEmitter {
         content,
         replyToId,
         channelId,
+        undefined,
+        attachments,
       );
       return res.message;
     }
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Not connected to remote Group Chat.');
-    return client.sendMessage(content, replyToId, channelId, this.getLocalUser().name);
+    return client.sendMessage(content, replyToId, channelId, this.getLocalUser().name, attachments);
   }
 
   async createSubgroupChannel(

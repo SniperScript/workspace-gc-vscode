@@ -584,14 +584,148 @@ export function buildChatWebviewHtml(): string {
       font-weight: 600;
     }
     .tok-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       font-size: 10.5px;
-      padding: 1px 6px;
+      padding: 2px 7px;
       border-radius: 99px;
       border: 1px solid var(--gc-border);
-      color: var(--gc-muted);
+      color: var(--gc-fg);
       background: var(--gc-input-bg);
       cursor: pointer;
     }
+    .mini-bar {
+      width: 34px;
+      height: 5px;
+      border-radius: 99px;
+      background: color-mix(in srgb, var(--gc-border) 80%, transparent);
+      overflow: hidden;
+      display: inline-block;
+    }
+    .mini-fill {
+      height: 100%;
+      background: var(--gc-accent);
+      border-radius: 99px;
+      transition: width 160ms ease;
+    }
+    .agy-card {
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid color-mix(in srgb, var(--gc-accent) 45%, var(--gc-border));
+      background: color-mix(in srgb, var(--gc-accent) 8%, var(--gc-input-bg));
+      margin-top: 8px;
+    }
+    .quota-row { margin-top: 6px; }
+    .quota-bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 99px;
+      background: color-mix(in srgb, var(--gc-border) 80%, transparent);
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .quota-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: var(--gc-accent);
+      transition: width 180ms ease;
+    }
+    .quota-fill.warn { background: #e5a00d; }
+    .quota-fill.crit { background: var(--gc-deleted, #f14c4c); }
+    .att-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 4px 0 6px 0;
+    }
+    .att-thumb-wrap {
+      position: relative;
+      display: inline-flex;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--gc-border);
+      background: var(--gc-code-bg);
+    }
+    .att-thumb-wrap img {
+      width: 56px;
+      height: 56px;
+      object-fit: cover;
+      display: block;
+    }
+    .att-rm {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      background: rgba(0,0,0,0.72);
+      color: #fff;
+      border: none;
+      border-radius: 99px;
+      width: 16px;
+      height: 16px;
+      font-size: 10px;
+      cursor: pointer;
+      line-height: 16px;
+      padding: 0;
+    }
+    .msg-attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .msg-img {
+      max-width: 240px;
+      max-height: 180px;
+      border-radius: 6px;
+      border: 1px solid var(--gc-border);
+      cursor: zoom-in;
+      display: block;
+    }
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.84);
+      z-index: 999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      cursor: zoom-out;
+    }
+    .lightbox img {
+      max-width: 96%;
+      max-height: 92%;
+      border-radius: 8px;
+      box-shadow: 0 12px 48px rgba(0,0,0,0.6);
+    }
+    .agy-svg {
+      width: 14px;
+      height: 14px;
+      display: inline-block;
+      vertical-align: -2px;
+      flex-shrink: 0;
+    }
+    .drop-active {
+      outline: 2px dashed var(--gc-accent);
+      outline-offset: -4px;
+    }
+    .stream-card {
+      padding: 6px 2px;
+      border-left: 2px solid var(--gc-accent);
+      padding-left: 9px;
+      margin-top: 4px;
+    }
+    .stream-cursor {
+      display: inline-block;
+      width: 6px;
+      height: 12px;
+      background: var(--gc-accent);
+      margin-left: 2px;
+      vertical-align: -1px;
+      animation: blink 1s steps(2, start) infinite;
+    }
+    @keyframes blink { to { visibility: hidden; } }
   </style>
 </head>
 <body>
@@ -605,24 +739,114 @@ export function buildChatWebviewHtml(): string {
       activeRoomKey: '',
       activeChannelId: 'general',
       soloMessages: [],
-      tokenUsage: { totalPromptTokens: 0, totalCompletionTokens: 0, totalTokens: 0, requestCount: 0, byModel: {}, recent: [] },
+      tokenUsage: {
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        totalThinkingTokens: 0,
+        totalTokens: 0,
+        budgetTokens: 250000,
+        percentUsed: 0,
+        requestCount: 0,
+        byModel: {},
+        recent: [],
+      },
+      agyStatus: { installed: false, binaryPath: '', authenticated: false, quotas: [], checkedAt: '' },
       myUserId: '',
       localUser: { id: '', name: 'Developer', email: '', authProvider: 'local' },
       bundle: null,
       models: [],
       tunnel: { status: 'stopped', publicUrl: '', provider: '', error: '' },
+      tunnelProvider: 'auto',
       inviteToken: '',
       sendWithEnter: true,
       hasGeminiKey: false,
       googleEmail: '',
       drawer: null, // null | 'invite' | 'models' | 'new' | 'join' | 'new-channel'
       replyTo: null,
+      pendingAttachments: [],
+      lightboxSrc: '',
+      streaming: null, // { streamId, senderName, text, channelId }
       expandedTools: {},
       showPins: false,
       toast: '',
       draft: '',
       popupIdx: 0,
     };
+
+    const AGY_ICON_SVG = '<svg class="agy-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2L14.9 9.1L22 12L14.9 14.9L12 22L9.1 14.9L2 12L9.1 9.1L12 2Z" fill="currentColor" opacity="0.95"/></svg>';
+
+    function shortTok(n) {
+      n = Number(n || 0);
+      if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+      if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
+      return String(n);
+    }
+
+    function compressImageFile(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read image.'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Unsupported image format.'));
+          img.onload = () => {
+            const maxDim = 1280;
+            let w = img.naturalWidth || img.width;
+            let h = img.naturalHeight || img.height;
+            if (w > maxDim || h > maxDim) {
+              if (w >= h) { h = Math.round((h * maxDim) / w); w = maxDim; }
+              else { w = Math.round((w * maxDim) / h); h = maxDim; }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, w);
+            canvas.height = Math.max(1, h);
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            let dataUrl = canvas.toDataURL('image/webp', 0.84);
+            let mimeType = 'image/webp';
+            if (!dataUrl.startsWith('data:image/webp')) {
+              dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+              mimeType = 'image/jpeg';
+            }
+            const base64 = dataUrl.split(',')[1] || '';
+            if (base64.length > 900000) {
+              dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+              mimeType = 'image/jpeg';
+            }
+            const finalB64 = dataUrl.split(',')[1] || '';
+            resolve({
+              id: 'att_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+              kind: 'image',
+              name: file.name || 'screenshot.jpg',
+              mimeType,
+              dataBase64: finalB64,
+              width: canvas.width,
+              height: canvas.height,
+            });
+          };
+          img.src = String(reader.result);
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function addImageFiles(fileList) {
+      const imgs = Array.from(fileList || []).filter((f) => f && /^image\//i.test(f.type));
+      if (imgs.length === 0) return;
+      for (const f of imgs) {
+        if (state.pendingAttachments.length >= 4) {
+          state.toast = 'Max 4 attachments per message.';
+          break;
+        }
+        try {
+          const att = await compressImageFile(f);
+          state.pendingAttachments.push(att);
+        } catch (err) {
+          state.toast = err && err.message ? err.message : 'Failed to attach image.';
+        }
+      }
+      render();
+    }
 
     function esc(s) {
       return String(s ?? '')
@@ -842,14 +1066,29 @@ export function buildChatWebviewHtml(): string {
           online +
           '</span>';
       }
+      // Smooth live streaming placeholder (patched directly via DOM on streamDelta!)
+      html += '<div id="live-stream-slot">';
+      if (state.streaming && state.streaming.channelId === activeCh && state.streaming.text) {
+        html +=
+          '<div class="stream-card"><div class="ai-header">' +
+          AGY_ICON_SVG + ' <span>' + esc(state.streaming.senderName) + ' · streaming...</span></div>' +
+          '<div id="live-stream-body">' + renderMarkdown(state.streaming.text) + '<span class="stream-cursor"></span></div></div>';
+      }
+      html += '</div>';
       html += '</div>';
 
       html += '<div class="icon-row">';
       if (room) {
+        const firstAgyQ = (state.agyStatus?.quotas || []).find((q) => typeof q.remainingPercent === 'number');
+        const pillPct = firstAgyQ ? Math.round(firstAgyQ.remainingPercent) : Math.round(state.tokenUsage?.percentUsed || 0);
+        const pillLabel = firstAgyQ
+          ? AGY_ICON_SVG + ' ' + pillPct + '%'
+          : '⚡ ' + shortTok(totalTok) + ' (' + pillPct + '%)';
         html +=
-          '<button class="tok-pill" data-action="toggle-drawer" data-drawer="models" title="Your Token Usage & AI Models">⚡ ' +
-          totalTok.toLocaleString() +
-          ' tok</button>';
+          '<button class="tok-pill" data-action="toggle-drawer" data-drawer="models" title="Antigravity Plan Quota % & Token Usage">' +
+          pillLabel +
+          '<span class="mini-bar"><span class="mini-fill" style="width:' + Math.min(100, Math.max(0, pillPct)) + '%"></span></span>' +
+          '</button>';
         html +=
           '<button class="tbtn ' +
           (state.drawer === 'invite' ? 'active' : '') +
@@ -857,7 +1096,7 @@ export function buildChatWebviewHtml(): string {
         html +=
           '<button class="tbtn ' +
           (state.drawer === 'models' ? 'active' : '') +
-          '" data-action="toggle-drawer" data-drawer="models" title="AI Models & Google Sign-In">AI</button>';
+          '" data-action="toggle-drawer" data-drawer="models" title="Antigravity, AI Models & Quota %">AI</button>';
       }
       html +=
         '<button class="tbtn ' +
@@ -952,12 +1191,14 @@ export function buildChatWebviewHtml(): string {
           '</div>';
 
         if (room.kind === 'hosted') {
+          const curProv = state.tunnelProvider || 'auto';
           html +=
-            '<div class="row-between" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
-            '<div><div style="font-weight:600;">Internet Tunnel (Different Wi-Fi)</div>' +
+            '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
+            '<div class="row-between">' +
+            '<div style="min-width:0;"><div style="font-weight:600;">Internet Tunnel (Different Wi-Fi)</div>' +
             '<div class="muted">' +
             (tunnelLive
-              ? 'Live via ' + esc(state.tunnel.provider) + ' · verified reachable'
+              ? 'Live via <strong>' + esc(state.tunnel.provider) + '</strong> · auto-healed &amp; verified'
               : state.tunnel?.status === 'starting'
                 ? 'Opening & verifying tunnel...'
                 : 'Currently LAN-only · Click Go Live for remote friends') +
@@ -966,7 +1207,15 @@ export function buildChatWebviewHtml(): string {
             (tunnelLive ? 'btn-sec' : 'btn-primary') +
             '" data-action="toggle-tunnel">' +
             (tunnelLive ? 'Stop' : 'Go Live') +
-            '</button></div>';
+            '</button></div>' +
+            '<div class="row" style="margin-top:6px;">' +
+            '<select id="tunnel-provider-select" class="field" style="font-size:11px;">' +
+            '<option value="auto" ' + (curProv === 'auto' ? 'selected' : '') + '>Auto — Persistent Localtunnel + Watchdog (Fastest, Auto-Heals 503)</option>' +
+            '<option value="serveo" ' + (curProv === 'serveo' ? 'selected' : '') + '>Serveo SSH (*.serveousercontent.com)</option>' +
+            '<option value="cloudflared" ' + (curProv === 'cloudflared' ? 'selected' : '') + '>Cloudflared (*.trycloudflare.com)</option>' +
+            '<option value="localtunnel" ' + (curProv === 'localtunnel' ? 'selected' : '') + '>Localtunnel (*.loca.lt)</option>' +
+            '<option value="localhost.run" ' + (curProv === 'localhost.run' ? 'selected' : '') + '>localhost.run (*.lhr.life)</option>' +
+            '</select></div></div>';
 
           if (state.tunnel?.error) {
             html += '<div class="muted" style="color:var(--gc-deleted);margin-top:4px;">' + esc(state.tunnel.error) + '</div>';
@@ -1001,13 +1250,47 @@ export function buildChatWebviewHtml(): string {
         }
         html += '</div>';
       } else if (state.drawer === 'models') {
+        const agy = state.agyStatus || { installed: false, authenticated: false, quotas: [] };
         html +=
           '<div class="drawer">' +
-          '<div class="drawer-head"><span>Identity, Google Auth &amp; AI Models</span><button class="act-btn" data-action="close-drawer">✕</button></div>' +
+          '<div class="drawer-head"><span>' + AGY_ICON_SVG + ' Antigravity, Google Auth &amp; Quota %</span><button class="act-btn" data-action="close-drawer">✕</button></div>' +
           '<div class="row">' +
           '<input id="profile-name-input" class="field" value="' + esc(state.localUser?.name || '') + '" placeholder="Your display name" />' +
           '<button class="btn-sec" data-action="save-profile">Save Name</button>' +
-          '</div>' +
+          '</div>';
+
+        // Official Antigravity Subscription & Quota % Card
+        html += '<div class="agy-card">';
+        if (!agy.installed) {
+          html +=
+            '<div class="row-between"><span style="font-weight:600;">' + AGY_ICON_SVG + ' Google Antigravity Engine</span><span class="muted">Not installed</span></div>' +
+            '<div class="muted" style="margin-top:3px;">Connect your Google AI Pro/Ultra subscription directly to use <strong>Gemini Neon, Carbon, Helium &amp; Orchestrator</strong> with live quota % (no free-key 429 walls).</div>' +
+            '<div class="row" style="margin-top:7px;"><button class="btn-primary" data-action="setup-agy">Install &amp; Sign In Antigravity CLI</button></div>';
+        } else if (!agy.authenticated) {
+          html +=
+            '<div class="row-between"><span style="font-weight:600;">' + AGY_ICON_SVG + ' Google Antigravity Engine</span><span class="muted">Sign-in needed</span></div>' +
+            '<div class="muted" style="margin-top:3px;">Antigravity CLI detected. Sign in once with your Google account to unlock Neon, Carbon &amp; live quota %.</div>' +
+            '<div class="row" style="margin-top:7px;"><button class="btn-primary" data-action="setup-agy">Sign In to Antigravity Account</button><button class="btn-sec" data-action="refresh-quota">Recheck</button></div>';
+        } else {
+          html +=
+            '<div class="row-between"><span style="font-weight:600;">' + AGY_ICON_SVG + ' Antigravity Connected ✓</span><button class="act-btn" data-action="refresh-quota">Refresh Quota</button></div>';
+          if (agy.quotas && agy.quotas.length > 0) {
+            for (const q of agy.quotas) {
+              const pct = typeof q.remainingPercent === 'number' ? q.remainingPercent : 100;
+              const cls = pct <= 15 ? 'crit' : pct <= 35 ? 'warn' : '';
+              html +=
+                '<div class="quota-row">' +
+                '<div class="row-between" style="font-size:11px;"><span>' + esc(q.label) + '</span><span class="muted">' + esc(q.detail) + '</span></div>' +
+                '<div class="quota-bar"><div class="quota-fill ' + cls + '" style="width:' + Math.max(0, Math.min(100, pct)) + '%"></div></div>' +
+                '</div>';
+            }
+          } else {
+            html += '<div class="muted" style="margin-top:4px;">Signed in to Antigravity. Use @neon, @carbon, @helium, @hydrogen or @agy-orchestrator below.</div>';
+          }
+        }
+        html += '</div>';
+
+        html +=
           '<div class="row" style="flex-wrap:wrap;margin-top:8px;">' +
           '<button class="btn-sec" data-action="google-signin">' +
           (state.googleEmail ? 'Google: ' + esc(state.googleEmail) : 'Sign in with Google') +
@@ -1023,13 +1306,15 @@ export function buildChatWebviewHtml(): string {
             '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
             '<div class="row-between"><span style="font-weight:600;">Models for #' +
             esc(room.name) +
-            '</span><label class="muted"><input type="checkbox" id="catchup-check" checked /> Read history on add</label></div>';
+            '</span><label class="muted"><input type="checkbox" id="catchup-check" /> Read history on add</label></div>';
 
           for (const m of state.models) {
             const added = room.aiModels.some((x) => x.id === m.id);
+            const icon = (m.provider === 'agy-cli' || m.provider === 'antigravity') ? AGY_ICON_SVG + ' ' : '';
             html +=
               '<div class="model-item">' +
               '<div style="min-width:0;"><div style="font-weight:600;">' +
+              icon +
               esc(m.label) +
               ' <span class="mention-tag">' +
               esc(m.mention) +
@@ -1040,7 +1325,9 @@ export function buildChatWebviewHtml(): string {
                 ? '<button class="btn-sec" data-action="remove-ai" data-mid="' + esc(m.id) + '">Added ✕</button>'
                 : m.ready
                   ? '<button class="btn-primary" data-action="add-ai" data-mid="' + esc(m.id) + '">Add</button>'
-                  : '<button class="btn-sec" data-action="set-provider-key" data-prov="' + esc(m.provider) + '">Configure</button>') +
+                  : m.provider === 'agy-cli'
+                    ? '<button class="btn-sec" data-action="setup-agy">Sign In</button>'
+                    : '<button class="btn-sec" data-action="set-provider-key" data-prov="' + esc(m.provider) + '">Configure</button>') +
               '</div>';
           }
           html += '</div>';
@@ -1048,11 +1335,13 @@ export function buildChatWebviewHtml(): string {
           html +=
             '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
             '<div style="font-weight:600;margin-bottom:4px;">Your Personal Models (Your Tokens Only)</div>' +
-            '<div class="muted" style="margin-bottom:6px;">When you @mention a model here or chat in 🔒 Solo AI, it runs locally using YOUR own Google/Gemini/Local credentials — never the Host’s tokens.</div>';
+            '<div class="muted" style="margin-bottom:6px;">When you @mention a model here or chat in 🔒 Solo AI, it runs locally using YOUR own Antigravity / Google / Local credentials — never the Host’s tokens.</div>';
           for (const m of state.models) {
+            const icon = (m.provider === 'agy-cli' || m.provider === 'antigravity') ? AGY_ICON_SVG + ' ' : '';
             html +=
               '<div class="model-item">' +
               '<div style="min-width:0;"><div style="font-weight:600;">' +
+              icon +
               esc(m.label) +
               ' <span class="mention-tag">' +
               esc(m.mention) +
@@ -1061,31 +1350,53 @@ export function buildChatWebviewHtml(): string {
               '</div></div>' +
               (m.ready
                 ? '<span class="muted">Ready ✓</span>'
-                : '<button class="btn-sec" data-action="set-provider-key" data-prov="' + esc(m.provider) + '">Configure</button>') +
+                : m.provider === 'agy-cli'
+                  ? '<button class="btn-sec" data-action="setup-agy">Sign In</button>'
+                  : '<button class="btn-sec" data-action="set-provider-key" data-prov="' + esc(m.provider) + '">Configure</button>') +
               '</div>';
           }
           html += '</div>';
         }
 
-        // Personal Token Usage Dashboard
-        const tu = state.tokenUsage || { totalPromptTokens: 0, totalCompletionTokens: 0, totalTokens: 0, requestCount: 0, byModel: {} };
+        // Personal Token Budget % Dashboard
+        const tu = state.tokenUsage || {
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          totalThinkingTokens: 0,
+          totalTokens: 0,
+          budgetTokens: 250000,
+          percentUsed: 0,
+          requestCount: 0,
+          byModel: {},
+        };
+        const budPct = Math.max(0, Math.min(100, Number(tu.percentUsed || 0)));
+        const budCls = budPct >= 85 ? 'crit' : budPct >= 60 ? 'warn' : '';
         html +=
           '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--gc-border);">' +
-          '<div class="row-between"><span style="font-weight:600;">Your Token Usage</span><span class="muted">' +
-          tu.totalTokens.toLocaleString() +
-          ' total (' + tu.requestCount + ' calls)</span></div>' +
-          '<div class="muted" style="margin-top:2px;">Input: ' +
+          '<div class="row-between"><span style="font-weight:600;">Your Token Budget</span>' +
+          '<span class="muted">' + shortTok(tu.totalTokens) + ' / ' + shortTok(tu.budgetTokens || 250000) + ' (<strong>' + budPct + '%</strong>) ' +
+          '<button class="act-btn" data-action="reset-usage" title="Reset local token usage counter">Reset</button></span></div>' +
+          '<div class="quota-bar"><div class="quota-fill ' + budCls + '" style="width:' + budPct + '%"></div></div>' +
+          '<div class="muted" style="margin-top:4px;font-size:11px;">Input: ' +
           tu.totalPromptTokens.toLocaleString() +
           ' · Output: ' +
           tu.totalCompletionTokens.toLocaleString() +
-          '</div>';
+          ' · Thinking: ' +
+          (tu.totalThinkingTokens || 0).toLocaleString() +
+          ' · ' +
+          tu.requestCount +
+          ' calls</div>';
         for (const [mName, stats] of Object.entries(tu.byModel || {})) {
+          const share = tu.totalTokens > 0 ? Math.round((stats.total / tu.totalTokens) * 100) : 0;
           html +=
-            '<div class="row-between muted" style="margin-top:3px;font-size:11px;"><span>' +
+            '<div class="quota-row">' +
+            '<div class="row-between muted" style="font-size:11px;"><span>' +
             esc(mName) +
             ' (' + stats.calls + 'x)</span><span>' +
             stats.total.toLocaleString() +
-            ' tok</span></div>';
+            ' tok (' + share + '%)</span></div>' +
+            '<div class="quota-bar" style="height:4px;"><div class="quota-fill" style="width:' + share + '%"></div></div>' +
+            '</div>';
         }
         html += '</div>';
         html += '</div>';
@@ -1248,7 +1559,18 @@ export function buildChatWebviewHtml(): string {
               esc(replied.content.slice(0, 75)) +
               '</div>';
           }
-          html += renderMarkdown(msg.content) + '</div>';
+          html += renderMarkdown(msg.content);
+          if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+            html += '<div class="msg-attachments">';
+            for (const att of msg.attachments) {
+              if (att.kind === 'image' && att.dataBase64) {
+                const src = 'data:' + esc(att.mimeType) + ';base64,' + att.dataBase64;
+                html += '<img class="msg-img" src="' + src + '" alt="' + esc(att.name || 'image') + '" data-action="zoom-img" />';
+              }
+            }
+            html += '</div>';
+          }
+          html += '</div>';
           html += reactHtml;
           html +=
             '<div class="msg-actions">' +
@@ -1281,6 +1603,15 @@ export function buildChatWebviewHtml(): string {
             '</div></div>';
         }
       }
+      // Smooth live streaming placeholder (patched directly via DOM on streamDelta!)
+      html += '<div id="live-stream-slot">';
+      if (state.streaming && state.streaming.channelId === activeCh && state.streaming.text) {
+        html +=
+          '<div class="stream-card"><div class="ai-header">' +
+          AGY_ICON_SVG + ' <span>' + esc(state.streaming.senderName) + ' · streaming...</span></div>' +
+          '<div id="live-stream-body">' + renderMarkdown(state.streaming.text) + '<span class="stream-cursor"></span></div></div>';
+      }
+      html += '</div>';
       html += '</div>';
 
       // Status strip
@@ -1319,13 +1650,26 @@ export function buildChatWebviewHtml(): string {
             '<button class="act-btn" data-action="cancel-reply">✕</button></div>';
         }
 
+        if (state.pendingAttachments.length > 0) {
+          html += '<div class="att-strip">';
+          state.pendingAttachments.forEach((att, idx) => {
+            const src = 'data:' + esc(att.mimeType) + ';base64,' + att.dataBase64;
+            html +=
+              '<div class="att-thumb-wrap"><img src="' + src + '" alt="' + esc(att.name) + '" />' +
+              '<button class="att-rm" data-action="rm-att" data-idx="' + idx + '" title="Remove">×</button></div>';
+          });
+          html += '</div>';
+        }
+
         html +=
-          '<textarea id="composer-textarea" class="composer-input" rows="1" placeholder="Ask teammates, @ to mention AI, / for actions">' +
+          '<input id="file-input" type="file" accept="image/*" multiple style="display:none" />' +
+          '<textarea id="composer-textarea" class="composer-input" rows="1" placeholder="Ask teammates, paste image (Ctrl+V), @ to mention AI, / for actions">' +
           esc(state.draft) +
           '</textarea>';
 
         html += '<div class="composer-foot"><div class="chip-row">';
         html +=
+          '<button class="model-chip" data-action="pick-image" title="Attach screenshot or image (or paste with Ctrl+V)">📎 Image</button>' +
           '<button class="model-chip" data-action="attach-selection" title="Insert active VS Code editor selection">+ Selection</button>';
         for (const m of room.aiModels || []) {
           html +=
@@ -1339,9 +1683,16 @@ export function buildChatWebviewHtml(): string {
 
         html +=
           '<button class="send-circle" data-action="send-msg" ' +
-          (state.draft.trim() ? '' : 'disabled') +
+          ((state.draft.trim() || state.pendingAttachments.length > 0) ? '' : 'disabled') +
           ' title="Send">↑</button>';
         html += '</div></div></div>';
+      }
+
+      if (state.lightboxSrc) {
+        html +=
+          '<div class="lightbox" data-action="close-lightbox"><img src="' +
+          esc(state.lightboxSrc) +
+          '" alt="Preview" /></div>';
       }
 
       root.innerHTML = html;
@@ -1376,9 +1727,10 @@ export function buildChatWebviewHtml(): string {
 
     function sendCurrentDraft() {
       const text = state.draft.trim();
-      if (!text) return;
+      const atts = state.pendingAttachments.slice();
+      if (!text && atts.length === 0) return;
       const slash = SLASH_LIST.find((s) => s.cmd === text.toLowerCase());
-      if (slash) {
+      if (slash && atts.length === 0) {
         applyAcSelection('slash', slash.cmd);
         return;
       }
@@ -1386,9 +1738,11 @@ export function buildChatWebviewHtml(): string {
         type: 'sendMessage',
         channelId: state.activeChannelId || 'general',
         content: text,
+        attachments: atts,
         replyToId: state.replyTo ? state.replyTo.id : null,
       });
       state.draft = '';
+      state.pendingAttachments = [];
       state.replyTo = null;
       render();
     }
@@ -1396,6 +1750,43 @@ export function buildChatWebviewHtml(): string {
     document.addEventListener('change', (e) => {
       if (e.target && e.target.id === 'room-switcher') {
         vscode.postMessage({ type: 'selectRoom', roomKey: e.target.value });
+      } else if (e.target && e.target.id === 'tunnel-provider-select') {
+        state.tunnelProvider = e.target.value;
+        if (state.tunnel?.status === 'running') {
+          vscode.postMessage({ type: 'setTunnelProvider', provider: state.tunnelProvider });
+        }
+      } else if (e.target && e.target.id === 'file-input') {
+        addImageFiles(e.target.files);
+        e.target.value = '';
+      }
+    });
+
+    document.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+      const imgFiles = items
+        .filter((it) => it.type && /^image\//i.test(it.type))
+        .map((it) => it.getAsFile())
+        .filter(Boolean);
+      if (imgFiles.length > 0) {
+        e.preventDefault();
+        addImageFiles(imgFiles);
+      }
+    });
+
+    document.addEventListener('dragover', (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault();
+        document.getElementById('app')?.classList.add('drop-active');
+      }
+    });
+    document.addEventListener('dragleave', (e) => {
+      if (!e.relatedTarget) document.getElementById('app')?.classList.remove('drop-active');
+    });
+    document.addEventListener('drop', (e) => {
+      document.getElementById('app')?.classList.remove('drop-active');
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        addImageFiles(e.dataTransfer.files);
       }
     });
 
@@ -1487,7 +1878,25 @@ export function buildChatWebviewHtml(): string {
       } else if (act === 'rotate-invite') {
         vscode.postMessage({ type: 'rotateInvite' });
       } else if (act === 'toggle-tunnel') {
-        vscode.postMessage({ type: 'toggleTunnel' });
+        vscode.postMessage({ type: 'toggleTunnel', provider: state.tunnelProvider || 'auto' });
+      } else if (act === 'setup-agy') {
+        vscode.postMessage({ type: 'installOrLoginAgy' });
+      } else if (act === 'refresh-quota') {
+        vscode.postMessage({ type: 'refreshQuota' });
+      } else if (act === 'reset-usage') {
+        vscode.postMessage({ type: 'resetTokenUsage' });
+      } else if (act === 'pick-image') {
+        document.getElementById('file-input')?.click();
+      } else if (act === 'rm-att') {
+        const idx = Number(btn.dataset.idx);
+        state.pendingAttachments.splice(idx, 1);
+        render();
+      } else if (act === 'zoom-img') {
+        state.lightboxSrc = btn.getAttribute('src') || '';
+        render();
+      } else if (act === 'close-lightbox') {
+        state.lightboxSrc = '';
+        render();
       } else if (act === 'bind-folder') {
         vscode.postMessage({ type: 'bindFolder' });
       } else if (act === 'kick-member') {
@@ -1567,6 +1976,24 @@ export function buildChatWebviewHtml(): string {
       } else if (msg.type === 'state') {
         state = { ...state, ...msg.payload, toast: '' };
         render();
+      } else if (msg.type === 'streamDelta') {
+        const p = msg.payload || {};
+        if (p.done) {
+          state.streaming = null;
+          const slot = document.getElementById('live-stream-slot');
+          if (slot) slot.innerHTML = '';
+        } else if ((p.channelId || 'general') === (state.activeChannelId || 'general')) {
+          state.streaming = { streamId: p.streamId, senderName: p.senderName || 'AI', text: p.text || '', channelId: p.channelId || 'general' };
+          const slot = document.getElementById('live-stream-slot');
+          if (slot) {
+            slot.innerHTML =
+              '<div class="stream-card"><div class="ai-header">' +
+              AGY_ICON_SVG + ' <span>' + esc(state.streaming.senderName) + ' · streaming...</span></div>' +
+              '<div id="live-stream-body">' + renderMarkdown(state.streaming.text) + '<span class="stream-cursor"></span></div></div>';
+            const stream = document.getElementById('msg-stream');
+            if (stream) stream.scrollTop = stream.scrollHeight;
+          }
+        }
       } else if (msg.type === 'appendDraft') {
         state.draft = state.draft ? state.draft + '\\n' + msg.text : msg.text;
         render();

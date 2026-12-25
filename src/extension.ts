@@ -2,6 +2,11 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+  clearAgyCaches,
+  getAgyInstallCommand,
+  probeAgyStatus,
+} from './agyBridge';
+import {
   discoverModels,
   runGooglePkceSignIn,
   runRoomAi,
@@ -16,9 +21,11 @@ import { buildResolvedTheme } from './themeResolver';
 import { RoomsTreeProvider } from './treeView';
 import type {
   AiModelDescriptor,
+  ChatAttachment,
   ProviderSecrets,
   ResolvedVsCodeTheme,
   RoomApproval,
+  TunnelProviderName,
 } from './types';
 import { buildChatWebviewHtml } from './webviewHtml';
 
@@ -55,16 +62,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.registerTextDocumentContentProvider(diffScheme, diffProvider),
   );
 
-  const readSecrets = async (): Promise<ProviderSecrets> => ({
-    geminiApiKey: (await context.secrets.get(SECRET_KEYS.gemini)) || process.env.GEMINI_API_KEY || '',
-    googleAccessToken: (await context.secrets.get(SECRET_KEYS.googleAccess)) || '',
-    googleRefreshToken: (await context.secrets.get(SECRET_KEYS.googleRefresh)) || '',
-    googleUserEmail: (await context.secrets.get(SECRET_KEYS.googleEmail)) || '',
-    chatgptApiKey: (await context.secrets.get(SECRET_KEYS.chatgpt)) || process.env.OPENAI_API_KEY || '',
-    claudeApiKey: (await context.secrets.get(SECRET_KEYS.claude)) || process.env.ANTHROPIC_API_KEY || '',
-    deepseekApiKey: (await context.secrets.get(SECRET_KEYS.deepseek)) || process.env.DEEPSEEK_API_KEY || '',
-    customOpenAiKey: (await context.secrets.get(SECRET_KEYS.customOpenAi)) || '',
-  });
+  let cachedSecrets: ProviderSecrets | null = null;
+  const invalidateSecretsCache = () => {
+    cachedSecrets = null;
+  };
+  const readSecrets = async (): Promise<ProviderSecrets> => {
+    if (cachedSecrets) return cachedSecrets;
+    cachedSecrets = {
+      geminiApiKey: (await context.secrets.get(SECRET_KEYS.gemini)) || process.env.GEMINI_API_KEY || '',
+      googleAccessToken: (await context.secrets.get(SECRET_KEYS.googleAccess)) || '',
+      googleRefreshToken: (await context.secrets.get(SECRET_KEYS.googleRefresh)) || '',
+      googleUserEmail: (await context.secrets.get(SECRET_KEYS.googleEmail)) || '',
+      chatgptApiKey: (await context.secrets.get(SECRET_KEYS.chatgpt)) || process.env.OPENAI_API_KEY || '',
+      claudeApiKey: (await context.secrets.get(SECRET_KEYS.claude)) || process.env.ANTHROPIC_API_KEY || '',
+      deepseekApiKey: (await context.secrets.get(SECRET_KEYS.deepseek)) || process.env.DEEPSEEK_API_KEY || '',
+      customOpenAiKey: (await context.secrets.get(SECRET_KEYS.customOpenAi)) || '',
+    };
+    return cachedSecrets;
+  };
 
   const readAiConfig = (): AiRuntimeConfig => {
     const cfg = vscode.workspace.getConfiguration('workspaceGc');
@@ -223,8 +238,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     for (const m of sorted) {
       const escaped = m.mention.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       if (new RegExp(`(?:^|\\s)${escaped}(?:\\b|$)`).test(lower)) return m;
-      if (m.provider === 'orchestrator' && /(?:^|\\s)@flash(?:\\b|$)/.test(lower)) return m;
-      if (m.provider === 'antigravity' && /(?:^|\\s)@agy(?:\\b|$)/.test(lower)) return m;
+      if (m.provider === 'orchestrator' && /(?:^|\s)@flash(?:\b|$)/.test(lower)) return m;
+      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
     }
     return null;
   };
@@ -278,6 +293,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const toolEvents: Array<{ tool: string; ok: boolean; preview?: string; targetName?: string }> = [];
 
     try {
+      const streamId = `local_stream_${Date.now()}`;
+      let lastEmit = 0;
       const aiRes = await runRoomAi({
         model: picked,
         roomName: channelId === 'solo' ? `${roomName} (Private Solo)` : roomName,
@@ -291,6 +308,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vsCodeLm: vsCodeLmBridge,
         onStatus: (_st, detail) => {
           surface.webview.postMessage({ type: 'toast', message: detail });
+        },
+        onStreamDelta: (_delta, fullText) => {
+          const now = Date.now();
+          if (now - lastEmit >= 65) {
+            lastEmit = now;
+            surface.webview.postMessage({
+              type: 'streamDelta',
+              payload: { roomKey, channelId, streamId, senderName: picked.label, text: fullText, done: false },
+            });
+          }
         },
         invokeTool: async (toolName, toolArgs) => {
           if (READ_ONLY_TOOLS.has(toolName)) {
@@ -390,9 +417,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const targetKey = surface.pinnedRoomKey || activeRoomKey;
     const bundle = targetKey ? await federation.getRoomBundle(targetKey, forceRefresh) : null;
     const secrets = await readSecrets();
-    const models = includeModels
-      ? await discoverModels(secrets, readAiConfig(), vsCodeLmBridge)
-      : undefined;
+    const tokenBudget = vscode.workspace
+      .getConfiguration('workspaceGc')
+      .get<number>('tokenBudget', 250_000);
+    const [models, agyStatus] = await Promise.all([
+      includeModels ? discoverModels(secrets, readAiConfig(), vsCodeLmBridge, forceRefresh) : Promise.resolve(undefined),
+      probeAgyStatus(forceRefresh),
+    ]);
 
     surface.webview.postMessage({
       type: 'state',
@@ -401,7 +432,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         activeRoomKey: targetKey,
         activeChannelId: targetKey ? getActiveChannel(targetKey) : 'general',
         soloMessages: targetKey ? store.listSoloMessages(targetKey) : [],
-        tokenUsage: store.getTokenUsageSummary(),
+        tokenUsage: store.getTokenUsageSummary(tokenBudget),
+        agyStatus,
         myUserId: targetKey ? federation.getMyUserIdForRoom(targetKey) : federation.getLocalUser().id,
         localUser: federation.getLocalUser(),
         bundle,
@@ -428,7 +460,50 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
 
-  federation.on('changed', () => {
+  let agyPollTimer: NodeJS.Timeout | null = null;
+  const runSetupAntigravityCli = async () => {
+    const term = vscode.window.createTerminal({ name: 'Antigravity CLI Setup' });
+    term.show(true);
+    term.sendText(getAgyInstallCommand());
+    vscode.window.showInformationMessage(
+      'Follow the sign-in prompt in the Antigravity CLI Setup terminal — Neon, Carbon & live quota % will appear automatically once signed in.',
+    );
+    if (agyPollTimer) clearInterval(agyPollTimer);
+    let tries = 0;
+    agyPollTimer = setInterval(async () => {
+      tries += 1;
+      clearAgyCaches();
+      const st = await probeAgyStatus(true);
+      if (st.installed && st.authenticated) {
+        if (agyPollTimer) {
+          clearInterval(agyPollTimer);
+          agyPollTimer = null;
+        }
+        await broadcastAllSurfaces(true);
+        vscode.window.showInformationMessage(
+          'Connected to Google Antigravity CLI! Gemini Neon, Carbon & live quota % are now active.',
+        );
+      } else if (tries >= 45 && agyPollTimer) {
+        clearInterval(agyPollTimer);
+        agyPollTimer = null;
+      }
+    }, 4000);
+  };
+
+  federation.on('changed', (roomKey: string, ev?: Record<string, unknown>) => {
+    // Fast-path: stream token deltas straight to Webview without full state rebuild!
+    if (ev && ev.type === 'message_stream') {
+      for (const s of surfaces) {
+        const targetKey = s.pinnedRoomKey || activeRoomKey;
+        if (targetKey === roomKey) {
+          s.webview.postMessage({
+            type: 'streamDelta',
+            payload: { ...ev, roomKey },
+          });
+        }
+      }
+      return;
+    }
     broadcastAllSurfaces(false).catch(() => {});
   });
   federation.on('tunnel_changed', () => {
@@ -465,7 +540,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           surface.webview.postMessage({ type: 'theme', theme: resolveCurrentVsCodeTheme() });
           await pushStateToSurface(surface, true);
         } else if (msg.type === 'refreshModels') {
-          await pushStateToSurface(surface, true);
+          await pushStateToSurface(surface, true, false);
+        } else if (msg.type === 'refreshQuota') {
+          clearAgyCaches();
+          await pushStateToSurface(surface, true, true);
+        } else if (msg.type === 'installOrLoginAgy') {
+          await runSetupAntigravityCli();
+        } else if (msg.type === 'resetTokenUsage') {
+          store.resetTokenUsage();
+          await broadcastAllSurfaces(false);
         } else if (msg.type === 'selectRoom') {
           if (surface.pinnedRoomKey) surface.pinnedRoomKey = msg.roomKey;
           else activeRoomKey = msg.roomKey;
@@ -498,6 +581,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           vscode.window.showInformationMessage(`Joined Group Chat #${joined.name}`);
         } else if (msg.type === 'sendMessage' && roomKey) {
           const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          const attachments = Array.isArray(msg.attachments) ? (msg.attachments as ChatAttachment[]) : [];
           if (chId === 'solo') {
             const me = federation.getLocalUser();
             store.addSoloMessage(roomKey, {
@@ -505,11 +589,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               senderId: me.id,
               senderName: me.name,
               content: String(msg.content || '').trim(),
+              attachments,
             });
             await broadcastAllSurfaces(false);
             runLocalUserAi(roomKey, 'solo', String(msg.content || ''), surface).catch(() => {});
           } else {
-            await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId);
+            await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId, attachments);
             await broadcastAllSurfaces(false);
             // If this is a remote GC and the user mentioned one of THEIR own AI models, run it locally using THEIR tokens!
             if (!roomKey.startsWith('local:') && /@[a-zA-Z0-9_-]+/.test(String(msg.content || ''))) {
@@ -538,19 +623,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'toggleTunnel') {
           const st = hub.getTunnelState();
+          const chosenProvider = (msg.provider || 'auto') as TunnelProviderName;
           if (st.status === 'running') {
             hub.stopTunnel();
           } else {
             await vscode.window.withProgress(
               {
                 location: vscode.ProgressLocation.Notification,
-                title: 'Opening & verifying public Group Chat tunnel...',
+                title: `Opening & verifying public Group Chat tunnel (${chosenProvider})...`,
               },
               async () => {
-                await hub.startTunnel('auto');
+                await hub.startTunnel(chosenProvider);
               },
             );
           }
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'setTunnelProvider') {
+          const chosenProvider = (msg.provider || 'auto') as TunnelProviderName;
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: `Switching tunnel to ${chosenProvider}...`,
+            },
+            async () => {
+              hub.stopTunnel();
+              await hub.startTunnel(chosenProvider);
+            },
+          );
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'bindFolder' && roomKey.startsWith('local:')) {
           await vscode.commands.executeCommand('workspaceGc.bindFolder');
@@ -562,6 +661,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'googleSignIn') {
           await handleGoogleSignIn(context, store, readAiConfig);
+          invalidateSecretsCache();
           await broadcastAllSurfaces(true);
         } else if (msg.type === 'githubSignIn') {
           const session = await vscode.authentication.getSession('github', ['read:user'], {
@@ -577,6 +677,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           }
         } else if (msg.type === 'promptApiKey') {
           await promptAndStoreApiKey(context, msg.provider || 'gemini');
+          invalidateSecretsCache();
           await broadcastAllSurfaces(true);
         } else if (msg.type === 'addAi' && roomKey.startsWith('local:')) {
           await hub.addAiToHostedRoom(roomKey.slice('local:'.length), msg.modelId, Boolean(msg.catchUp));
@@ -912,7 +1013,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand('workspaceGc.refreshTree', () => {
+      clearAgyCaches();
       broadcastAllSurfaces(true).catch(() => {});
+    }),
+
+    vscode.commands.registerCommand('workspaceGc.setupAntigravityCli', async () => {
+      await runSetupAntigravityCli();
     }),
   );
 }

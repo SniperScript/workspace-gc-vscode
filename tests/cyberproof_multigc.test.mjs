@@ -600,3 +600,220 @@ test('5. Sub-Group Channel Isolation, Full File/Dir Tools, Cross-Machine Peer Ap
     fs.rmSync(peerWorkDir, { recursive: true, force: true });
   }
 });
+
+test('6. v0.3.0: Image Attachment WS Round-Trip, SSE 429 Auto-Fallback, Token Budget % & 503 Join Retry', async () => {
+  const { runGeminiLoop } = require('../out/ai.js');
+  const { performRemoteJoin } = require('../out/remoteClient.js');
+
+  const hostDir = mkTempDir('v3-host');
+  const f1Dir = mkTempDir('v3-f1');
+  const f2Dir = mkTempDir('v3-f2');
+
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiUrl: '',
+    customOpenAiModel: '',
+    googleCloudProject: '',
+  });
+  const mkFed = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+
+  const host = mkFed(hostDir);
+  const f1 = mkFed(f1Dir);
+  const f2 = mkFed(f2Dir);
+
+  // Mock Gemini server: returns HTTP 429 on gemini-3.1-pro-preview, SSE stream on fallback flash model
+  const seenModels = [];
+  let sawInlineImage = false;
+  const mockGemini = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      if (bodyStr.includes('inlineData')) sawInlineImage = true;
+      seenModels.push(req.url || '');
+      if ((req.url || '').includes('gemini-3.1-pro-preview')) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 429, message: 'Quota exceeded' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Hello ' }] } }],
+          }) +
+          '\n\n',
+      );
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'from SSE fallback!' }] } }],
+            usageMetadata: {
+              promptTokenCount: 100,
+              candidatesTokenCount: 25,
+              thoughtsTokenCount: 10,
+              totalTokenCount: 135,
+            },
+          }) +
+          '\n\n',
+      );
+      res.end();
+    });
+  });
+
+  // Mock 503-then-200 flaky tunnel join server
+  let joinAttempts = 0;
+  const mock503 = http.createServer((_req, res) => {
+    joinAttempts += 1;
+    if (joinAttempts === 1) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('503 Tunnel Unavailable');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        memberToken: 'tok_retry_ok',
+        user: { id: 'u1', name: 'RetryUser', createdAt: new Date().toISOString() },
+        bundle: {
+          room: {
+            key: 'remote:test',
+            id: 'r1',
+            kind: 'remote',
+            name: 'Recovered GC',
+            projectTag: 'Test',
+            hostUrl: '',
+            hostUserId: 'h1',
+            hostName: 'Host',
+            members: ['h1', 'u1'],
+            memberProfiles: [],
+            onlineUserIds: [],
+            aiModels: [],
+            channels: [],
+            folderPath: '',
+            branchName: 'main',
+            allowPeerDirectEdit: false,
+            notes: '',
+            messageCount: 0,
+            lastMessagePreview: '',
+            lastActivityAt: new Date().toISOString(),
+            connected: true,
+            createdAt: new Date().toISOString(),
+          },
+          messages: [],
+          approvals: [],
+          artifacts: [],
+          status: { state: 'idle', detail: '' },
+        },
+      }),
+    );
+  });
+
+  await new Promise((r) => mockGemini.listen(0, '127.0.0.1', r));
+  await new Promise((r) => mock503.listen(0, '127.0.0.1', r));
+  const geminiPort = mockGemini.address().port;
+  const flakyPort = mock503.address().port;
+
+  try {
+    // 1. 503 retry resilience in performRemoteJoin
+    const joinRes = await performRemoteJoin({
+      hostUrl: `http://127.0.0.1:${flakyPort}`,
+      remoteRoomId: 'r1',
+      roomSecret: 'sec',
+      localUser: { id: 'u1', name: 'RetryUser', createdAt: new Date().toISOString() },
+    });
+    assert.equal(joinAttempts, 2);
+    assert.equal(joinRes.memberToken, 'tok_retry_ok');
+
+    // 2. SSE streaming + HTTP 429 auto-fallback + multimodal image inlineData
+    const deltas = [];
+    const thoughts = [];
+    const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const aiRes = await runGeminiLoop({
+      modelId: 'gemini-3.1-pro-preview',
+      secrets: { ...emptySecrets(), geminiApiKey: 'test-key' },
+      googleCloudProject: '',
+      systemPrompt: 'sys',
+      history: [
+        {
+          role: 'user',
+          text: 'Describe this screenshot',
+          attachments: [
+            { id: 'att1', kind: 'image', name: 'dot.png', mimeType: 'image/png', dataBase64: tinyPngB64 },
+          ],
+        },
+      ],
+      hasFolder: false,
+      invokeTool: async () => ({ ok: true, output: '' }),
+      thoughts,
+      onStatus: () => {},
+      onStreamDelta: (d) => deltas.push(d),
+      baseUrlOverride: `http://127.0.0.1:${geminiPort}`,
+    });
+    assert.equal(aiRes.content, 'Hello from SSE fallback!');
+    assert.equal(deltas.length, 2);
+    assert.equal(sawInlineImage, true);
+    assert.equal(aiRes.usage.thinkingTokens, 10);
+    assert.equal(aiRes.usage.totalTokens, 135);
+    assert.ok(thoughts.some((t) => t.includes('HTTP 429')));
+    assert.equal(seenModels.length, 2);
+
+    // 3. Token budget % & resetTokenUsage
+    host.store.recordTokenUsage({
+      promptTokens: 1000,
+      completionTokens: 500,
+      thinkingTokens: 500,
+      totalTokens: 2000,
+      model: 'gemini-3.8-flash',
+      billedToUserId: 'u_host',
+      billedToUserName: 'Host',
+    });
+    const sum = host.store.getTokenUsageSummary(10000);
+    assert.equal(sum.percentUsed, 20);
+    assert.equal(sum.totalThinkingTokens, 500);
+    host.store.resetTokenUsage();
+    assert.equal(host.store.getTokenUsageSummary(10000).totalTokens, 0);
+
+    // 4. Image attachment round-trip over WebSocket between FriendOne -> Host & FriendTwo
+    await host.fed.initialize('Host');
+    await f1.fed.initialize('FriendOne');
+    await f2.fed.initialize('FriendTwo');
+    const room = host.fed.createHostedRoom({ name: 'VisionGC' });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const j1 = await f1.fed.joinRemoteRoomByToken(invite);
+    const j2 = await f2.fed.joinRemoteRoomByToken(invite);
+    await waitFor(async () => host.hub.getOnlineUserIdsForRoom(room.id).length >= 3);
+
+    await f1.fed.sendMessage(j1.key, 'Look at this image', null, 'general', [
+      { id: 'img1', kind: 'image', name: 'dot.png', mimeType: 'image/png', dataBase64: tinyPngB64 },
+    ]);
+
+    const f2GotImg = await waitFor(async () => {
+      const b = await f2.fed.getRoomBundle(j2.key, false);
+      return b.messages.find((m) => Array.isArray(m.attachments) && m.attachments.length === 1);
+    });
+    assert.equal(f2GotImg.attachments[0].mimeType, 'image/png');
+    assert.equal(f2GotImg.attachments[0].dataBase64, tinyPngB64);
+  } finally {
+    await f2.fed.shutdown();
+    await f1.fed.shutdown();
+    await host.fed.shutdown();
+    await new Promise((r) => mockGemini.close(r));
+    await new Promise((r) => mock503.close(r));
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(f1Dir, { recursive: true, force: true });
+    fs.rmSync(f2Dir, { recursive: true, force: true });
+  }
+});

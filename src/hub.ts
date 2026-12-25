@@ -22,13 +22,39 @@ import { WorkspaceGcStore } from './store';
 import { TunnelController } from './tunnel';
 import type {
   AiModelDescriptor,
+  ChatAttachment,
   ProviderSecrets,
   RoomApproval,
   RoomBundle,
   RoomStatus,
   RoomSummary,
+  TunnelProviderName,
   TunnelStatus,
 } from './types';
+
+function sanitizeAttachments(raw: unknown): ChatAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatAttachment[] = [];
+  for (const item of raw.slice(0, 4)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const dataBase64 = String(obj.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!dataBase64 || dataBase64.length > 1_200_000) continue;
+    const mimeType = String(obj.mimeType || 'image/png').slice(0, 64);
+    if (!/^(image\/(png|jpeg|jpg|webp|gif)|text\/plain)$/i.test(mimeType)) continue;
+    const kind = obj.kind === 'file' ? 'file' : 'image';
+    out.push({
+      id: String(obj.id || `att_${Date.now()}_${out.length}`).slice(0, 48),
+      kind,
+      name: String(obj.name || 'attachment').slice(0, 80),
+      mimeType,
+      dataBase64,
+      width: typeof obj.width === 'number' ? obj.width : undefined,
+      height: typeof obj.height === 'number' ? obj.height : undefined,
+    });
+  }
+  return out;
+}
 
 function getLanIp(): string {
   const nets = os.networkInterfaces();
@@ -55,7 +81,7 @@ function sendJson(res: http.ServerResponse, code: number, payload: unknown): voi
   res.end(body);
 }
 
-function readBodyLimited(req: http.IncomingMessage, maxBytes = 1_048_576): Promise<Record<string, unknown>> {
+function readBodyLimited(req: http.IncomingMessage, maxBytes = 5_242_880): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -63,7 +89,7 @@ function readBodyLimited(req: http.IncomingMessage, maxBytes = 1_048_576): Promi
       total += chunk.length;
       if (total > maxBytes) {
         req.destroy();
-        reject(new Error('Payload exceeds 1 MB security limit.'));
+        reject(new Error('Payload exceeds 5 MB security limit.'));
         return;
       }
       chunks.push(chunk);
@@ -145,7 +171,7 @@ export class CyberproofHostHub extends EventEmitter {
   }
 
   async startTunnel(
-    provider: 'auto' | 'localtunnel' | 'cloudflared' | 'localhost.run' = 'auto',
+    provider: TunnelProviderName = 'auto',
   ): Promise<TunnelStatus> {
     return this.tunnel.start(
       this.boundPort,
@@ -206,7 +232,7 @@ export class CyberproofHostHub extends EventEmitter {
         });
       });
 
-      const wss = new WebSocketServer({ noServer: true });
+      const wss = new WebSocketServer({ noServer: true, maxPayload: 5 * 1024 * 1024 });
       srv.on('upgrade', (req, socket, head) => {
         try {
           const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -251,7 +277,8 @@ export class CyberproofHostHub extends EventEmitter {
                 } else if (msg.type === 'send_message') {
                   const chId = typeof msg.channelId === 'string' ? msg.channelId : 'general';
                   const content = String(msg.content || '').trim();
-                  if (content) {
+                  const attachments = sanitizeAttachments(msg.attachments);
+                  if (content || attachments.length > 0) {
                     this.postMessageAsUser(
                       claims.roomId,
                       claims.userId,
@@ -259,6 +286,7 @@ export class CyberproofHostHub extends EventEmitter {
                       typeof msg.replyToId === 'string' ? msg.replyToId : null,
                       chId,
                       typeof msg.clientMsgId === 'string' ? msg.clientMsgId : undefined,
+                      attachments,
                     ).catch((err) => {
                       ws.send(
                         JSON.stringify({
@@ -633,6 +661,7 @@ export class CyberproofHostHub extends EventEmitter {
     replyToId: string | null = null,
     channelId = 'general',
     clientMsgId?: string,
+    attachments: ChatAttachment[] = [],
   ) {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) throw new Error('Group Chat not found.');
@@ -643,7 +672,9 @@ export class CyberproofHostHub extends EventEmitter {
       throw new Error('Forbidden: You are not a member of this sub-group channel.');
     }
     const cleanText = String(content || '').trim();
-    if (!cleanText) throw new Error('Message content cannot be empty.');
+    if (!cleanText && attachments.length === 0) {
+      throw new Error('Message content cannot be empty.');
+    }
 
     const sender = this.opts.store.getUser(verifiedUserId);
     const senderName = sender?.name || 'Member';
@@ -654,6 +685,7 @@ export class CyberproofHostHub extends EventEmitter {
       senderId: verifiedUserId,
       senderName,
       content: cleanText,
+      attachments,
       replyToId,
       clientMsgId,
     });
@@ -697,7 +729,8 @@ export class CyberproofHostHub extends EventEmitter {
       if (new RegExp(`(?:^|\\s)${escaped}(?:\\b|$)`).test(lower)) {
         return m;
       }
-      if (m.provider === 'antigravity' && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
+      if (m.provider === 'orchestrator' && /(?:^|\s)@flash(?:\b|$)/.test(lower)) return m;
+      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && /(?:^|\s)@agy(?:\b|$)/.test(lower)) return m;
     }
     return null;
   }
@@ -904,6 +937,8 @@ export class CyberproofHostHub extends EventEmitter {
       return { ok: anyOk, output: resultsSummary.join('\n') || 'Done.' };
     };
 
+    const streamId = `stream_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    let lastStreamEmit = 0;
     const aiRes = await runRoomAi({
       model,
       roomName: room.name,
@@ -916,7 +951,31 @@ export class CyberproofHostHub extends EventEmitter {
       catchUpMode,
       invokeTool,
       onStatus: (st, detail) => this.setRoomStatus(roomId, st, detail),
+      onStreamDelta: (_delta, fullText) => {
+        const now = Date.now();
+        if (now - lastStreamEmit >= 75) {
+          lastStreamEmit = now;
+          this.broadcastToChannel(roomId, channelId, {
+            type: 'message_stream',
+            roomId,
+            channelId,
+            streamId,
+            senderName: model.label,
+            text: fullText,
+            done: false,
+          });
+        }
+      },
       vsCodeLm: this.opts.vsCodeLm,
+    });
+    this.broadcastToChannel(roomId, channelId, {
+      type: 'message_stream',
+      roomId,
+      channelId,
+      streamId,
+      senderName: model.label,
+      text: aiRes.content,
+      done: true,
     });
 
     if (aiRes.usage && aiRes.usage.totalTokens > 0) {
@@ -1068,6 +1127,7 @@ export class CyberproofHostHub extends EventEmitter {
         typeof body.replyToId === 'string' ? body.replyToId : null,
         channelId,
         typeof body.clientMsgId === 'string' ? body.clientMsgId : undefined,
+        sanitizeAttachments(body.attachments),
       );
       sendJson(res, 200, out);
       return;

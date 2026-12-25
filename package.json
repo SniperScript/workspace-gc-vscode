@@ -2,7 +2,7 @@
   "name": "workspace-gc",
   "displayName": "Workspace Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — invite friends seamlessly across any network and invoke Antigravity, Gemini, Local LLMs & VS Code models per project.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -104,6 +104,11 @@
         "command": "workspaceGc.refreshTree",
         "title": "Group Chat: Refresh Rooms",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "workspaceGc.setupAntigravityCli",
+        "title": "Group Chat: Install & Sign In Antigravity CLI (Neon / Carbon / Quota %)",
+        "icon": "$(sparkle)"
       }
     ],
     "menus": {
@@ -234,6 +239,11 @@
           "type": "boolean",
           "default": true,
           "description": "Send chat messages with Enter (Shift+Enter for newline). When false, Ctrl+Enter sends."
+        },
+        "workspaceGc.tokenBudget": {
+          "type": "number",
+          "default": 250000,
+          "description": "Personal token budget used to display your % usage progress bar inside Group Chat."
         }
       }
     }
@@ -242,7 +252,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.2.0.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.3.0.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

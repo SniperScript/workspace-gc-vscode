@@ -6,9 +6,39 @@ export interface UserIdentity {
   createdAt: string;
 }
 
+export type TunnelProviderName = 'auto' | 'serveo' | 'cloudflared' | 'localtunnel' | 'localhost.run';
+
+export interface ChatAttachment {
+  id: string;
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  /** Base64 payload WITHOUT `data:...;base64,` prefix */
+  dataBase64: string;
+  width?: number;
+  height?: number;
+}
+
+export interface AgyQuotaBucket {
+  label: string;
+  remainingPercent: number | null;
+  usedPercent: number | null;
+  detail: string;
+  resetsAt?: string;
+}
+
+export interface AgyStatusSummary {
+  installed: boolean;
+  binaryPath: string;
+  authenticated: boolean;
+  quotas: AgyQuotaBucket[];
+  checkedAt: string;
+}
+
 export interface AiModelDescriptor {
   id: string;
   provider:
+    | 'agy-cli'
     | 'gemini'
     | 'google-oauth'
     | 'antigravity'
@@ -29,6 +59,7 @@ export interface AiModelDescriptor {
 export interface TokenUsageRecord {
   promptTokens: number;
   completionTokens: number;
+  thinkingTokens?: number;
   totalTokens: number;
   model: string;
   billedToUserId: string;
@@ -40,9 +71,12 @@ export interface TokenUsageRecord {
 export interface TokenUsageSummary {
   totalPromptTokens: number;
   totalCompletionTokens: number;
+  totalThinkingTokens: number;
   totalTokens: number;
+  budgetTokens: number;
+  percentUsed: number;
   requestCount: number;
-  byModel: Record<string, { prompt: number; completion: number; total: number; calls: number }>;
+  byModel: Record<string, { prompt: number; completion: number; thinking: number; total: number; calls: number }>;
   recent: TokenUsageRecord[];
 }
 
@@ -78,10 +112,12 @@ export interface ChatMessage {
   tokenUsage?: {
     promptTokens: number;
     completionTokens: number;
+    thinkingTokens?: number;
     totalTokens: number;
     model: string;
   } | null;
   content: string;
+  attachments?: ChatAttachment[];
   thoughts?: string;
   toolEvents?: ToolEventRecord[];
   replyToId?: string | null;

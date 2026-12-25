@@ -488,6 +488,7 @@ export class WorkspaceGcStore {
       billedToUserName?: string | null;
       tokenUsage?: ChatMessage['tokenUsage'];
       content: string;
+      attachments?: ChatMessage['attachments'];
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
     },
@@ -505,6 +506,7 @@ export class WorkspaceGcStore {
       billedToUserName: input.billedToUserName || null,
       tokenUsage: input.tokenUsage || null,
       content: String(input.content || '').slice(0, 32000),
+      attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
       thoughts: input.thoughts || '',
       toolEvents: input.toolEvents || [],
       reactions: {},
@@ -531,26 +533,39 @@ export class WorkspaceGcStore {
     return entry;
   }
 
-  getTokenUsageSummary(): TokenUsageSummary {
+  resetTokenUsage(): void {
+    this.data.tokenUsage = [];
+    this.save();
+  }
+
+  getTokenUsageSummary(budgetTokens = 250_000): TokenUsageSummary {
     const byModel: TokenUsageSummary['byModel'] = {};
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
+    let totalThinkingTokens = 0;
     let totalTokens = 0;
     for (const r of this.data.tokenUsage) {
       totalPromptTokens += r.promptTokens;
       totalCompletionTokens += r.completionTokens;
+      totalThinkingTokens += Number(r.thinkingTokens || 0);
       totalTokens += r.totalTokens;
-      const cur = byModel[r.model] || { prompt: 0, completion: 0, total: 0, calls: 0 };
+      const cur = byModel[r.model] || { prompt: 0, completion: 0, thinking: 0, total: 0, calls: 0 };
       cur.prompt += r.promptTokens;
       cur.completion += r.completionTokens;
+      cur.thinking += Number(r.thinkingTokens || 0);
       cur.total += r.totalTokens;
       cur.calls += 1;
       byModel[r.model] = cur;
     }
+    const safeBudget = Math.max(1, Number(budgetTokens) || 250_000);
+    const percentUsed = Math.min(100, Math.round((totalTokens / safeBudget) * 1000) / 10);
     return {
       totalPromptTokens,
       totalCompletionTokens,
+      totalThinkingTokens,
       totalTokens,
+      budgetTokens: safeBudget,
+      percentUsed,
       requestCount: this.data.tokenUsage.length,
       byModel,
       recent: this.data.tokenUsage.slice(0, 25),
@@ -578,6 +593,7 @@ export class WorkspaceGcStore {
       billedToUserName?: string | null;
       tokenUsage?: ChatMessage['tokenUsage'];
       content: string;
+      attachments?: ChatMessage['attachments'];
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
       replyToId?: string | null;
@@ -597,6 +613,7 @@ export class WorkspaceGcStore {
       billedToUserName: input.billedToUserName || null,
       tokenUsage: input.tokenUsage || null,
       content: String(input.content || '').slice(0, 32000),
+      attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
       thoughts: input.thoughts || '',
       toolEvents: input.toolEvents || [],
       replyToId: input.replyToId || null,

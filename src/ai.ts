@@ -4,8 +4,10 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
+import { discoverAgyCliModels, findAgyBinary, runAgyCliTurn } from './agyBridge';
 import type {
   AiModelDescriptor,
+  ChatAttachment,
   ChatMessage,
   ProviderSecrets,
   RoomStatus,
@@ -370,16 +372,19 @@ async function fetchLiveGeminiModels(secrets: ProviderSecrets): Promise<string[]
       .map((m) => String(m.name).replace(/^models\//, ''))
       .filter((id) => /^gemini-/i.test(id) && !/(embedding|aqa|tts|image|veo|live)/i.test(id));
 
-    // Sort newest & most capable first
+    // Sort newest STABLE Flash models FIRST (avoiding 0-RPM preview/exp Pro defaults that hit 429)
     const score = (id: string) => {
       let s = 0;
-      if (/gemini-3/i.test(id)) s += 300;
-      else if (/gemini-2\.5/i.test(id)) s += 200;
-      else if (/gemini-2\.0/i.test(id)) s += 100;
-      if (/flash/i.test(id)) s += 40;
-      if (/pro/i.test(id)) s += 30;
-      if (/lite/i.test(id)) s -= 10;
-      if (/exp|preview/i.test(id)) s -= 5;
+      const isPreview = /(preview|exp)/i.test(id);
+      if (/gemini-3\.8/i.test(id)) s += 340;
+      else if (/gemini-3\.6/i.test(id)) s += 320;
+      else if (/gemini-3/i.test(id)) s += 290;
+      else if (/gemini-2\.5/i.test(id)) s += 260;
+      else if (/gemini-2\.0/i.test(id)) s += 150;
+      if (/flash/i.test(id) && !/lite/i.test(id)) s += 80;
+      else if (/flash-lite/i.test(id)) s += 55;
+      else if (/pro/i.test(id)) s += 30;
+      if (isPreview) s -= 90;
       return s;
     };
     ids.sort((a, b) => score(b) - score(a));
@@ -394,6 +399,7 @@ export async function discoverModels(
   secrets: ProviderSecrets,
   cfg: AiRuntimeConfig,
   vsCodeLm?: VsCodeLmBridge,
+  forceRefresh = false,
 ): Promise<AiModelDescriptor[]> {
   const gcloudToken = !secrets.googleAccessToken ? tryReadGcloudAccessToken() : '';
   const hasGoogleAuth = Boolean(secrets.geminiApiKey || secrets.googleAccessToken || gcloudToken);
@@ -405,20 +411,28 @@ export async function discoverModels(
         ? 'Google Cloud ADC'
         : '';
 
-  const liveGemini = hasGoogleAuth ? await fetchLiveGeminiModels(secrets) : [];
+  const [agyCliModels, liveGemini] = await Promise.all([
+    discoverAgyCliModels(forceRefresh),
+    hasGoogleAuth ? fetchLiveGeminiModels(secrets) : Promise.resolve([]),
+  ]);
+
   const bestFlash =
+    liveGemini.find((m) => /flash/i.test(m) && !/lite/i.test(m) && !/preview|exp/i.test(m)) ||
     liveGemini.find((m) => /flash/i.test(m) && !/lite/i.test(m)) ||
     liveGemini[0] ||
     'gemini-3.8-flash';
   const bestPro =
+    liveGemini.find((m) => /pro/i.test(m) && !/preview|exp/i.test(m)) ||
     liveGemini.find((m) => /pro/i.test(m)) ||
     liveGemini.find((m) => m !== bestFlash) ||
     bestFlash;
 
-  const agyBin = findCliBinary('agy');
-  const hasAgyLs = Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+  const agyBin = findAgyBinary();
+  const agyAuthed = agyCliModels.some((m) => m.ready);
 
   const list: AiModelDescriptor[] = [
+    // Official Google Antigravity CLI models (Neon, Carbon, Helium, Hydrogen, Orchestrator)
+    ...agyCliModels,
     {
       id: `orchestrator:${bestFlash}`,
       provider: 'orchestrator',
@@ -427,7 +441,7 @@ export async function discoverModels(
       mention: '@orchestrator',
       ready: hasGoogleAuth,
       note: hasGoogleAuth
-        ? `Routes your prompts using YOUR tokens (${bestFlash} → ${bestPro})`
+        ? `Fast streaming + 429 auto-fallback (${bestFlash} → ${bestPro})`
         : 'Connect your own Google Account or Gemini Key',
     },
     {
@@ -455,22 +469,22 @@ export async function discoverModels(
     {
       id: 'antigravity:agent',
       provider: 'antigravity',
-      model: agyBin || bestPro,
+      model: agyAuthed ? 'gemini-4-neon-high' : bestFlash,
       label: 'Google Antigravity',
       mention: '@antigravity',
-      ready: Boolean(agyBin || hasAgyLs || hasGoogleAuth),
-      note: agyBin
+      ready: Boolean(agyAuthed || hasGoogleAuth),
+      note: agyAuthed && agyBin
         ? `Ready · Antigravity CLI (${agyBin})`
         : hasGoogleAuth
-          ? `Ready · Agent Runtime (${bestPro}) + → AGY panel handoff`
-          : 'Connect Google / Gemini Key to enable',
+          ? `Ready · Streaming Flash (${bestFlash}) + 429 fallback`
+          : 'Install/Sign in Antigravity CLI or add Gemini Key',
     },
   ];
 
   // Add up to 4 additional live Gemini models discovered on the user's account
   for (const extraId of liveGemini) {
     if (extraId === bestFlash || extraId === bestPro) continue;
-    if (list.length >= 8) break;
+    if (list.length >= 12) break;
     const slug = extraId.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
     list.push({
       id: `gemini:${extraId}`,
@@ -639,15 +653,25 @@ function buildSystemPrompt(
     .join('\n\n');
 }
 
-function buildTurns(messages: ChatMessage[], catchUpMode: boolean): Array<{ role: 'user' | 'assistant'; text: string }> {
+interface ConversationTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  attachments?: ChatAttachment[];
+}
+
+function buildTurns(messages: ChatMessage[], catchUpMode: boolean): ConversationTurn[] {
   const relevant = messages.filter((m) => m.senderType !== 'system');
-  const turns = relevant.map((m, idx) => {
+  const turns: ConversationTurn[] = relevant.map((m, idx) => {
     const isLast = idx === relevant.length - 1;
     if (m.senderType === 'ai') {
       return { role: 'assistant' as const, text: m.content };
     }
     const prefix = !catchUpMode && isLast ? '[LATEST MESSAGE DIRECTED TO YOU] ' : '';
-    return { role: 'user' as const, text: `${prefix}${m.senderName}: ${m.content}` };
+    return {
+      role: 'user' as const,
+      text: `${prefix}${m.senderName}: ${m.content}`,
+      attachments: m.attachments,
+    };
   });
   if (catchUpMode) {
     turns.push({
@@ -669,6 +693,7 @@ export interface AiRunResult {
   usage: {
     promptTokens: number;
     completionTokens: number;
+    thinkingTokens?: number;
     totalTokens: number;
     model: string;
   };
@@ -690,9 +715,10 @@ export async function runRoomAi(params: {
   catchUpMode: boolean;
   invokeTool: ToolInvoker;
   onStatus: (state: RoomStatus['state'], detail: string) => void;
+  onStreamDelta?: (delta: string, fullText: string) => void;
   vsCodeLm?: VsCodeLmBridge;
 }): Promise<AiRunResult> {
-  const { model, messages, secrets, cfg, catchUpMode, invokeTool, onStatus } = params;
+  const { model, messages, secrets, cfg, catchUpMode, invokeTool, onStatus, onStreamDelta } = params;
   const thoughts: string[] = [];
   const hasFolder = Boolean(params.folderPath);
   const systemPrompt = buildSystemPrompt(
@@ -721,12 +747,43 @@ export async function runRoomAi(params: {
     };
   }
 
+  if (model.provider === 'agy-cli') {
+    const agyBin = findAgyBinary();
+    if (!agyBin) {
+      throw new Error(
+        'Antigravity CLI (`agy`) is not installed yet. Open AI drawer → "Install & Sign In Antigravity CLI" to unlock Gemini Neon, Carbon & your plan quota.',
+      );
+    }
+    const latest = [...messages].reverse().find((m) => m.senderType === 'human');
+    const contextSnippet = messages
+      .filter((m) => m.senderType !== 'system')
+      .slice(-8)
+      .map((m) => `${m.senderName}: ${m.content}`)
+      .join('\n');
+    const promptText = catchUpMode
+      ? `Review this group chat and assist concisely:\n\n${contextSnippet}`
+      : `${contextSnippet}\n\nRespond to the latest message directed to you concisely: ${(latest?.content || '').replace(/@[a-zA-Z0-9_-]+/g, '').trim()}`;
+    onStatus('thinking', `${model.label} running via Antigravity CLI...`);
+    const res = await runAgyCliTurn({
+      agyBin,
+      modelSlug: model.model,
+      cwd: params.folderPath || undefined,
+      prompt: promptText,
+      onDelta: onStreamDelta,
+    });
+    return {
+      content: res.content,
+      thoughts: res.thoughts,
+      usage: res.usage,
+    };
+  }
+
   if (model.provider === 'orchestrator') {
     const [flashModel, heavyModel] = model.model.split('|');
     const latest = [...messages].reverse().find((m) => m.senderType === 'human');
     const latestText = latest?.content || '';
     const needsHeavy =
-      latestText.length > 260 ||
+      latestText.length > 320 ||
       /\b(architect|refactor|debug|optimize|security|multi-file|implement|rewrite|migrate)\b/i.test(latestText);
     const chosen = needsHeavy && heavyModel ? heavyModel : flashModel || 'gemini-3.8-flash';
     thoughts.push(
@@ -743,30 +800,42 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
   if (model.provider === 'antigravity') {
-    const agyBin = findCliBinary('agy');
-    if (agyBin && hasFolder) {
-      const latest = [...messages].reverse().find((m) => m.senderType === 'human');
-      const promptText = (latest?.content || 'Summarize workspace status')
-        .replace(/@[a-zA-Z0-9_-]+/g, '')
-        .trim();
-      onStatus('tool_call', 'Antigravity CLI executing...');
-      const escaped = promptText.replace(/"/g, '\\"');
-      const res = await invokeTool('run_command', { command: `"${agyBin}" "${escaped}"` });
-      const pTok = estimateTokens(promptText);
-      const cTok = estimateTokens(res.output);
-      return {
-        content: `\`\`\`text\n${res.output.slice(0, 6000)}\n\`\`\``,
-        thoughts: 'Delegated to Antigravity CLI',
-        usage: { promptTokens: pTok, completionTokens: cTok, totalTokens: pTok + cTok, model: 'antigravity-cli' },
-      };
+    const agyBin = findAgyBinary();
+    if (agyBin) {
+      try {
+        const agyModels = await discoverAgyCliModels(false);
+        if (agyModels.some((m) => m.ready)) {
+          const latest = [...messages].reverse().find((m) => m.senderType === 'human');
+          const contextSnippet = messages
+            .filter((m) => m.senderType !== 'system')
+            .slice(-8)
+            .map((m) => `${m.senderName}: ${m.content}`)
+            .join('\n');
+          const promptText = catchUpMode
+            ? `Review this group chat and assist concisely:\n\n${contextSnippet}`
+            : `${contextSnippet}\n\nRespond to the latest message directed to you concisely: ${(latest?.content || '').replace(/@[a-zA-Z0-9_-]+/g, '').trim()}`;
+          onStatus('thinking', 'Google Antigravity CLI thinking...');
+          const res = await runAgyCliTurn({
+            agyBin,
+            modelSlug: model.model && !model.model.includes('/') ? model.model : undefined,
+            cwd: params.folderPath || undefined,
+            prompt: promptText,
+            onDelta: onStreamDelta,
+          });
+          return { content: res.content, thoughts: res.thoughts, usage: res.usage };
+        }
+      } catch (err) {
+        thoughts.push(`Antigravity CLI unavailable (${err instanceof Error ? err.message : String(err)}); falling back to Gemini API`);
+      }
     }
     const live = await fetchLiveGeminiModels(secrets);
     const targetModel =
-      (model.model && model.model !== 'agy' && !model.model.includes('/') ? model.model : '') ||
+      live.find((m) => /flash/i.test(m) && !/preview|exp/i.test(m)) ||
       live[0] ||
       'gemini-3.8-flash';
     return runGeminiLoop({
@@ -779,6 +848,7 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
@@ -793,6 +863,7 @@ export async function runRoomAi(params: {
       invokeTool,
       thoughts,
       onStatus,
+      onStreamDelta,
     });
   }
 
@@ -868,32 +939,43 @@ export async function runRoomAi(params: {
   throw new Error(`Provider "${model.provider}" is not configured.`);
 }
 
-async function runGeminiLoop(opts: {
+export async function runGeminiLoop(opts: {
   modelId: string;
   secrets: ProviderSecrets;
   googleCloudProject: string;
   systemPrompt: string;
-  history: Array<{ role: 'user' | 'assistant'; text: string }>;
+  history: ConversationTurn[];
   hasFolder: boolean;
   invokeTool: ToolInvoker;
   thoughts: string[];
   onStatus: (state: RoomStatus['state'], detail: string) => void;
+  onStreamDelta?: (delta: string, fullText: string) => void;
+  baseUrlOverride?: string;
 }): Promise<AiRunResult> {
   const apiKey = opts.secrets.geminiApiKey;
   const oauthToken = opts.secrets.googleAccessToken || (!apiKey ? tryReadGcloudAccessToken() : '');
   if (!apiKey && !oauthToken) {
     throw new Error(
-      'No Google Gemini credentials configured. Click the AI Models button to sign in with Google or paste a free Google AI Studio key.',
+      'No Google Gemini credentials configured. Click AI → Install/Sign In Antigravity CLI or paste a free Google AI Studio key.',
     );
   }
 
   const useVertex = !apiKey && Boolean(oauthToken && opts.googleCloudProject);
-  const buildUrl = (mId: string) =>
-    apiKey
-      ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mId)}:generateContent?key=${encodeURIComponent(apiKey)}`
-      : useVertex
-        ? `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(opts.googleCloudProject)}/locations/global/publishers/google/models/${encodeURIComponent(mId)}:generateContent`
-        : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mId)}:generateContent`;
+  const buildUrl = (mId: string, streaming = true) => {
+    if (opts.baseUrlOverride) {
+      const root = opts.baseUrlOverride.replace(/\/$/, '');
+      const method = streaming ? 'streamGenerateContent' : 'generateContent';
+      return `${root}/v1beta/models/${encodeURIComponent(mId)}:${method}${streaming ? '?alt=sse' : ''}`;
+    }
+    const method = streaming ? 'streamGenerateContent' : 'generateContent';
+    if (apiKey) {
+      return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mId)}:${method}?key=${encodeURIComponent(apiKey)}${streaming ? '&alt=sse' : ''}`;
+    }
+    if (useVertex) {
+      return `https://aiplatform.googleapis.com/v1/projects/${encodeURIComponent(opts.googleCloudProject)}/locations/global/publishers/google/models/${encodeURIComponent(mId)}:${method}${streaming ? '?alt=sse' : ''}`;
+    }
+    return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(mId)}:${method}${streaming ? '?alt=sse' : ''}`;
+  };
 
   let activeModelId = opts.modelId;
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -904,10 +986,22 @@ async function runGeminiLoop(opts: {
   const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
   for (const h of opts.history) {
     const role = h.role === 'assistant' ? 'model' : 'user';
-    if (contents.length > 0 && contents[contents.length - 1].role === role) {
-      contents[contents.length - 1].parts[0].text = `${contents[contents.length - 1].parts[0].text}\n${h.text}`;
+    const imgParts = (h.attachments || [])
+      .filter((a) => a.kind === 'image' && a.dataBase64 && a.mimeType)
+      .map((a) => ({ inlineData: { mimeType: a.mimeType, data: a.dataBase64 } }));
+
+    if (contents.length > 0 && contents[contents.length - 1].role === role && imgParts.length === 0) {
+      const firstPart = contents[contents.length - 1].parts[0];
+      if (firstPart && typeof firstPart.text === 'string') {
+        firstPart.text = `${firstPart.text}\n${h.text}`;
+      } else {
+        contents[contents.length - 1].parts.push({ text: h.text });
+      }
     } else {
-      contents.push({ role, parts: [{ text: h.text }] });
+      contents.push({
+        role,
+        parts: [{ text: h.text }, ...imgParts],
+      });
     }
   }
   if (contents.length === 0) contents.push({ role: 'user', parts: [{ text: 'Hello' }] });
@@ -915,39 +1009,136 @@ async function runGeminiLoop(opts: {
   const toolsPayload = opts.hasFolder ? [{ functionDeclarations: ROOM_TOOL_SPECS }] : undefined;
   let promptTokens = 0;
   let completionTokens = 0;
+  let thinkingTokens = 0;
   let totalTokens = 0;
-  let triedFallback = false;
+  const triedModels = new Set<string>([activeModelId]);
+  let fallbacksUsed = 0;
+
+  const parseGeminiResponse = async (
+    resp: Response,
+  ): Promise<{
+    parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }>;
+    usage?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; totalTokenCount?: number };
+  }> => {
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    const collectedParts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }> = [];
+    let usage: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; totalTokenCount?: number } | undefined;
+
+    if (!contentType.includes('text/event-stream') || !resp.body) {
+      const data = (await resp.json()) as {
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          thoughtsTokenCount?: number;
+          totalTokenCount?: number;
+        };
+        candidates?: Array<{
+          content?: {
+            role: string;
+            parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }>;
+          };
+        }>;
+      };
+      const parts = data.candidates?.[0]?.content?.parts || [];
+      const text = parts.map((p) => p.text || '').join('');
+      if (text) opts.onStreamDelta?.(text, text);
+      return { parts, usage: data.usageMetadata };
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let streamedText = '';
+
+    const handleSseLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr || jsonStr === '[DONE]') return;
+      try {
+        const chunk = JSON.parse(jsonStr) as {
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            thoughtsTokenCount?: number;
+            totalTokenCount?: number;
+          };
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }>;
+            };
+          }>;
+        };
+        if (chunk.usageMetadata) usage = chunk.usageMetadata;
+        const parts = chunk.candidates?.[0]?.content?.parts || [];
+        for (const p of parts) {
+          if (typeof p.text === 'string' && p.text) {
+            streamedText += p.text;
+            collectedParts.push({ text: p.text });
+            opts.onStreamDelta?.(p.text, streamedText);
+          } else if (p.functionCall) {
+            collectedParts.push({ functionCall: p.functionCall });
+          }
+        }
+      } catch {
+        // ignore partial/malformed SSE chunk
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0) {
+        handleSseLine(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf('\n');
+      }
+    }
+    if (buffer.trim()) handleSseLine(buffer);
+
+    return { parts: collectedParts, usage };
+  };
 
   for (let step = 0; step < 8; step += 1) {
-    opts.onStatus('thinking', `${activeModelId} thinking (step ${step + 1})...`);
-    let resp = await fetch(buildUrl(activeModelId), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-        contents,
-        generationConfig: { temperature: 0.25 },
-        ...(toolsPayload ? { tools: toolsPayload } : {}),
-      }),
+    opts.onStatus('thinking', `${activeModelId} streaming (step ${step + 1})...`);
+    const bodyStr = JSON.stringify({
+      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+      contents,
+      generationConfig: { temperature: 0.25 },
+      ...(toolsPayload ? { tools: toolsPayload } : {}),
     });
 
-    // Auto-heal 404 deprecated/unavailable model by switching to live account model!
-    if (resp.status === 404 && !triedFallback) {
-      triedFallback = true;
-      cachedLiveGeminiModels = null;
-      const live = await fetchLiveGeminiModels(opts.secrets);
-      const fallback = live.find((m) => m !== activeModelId) || 'gemini-3.8-flash';
-      opts.thoughts.push(`Auto-switched unavailable model ${activeModelId} -> ${fallback}`);
+    let resp = await fetch(buildUrl(activeModelId, true), {
+      method: 'POST',
+      headers,
+      body: bodyStr,
+    });
+
+    // Auto-heal 429 (Quota), 404 (Deprecated/Missing), or 503 (Busy) using fast working Flash fallbacks!
+    while ((resp.status === 429 || resp.status === 404 || resp.status === 503) && fallbacksUsed < 2) {
+      const prevStatus = resp.status;
+      const prevModel = activeModelId;
+      fallbacksUsed += 1;
+      const live = opts.baseUrlOverride ? [] : await fetchLiveGeminiModels(opts.secrets);
+      const candidates = [
+        ...live.filter((m) => /flash/i.test(m) && !/preview|exp/i.test(m)),
+        'gemini-3.8-flash',
+        'gemini-3.6-flash',
+        'gemini-2.5-flash',
+        ...live,
+      ];
+      const fallback = candidates.find((m) => !triedModels.has(m));
+      if (!fallback) break;
+      triedModels.add(fallback);
       activeModelId = fallback;
-      resp = await fetch(buildUrl(activeModelId), {
+      opts.thoughts.push(`Auto-switched ${prevModel} (HTTP ${prevStatus}) -> ${fallback}`);
+      opts.onStatus('thinking', `Switched to ${fallback} (HTTP ${prevStatus} fallback)...`);
+      resp = await fetch(buildUrl(activeModelId, true), {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-          contents,
-          generationConfig: { temperature: 0.25 },
-          ...(toolsPayload ? { tools: toolsPayload } : {}),
-        }),
+        body: bodyStr,
       });
     }
 
@@ -955,42 +1146,40 @@ async function runGeminiLoop(opts: {
       const errText = await resp.text();
       throw new Error(`Gemini error (${resp.status}): ${errText.slice(0, 260)}`);
     }
-    const data = (await resp.json()) as {
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-        totalTokenCount?: number;
-      };
-      candidates?: Array<{
-        content?: { role: string; parts: Array<{ text?: string; functionCall?: { name: string; args: Record<string, unknown> } }> };
-      }>;
-    };
-    if (data.usageMetadata) {
-      const p = Number(data.usageMetadata.promptTokenCount || 0);
-      const c = Number(data.usageMetadata.candidatesTokenCount || 0);
-      const t = Number(data.usageMetadata.totalTokenCount || p + c);
+
+    const parsed = await parseGeminiResponse(resp);
+    if (parsed.usage) {
+      const p = Number(parsed.usage.promptTokenCount || 0);
+      const c = Number(parsed.usage.candidatesTokenCount || 0);
+      const th = Number(parsed.usage.thoughtsTokenCount || 0);
+      const t = Number(parsed.usage.totalTokenCount || p + c + th);
       promptTokens += p;
       completionTokens += c;
+      thinkingTokens += th;
       totalTokens += t;
     }
 
-    const content = data.candidates?.[0]?.content;
-    if (!content?.parts) {
+    if (!parsed.parts || parsed.parts.length === 0) {
       return {
         content: 'Empty response from Gemini.',
         thoughts: opts.thoughts.join('\n'),
-        usage: { promptTokens, completionTokens, totalTokens, model: activeModelId },
+        usage: { promptTokens, completionTokens, thinkingTokens, totalTokens, model: activeModelId },
       };
     }
-    contents.push(content as { role: string; parts: Array<Record<string, unknown>> });
 
-    const fnCalls = content.parts.filter((p) => p.functionCall);
+    // Consolidate text parts before pushing back into conversation turns
+    const fnCalls = parsed.parts.filter((p) => p.functionCall);
+    const fullText = parsed.parts.map((p) => p.text || '').join('');
+    const modelParts: Array<Record<string, unknown>> = [];
+    if (fullText) modelParts.push({ text: fullText });
+    for (const fc of fnCalls) modelParts.push({ functionCall: fc.functionCall });
+    contents.push({ role: 'model', parts: modelParts });
+
     if (fnCalls.length === 0) {
-      const text = content.parts.map((p) => p.text || '').join('').trim();
       return {
-        content: text || 'Done.',
+        content: fullText.trim() || 'Done.',
         thoughts: opts.thoughts.join('\n'),
-        usage: { promptTokens, completionTokens, totalTokens, model: activeModelId },
+        usage: { promptTokens, completionTokens, thinkingTokens, totalTokens, model: activeModelId },
       };
     }
 
@@ -1012,7 +1201,7 @@ async function runGeminiLoop(opts: {
   return {
     content: 'Completed max tool steps.',
     thoughts: opts.thoughts.join('\n'),
-    usage: { promptTokens, completionTokens, totalTokens, model: activeModelId },
+    usage: { promptTokens, completionTokens, thinkingTokens, totalTokens, model: activeModelId },
   };
 }
 
@@ -1111,7 +1300,7 @@ async function runOpenAiCompatLoop(opts: {
   apiKey: string;
   modelId: string;
   systemPrompt: string;
-  history: Array<{ role: 'user' | 'assistant'; text: string }>;
+  history: ConversationTurn[];
   hasFolder: boolean;
   invokeTool: ToolInvoker;
   thoughts: string[];
@@ -1120,7 +1309,22 @@ async function runOpenAiCompatLoop(opts: {
   const endpoint = `${opts.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: opts.systemPrompt },
-    ...opts.history.map((h) => ({ role: h.role, content: h.text })),
+    ...opts.history.map((h) => {
+      const imgs = (h.attachments || []).filter((a) => a.kind === 'image' && a.dataBase64 && a.mimeType);
+      if (imgs.length > 0 && h.role === 'user') {
+        return {
+          role: 'user',
+          content: [
+            { type: 'text', text: h.text },
+            ...imgs.map((a) => ({
+              type: 'image_url',
+              image_url: { url: `data:${a.mimeType};base64,${a.dataBase64}` },
+            })),
+          ],
+        };
+      }
+      return { role: h.role, content: h.text };
+    }),
   ];
   const tools = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))

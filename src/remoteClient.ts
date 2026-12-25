@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { WebSocket } from 'ws';
 import type {
+  ChatAttachment,
   ChatMessage,
   JoinedRemoteRoomRecord,
   RoomApproval,
@@ -15,10 +16,44 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.1.0',
+    'User-Agent': 'workspace-gc-vscode/0.3.0',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
+}
+
+export async function fetchWithTunnelRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 3,
+): Promise<Response> {
+  const delays = [600, 1400, 2200];
+  let lastErr: unknown = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const resp = await fetch(url, init);
+      if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, delays[i] || 1200));
+        continue;
+      }
+      if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
+        throw new Error(
+          `Host tunnel returned HTTP ${resp.status} (tunnel expired or busy). Ask the Host to click Invite → Go Live (Serveo SSH) and share a fresh Secure Invite Token.`,
+        );
+      }
+      return resp;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/HTTP 50[234]/.test(msg)) throw err;
+      if (i < attempts - 1 && /(fetch failed|ECONNRESET|UND_ERR_SOCKET|timeout|aborted)/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, delays[i] || 1200));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Network request to Host failed.');
 }
 
 export async function performRemoteJoin(params: {
@@ -29,7 +64,7 @@ export async function performRemoteJoin(params: {
   existingRemoteUserId?: string;
 }): Promise<{ memberToken: string; user: UserIdentity; bundle: RoomBundle }> {
   const cleanHost = params.hostUrl.replace(/\/+$/, '');
-  const resp = await fetch(
+  const resp = await fetchWithTunnelRetry(
     `${cleanHost}/api/rooms/${encodeURIComponent(params.remoteRoomId)}/join`,
     {
       method: 'POST',
@@ -42,6 +77,7 @@ export async function performRemoteJoin(params: {
         existingUserId: params.existingRemoteUserId,
       }),
     },
+    3,
   );
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
@@ -137,6 +173,7 @@ export class RemoteRoomClient extends EventEmitter {
       }
     }
     this.openWebSocket();
+    this.ensureFallbackPoller();
   }
 
   dispose(): void {
@@ -157,7 +194,7 @@ export class RemoteRoomClient extends EventEmitter {
 
   async fetchBundle(): Promise<RoomBundle> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
-    const resp = await fetch(
+    const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}`,
       { headers: buildHeaders(this.record.memberToken) },
     );
@@ -190,6 +227,7 @@ export class RemoteRoomClient extends EventEmitter {
     replyToId: string | null = null,
     channelId = 'general',
     localSenderName = 'You',
+    attachments: ChatAttachment[] = [],
   ): Promise<ChatMessage> {
     const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const optimistic: ChatMessage = {
@@ -200,6 +238,7 @@ export class RemoteRoomClient extends EventEmitter {
       senderId: this.record.myRemoteUserId,
       senderName: localSenderName,
       content,
+      attachments: attachments.length > 0 ? attachments : undefined,
       replyToId,
       reactions: {},
       pinned: false,
@@ -218,6 +257,7 @@ export class RemoteRoomClient extends EventEmitter {
           type: 'send_message',
           channelId,
           content,
+          attachments,
           replyToId,
           clientMsgId,
         }),
@@ -227,12 +267,12 @@ export class RemoteRoomClient extends EventEmitter {
 
     // Fallback path: HTTP POST if WebSocket is reconnecting
     const base = this.record.hostUrl.replace(/\/+$/, '');
-    const resp = await fetch(
+    const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages`,
       {
         method: 'POST',
         headers: buildHeaders(this.record.memberToken),
-        body: JSON.stringify({ content, replyToId, channelId, clientMsgId }),
+        body: JSON.stringify({ content, attachments, replyToId, channelId, clientMsgId }),
       },
     );
     if (!resp.ok) {
@@ -246,7 +286,7 @@ export class RemoteRoomClient extends EventEmitter {
 
   async createSubgroupChannel(name: string, memberIds: string[]): Promise<void> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
-    const resp = await fetch(
+    const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels`,
       {
         method: 'POST',
@@ -281,7 +321,7 @@ export class RemoteRoomClient extends EventEmitter {
     tokenUsage?: ChatMessage['tokenUsage'];
   }): Promise<ChatMessage> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
-    const resp = await fetch(
+    const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/ai-reply`,
       {
         method: 'POST',
@@ -307,7 +347,7 @@ export class RemoteRoomClient extends EventEmitter {
     targetUsers?: string[];
   }): Promise<RoomApproval[]> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
-    const resp = await fetch(
+    const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/request`,
       {
         method: 'POST',
@@ -336,7 +376,7 @@ export class RemoteRoomClient extends EventEmitter {
     },
   ): Promise<RoomApproval> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
-    const resp = await fetch(
+    const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/${encodeURIComponent(approvalId)}/complete`,
       {
         method: 'POST',
@@ -443,10 +483,12 @@ export class RemoteRoomClient extends EventEmitter {
     const wsUrl = `${wsBase}/ws?token=${encodeURIComponent(this.record.memberToken)}`;
 
     const ws = new WebSocket(wsUrl, {
+      handshakeTimeout: 6000,
+      maxPayload: 5 * 1024 * 1024,
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.1.0',
+        'User-Agent': 'workspace-gc-vscode/0.3.0',
       },
     });
     this.ws = ws;
@@ -522,7 +564,7 @@ export class RemoteRoomClient extends EventEmitter {
       this.emit('event', { type: 'connection', connected: false, code });
       // Do not retry if explicitly revoked/kicked (4003)
       if (!this.disposed && !this.revoked) {
-        const delay = Math.min(20_000, 1500 * Math.pow(1.6, this.reconnectAttempts));
+        const delay = Math.min(12_000, 900 * Math.pow(1.5, this.reconnectAttempts));
         this.reconnectAttempts += 1;
         this.reconnectTimer = setTimeout(() => this.openWebSocket(), delay);
         this.ensureFallbackPoller();
@@ -544,16 +586,23 @@ export class RemoteRoomClient extends EventEmitter {
         }
         return;
       }
-      const prevCount = this.cachedBundle?.messages.length ?? 0;
+      const prevIds = new Set((this.cachedBundle?.messages || []).map((m) => m.id));
       this.fetchBundle()
         .then((bundle) => {
-          if (bundle.messages.length !== prevCount) {
+          let added = false;
+          for (const m of bundle.messages) {
+            if (!prevIds.has(m.id)) {
+              added = true;
+              this.emit('event', { type: 'message_created', message: m });
+            }
+          }
+          if (added) {
             this.emit('event', { type: 'room_updated', room: bundle.room });
           }
         })
         .catch(() => {
           // ignore transient poll errors while reconnecting
         });
-    }, 3000);
+    }, 1800);
   }
 }
