@@ -549,25 +549,114 @@ export class CyberproofHostHub extends EventEmitter {
     createdByUserId: string,
     name: string,
     memberIds: string[],
+    description?: string,
   ) {
     const ch = this.opts.store.createSubgroupChannel(roomId, {
       name,
+      description,
       memberIds,
       createdByUserId,
     });
-    // Notify each authorized member with their scoped room view
+    const creatorName = this.opts.store.getUser(createdByUserId)?.name || 'Member';
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      channelId: 'general',
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: `**${creatorName}** created sub-group **#${ch.name}**${ch.description ? ` — ${ch.description}` : ''}.`,
+    });
+    this.broadcastScopedRoomSummaries(roomId);
+    this.broadcastToChannel(roomId, 'general', { type: 'message_created', message: sysMsg });
+    this.emit('room_event', roomId, { type: 'channel_created', channel: ch });
+    return ch;
+  }
+
+  private broadcastScopedRoomSummaries(roomId: string): void {
     for (const s of this.sockets) {
-      if (
-        s.roomId === roomId &&
-        s.ws.readyState === WebSocket.OPEN &&
-        this.opts.store.canUserAccessChannel(roomId, ch.id, s.userId)
-      ) {
+      if (s.roomId === roomId && s.ws.readyState === WebSocket.OPEN) {
         const scoped = this.getHostedRoomSummary(roomId, s.userId);
         if (scoped) s.ws.send(JSON.stringify({ type: 'room_updated', room: scoped }));
       }
     }
-    this.emit('room_event', roomId, { type: 'channel_created', channel: ch });
-    return ch;
+    const hostSummary = this.getHostedRoomSummary(roomId);
+    if (hostSummary) this.emit('room_event', roomId, { type: 'room_updated', room: hostSummary });
+  }
+
+  deleteSubgroupChannelAsActor(roomId: string, actorUserId: string, channelId: string): boolean {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) throw new Error('Group Chat not found.');
+    if (channelId === 'general') {
+      throw new Error('Forbidden: The main #general community channel cannot be removed.');
+    }
+    const ch = room.channels.find((c) => c.id === channelId && c.kind === 'subgroup');
+    if (!ch) throw new Error('Sub-group not found.');
+    const isAdmin = this.opts.store.isRoomAdmin(roomId, actorUserId);
+    const isCreator = ch.createdByUserId === actorUserId;
+    if (!isAdmin && !isCreator) {
+      throw new Error('Forbidden: Only Community Admins or the sub-group creator can remove this sub-group.');
+    }
+    const removed = this.opts.store.deleteSubgroupChannel(roomId, channelId);
+    if (!removed) return false;
+    const actorName = this.opts.store.getUser(actorUserId)?.name || 'Admin';
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      channelId: 'general',
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: `**${actorName}** removed sub-group **#${removed.name}**.`,
+    });
+    this.broadcastToRoom(roomId, { type: 'channel_deleted', roomId, channelId });
+    this.broadcastScopedRoomSummaries(roomId);
+    this.broadcastToChannel(roomId, 'general', { type: 'message_created', message: sysMsg });
+    return true;
+  }
+
+  updateSubgroupChannelAsActor(
+    roomId: string,
+    actorUserId: string,
+    channelId: string,
+    patch: { name?: string; description?: string; memberIds?: string[] },
+  ) {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) throw new Error('Group Chat not found.');
+    const ch = room.channels.find((c) => c.id === channelId && c.kind === 'subgroup');
+    if (!ch) throw new Error('Sub-group not found.');
+    const isAdmin = this.opts.store.isRoomAdmin(roomId, actorUserId);
+    const isCreator = ch.createdByUserId === actorUserId;
+    if (!isAdmin && !isCreator) {
+      throw new Error('Forbidden: Only Community Admins or the sub-group creator can edit this sub-group.');
+    }
+    const updated = this.opts.store.updateSubgroupChannel(roomId, channelId, patch);
+    if (!updated) throw new Error('Failed to update sub-group.');
+    this.broadcastScopedRoomSummaries(roomId);
+    return updated;
+  }
+
+  leaveSubgroupChannelAsUser(roomId: string, userId: string, channelId: string): boolean {
+    if (channelId === 'general') {
+      throw new Error('You cannot leave the main #general channel without leaving the Group Chat.');
+    }
+    const room = this.opts.store.getHostedRoom(roomId);
+    const ch = room?.channels.find((c) => c.id === channelId && c.kind === 'subgroup');
+    if (!ch) return false;
+    const userName = this.opts.store.getUser(userId)?.name || 'Member';
+    const res = this.opts.store.leaveSubgroupChannel(roomId, channelId, userId);
+    if (!res) return false;
+    const stillExists = this.opts.store.getHostedRoom(roomId)?.channels.some((c) => c.id === channelId);
+    if (stillExists) {
+      const sysMsg = this.opts.store.addMessage(roomId, {
+        channelId,
+        senderType: 'system',
+        senderId: null,
+        senderName: 'System',
+        content: `**${userName}** left **#${ch.name}**.`,
+      });
+      this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: sysMsg });
+    } else {
+      this.broadcastToRoom(roomId, { type: 'channel_deleted', roomId, channelId });
+    }
+    this.broadcastScopedRoomSummaries(roomId);
+    return true;
   }
 
   rotateRoomInvite(roomId: string): RoomSummary | null {
@@ -1580,9 +1669,50 @@ export class CyberproofHostHub extends EventEmitter {
     if (method === 'POST' && sub === 'channels') {
       const body = await readBodyLimited(req);
       const name = String(body.name || '').trim();
+      const description = typeof body.description === 'string' ? body.description : undefined;
       const memberIds = Array.isArray(body.memberIds) ? body.memberIds.map(String) : [];
-      const channel = this.createSubgroupChannel(roomId, claims.userId, name, memberIds);
+      const channel = this.createSubgroupChannel(roomId, claims.userId, name, memberIds, description);
       sendJson(res, 200, { channel, room: this.getHostedRoomSummary(roomId, claims.userId) });
+      return;
+    }
+
+    const chLeaveMatch = sub.match(/^channels\/([^/]+)\/leave$/);
+    if (method === 'POST' && chLeaveMatch) {
+      const chId = decodeURIComponent(chLeaveMatch[1]);
+      try {
+        this.leaveSubgroupChannelAsUser(roomId, claims.userId, chId);
+        sendJson(res, 200, { left: true, room: this.getHostedRoomSummary(roomId, claims.userId) });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Failed to leave sub-group.' });
+      }
+      return;
+    }
+
+    const chSingleMatch = sub.match(/^channels\/([^/]+)$/);
+    if (method === 'DELETE' && chSingleMatch) {
+      const chId = decodeURIComponent(chSingleMatch[1]);
+      try {
+        this.deleteSubgroupChannelAsActor(roomId, claims.userId, chId);
+        sendJson(res, 200, { deleted: true, room: this.getHostedRoomSummary(roomId, claims.userId) });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'PATCH' && chSingleMatch) {
+      const chId = decodeURIComponent(chSingleMatch[1]);
+      const body = await readBodyLimited(req);
+      try {
+        const channel = this.updateSubgroupChannelAsActor(roomId, claims.userId, chId, {
+          name: typeof body.name === 'string' ? body.name : undefined,
+          description: typeof body.description === 'string' ? body.description : undefined,
+          memberIds: Array.isArray(body.memberIds) ? body.memberIds.map(String) : undefined,
+        });
+        sendJson(res, 200, { channel, room: this.getHostedRoomSummary(roomId, claims.userId) });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
       return;
     }
 

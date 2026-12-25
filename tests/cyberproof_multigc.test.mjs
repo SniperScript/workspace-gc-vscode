@@ -1229,6 +1229,33 @@ test('8. v0.5.0: Shared File Explorer, Offline Auto Pull/Push Mirror, True Multi
       host.store.listMessages(room.id).some((m) => m.content.includes('TOP_SECRET_SOLO_QUESTION')),
       false,
     );
+
+    // 8. WhatsApp Communities Sub-Group management (create with description, edit, non-admin 403, leave, remove)
+    const subCh = host.hub.createSubgroupChannel(
+      room.id,
+      host.fed.getLocalUser().id,
+      'backend-squad',
+      [f1.store.getJoinedRemoteRoom(j1.key).myRemoteUserId, f2.store.getJoinedRemoteRoom(j2.key).myRemoteUserId],
+      'API & DB work',
+    );
+    assert.equal(subCh.description, 'API & DB work');
+    // Non-admin/non-creator FriendTwo gets 403 trying to delete sub-group!
+    await assert.rejects(() => f2.fed.deleteSubgroupChannel(j2.key, subCh.id), /Forbidden/);
+    // FriendTwo CAN leave the sub-group cleanly
+    await f2.fed.leaveSubgroupChannel(j2.key, subCh.id);
+    assert.equal(
+      host.store.getHostedRoom(room.id).channels.find((c) => c.id === subCh.id).memberIds.includes(
+        f2.store.getJoinedRemoteRoom(j2.key).myRemoteUserId,
+      ),
+      false,
+    );
+    // Host (Admin/Creator) renames & then deletes sub-group cleanly
+    await host.fed.updateSubgroupChannel(room.key, subCh.id, { name: 'core-api' });
+    assert.equal(host.store.getHostedRoom(room.id).channels.find((c) => c.id === subCh.id).name, 'core-api');
+    await host.fed.deleteSubgroupChannel(room.key, subCh.id);
+    assert.equal(host.store.getHostedRoom(room.id).channels.some((c) => c.id === subCh.id), false);
+    // Main #general channel CANNOT be deleted
+    await assert.rejects(() => host.fed.deleteSubgroupChannel(room.key, 'general'), /cannot be removed/i);
   } finally {
     await f2.fed.shutdown();
     await f1.fed.shutdown();

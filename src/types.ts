@@ -140,6 +140,7 @@ export interface TokenUsageSummary {
 export interface RoomChannel {
   id: string;
   name: string;
+  description?: string;
   kind: 'general' | 'subgroup' | 'solo';
   /** Empty for 'general' (all room members); explicit user IDs for 'subgroup'; [myUserId] for 'solo' */
   memberIds: string[];

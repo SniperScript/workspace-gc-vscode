@@ -417,10 +417,10 @@ export function buildChatWebviewHtml(): string {
     .stream {
       flex: 1;
       overflow-y: auto;
-      padding: 14px 14px 10px 14px;
+      padding: 12px 14px 8px 14px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 8px;
     }
     .stream::-webkit-scrollbar, .drawer::-webkit-scrollbar, pre::-webkit-scrollbar {
       width: 6px; height: 6px;
@@ -480,33 +480,67 @@ export function buildChatWebviewHtml(): string {
     .msg-row.ai .msg-col { max-width: 92%; }
 
     .bubble {
-      padding: 9px 14px;
-      border-radius: 18px 18px 18px 5px;
+      padding: 7px 12px;
+      border-radius: 16px 16px 16px 5px;
       background: color-mix(in srgb, var(--gc-card) 92%, var(--gc-hover));
       border: 1px solid var(--gc-border);
       word-break: break-word;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+      min-width: 120px;
     }
     .msg-row.me .bubble {
       background: color-mix(in srgb, var(--gc-accent) 22%, var(--gc-card));
       border-color: color-mix(in srgb, var(--gc-accent) 42%, var(--gc-border));
-      border-radius: 18px 18px 5px 18px;
+      border-radius: 16px 16px 5px 16px;
     }
     .msg-row.ai .bubble {
       background: color-mix(in srgb, var(--gc-surface) 88%, var(--gc-card));
       border-color: color-mix(in srgb, var(--gc-link) 32%, var(--gc-border));
-      border-radius: 18px 18px 18px 6px;
+      border-radius: 16px 16px 16px 6px;
     }
 
     .msg-sender {
-      font-size: 0.8em;
+      font-size: 0.78em;
       font-weight: 700;
-      margin-bottom: 3px;
+      margin-bottom: 2px;
       display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .msg-sender-left {
+      display: inline-flex;
       align-items: center;
       gap: 6px;
       flex-wrap: wrap;
+      min-width: 0;
     }
+    .msg-time-top {
+      font-size: 0.9em;
+      font-weight: 500;
+      color: var(--gc-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+      margin-left: auto;
+    }
+    .chan-tab-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .chan-mini-act {
+      background: transparent;
+      border: none;
+      color: var(--gc-muted);
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 999px;
+      font-size: 0.78em;
+      line-height: 1;
+    }
+    .chan-mini-act:hover { background: var(--gc-hover); color: var(--gc-fg); }
+    .chan-mini-act.del:hover { color: var(--gc-deleted); }
     .badge {
       font-size: 0.72em;
       font-weight: 600;
@@ -1021,7 +1055,8 @@ export function buildChatWebviewHtml(): string {
       googleEmail: '',
     };
 
-    let drawer = null; // null | 'files' | 'info' | 'invite' | 'models' | 'usage' | 'poll' | 'schedule' | 'create' | 'join' | 'channel'
+    let drawer = null; // null | 'files' | 'info' | 'invite' | 'models' | 'usage' | 'poll' | 'schedule' | 'create' | 'join' | 'channel' | 'editChannel'
+    let editingChannelId = '';
     let replyTo = null;
     let draftText = '';
     let fileFilterText = '';
@@ -1346,16 +1381,48 @@ export function buildChatWebviewHtml(): string {
       if (drawer === 'channel' && room) {
         const members = room.memberProfiles || [];
         return '<div class="drawer">'
-          + '<div class="drawer-head"><span># New Sub-Group Channel</span><button class="tbtn" data-close-drawer>✕</button></div>'
-          + '<div class="drawer-desc">Create a private WhatsApp-style sub-group inside <strong>#' + esc(room.name) + '</strong>. Only selected members can read or message here.</div>'
-          + '<input id="newChanName" class="field" placeholder="e.g. backend-team, ui-fixes" />'
-          + '<div class="muted" style="margin-top:8px;">Select members for this sub-group:</div>'
+          + '<div class="drawer-head"><span># New Community Sub-Group</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-desc">Works just like <strong>WhatsApp Communities</strong>: create a focused sub-group inside <strong>#' + esc(room.name) + '</strong> with selected members. Admins or the creator can edit members or remove it anytime.</div>'
+          + '<input id="newChanName" class="field" placeholder="Sub-group name (e.g. backend-team, ui-fixes)" />'
+          + '<div class="row"><input id="newChanDesc" class="field" placeholder="Optional description (e.g. API &amp; database tasks)" /></div>'
+          + '<div class="muted" style="margin-top:8px;">Select community members for this sub-group:</div>'
           + members.map((m) =>
             '<label class="row" style="margin-top:5px;">'
             + '<input type="checkbox" class="chan-member-chk" value="' + esc(m.id) + '" ' + (m.id === state.myUserId ? 'checked disabled' : 'checked') + ' /> '
             + '<span>' + esc(m.name) + (m.id === state.myUserId ? ' (You)' : '') + '</span></label>'
           ).join('')
           + '<div class="row"><button class="btn-primary" id="doCreateChannel">Create Sub-Group</button></div>'
+          + '</div>';
+      }
+
+      if (drawer === 'editChannel' && room) {
+        const targetCh = (room.channels || []).find((c) => c.id === editingChannelId && c.kind === 'subgroup');
+        if (!targetCh) {
+          drawer = null;
+          return '';
+        }
+        const canManage = amAdmin || targetCh.createdByUserId === state.myUserId;
+        const members = room.memberProfiles || [];
+        return '<div class="drawer">'
+          + '<div class="drawer-head"><span>⚙ Manage Sub-Group · #' + esc(targetCh.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-desc">WhatsApp Community sub-group settings — rename, add/remove members, exit sub-group, or permanently remove this sub-group.</div>'
+          + (canManage
+            ? '<input id="editChanName" class="field" value="' + esc(targetCh.name) + '" placeholder="Sub-group name" />'
+              + '<div class="row"><input id="editChanDesc" class="field" value="' + esc(targetCh.description || '') + '" placeholder="Optional description" /></div>'
+              + '<div class="muted" style="margin-top:8px;">Members in this sub-group:</div>'
+              + members.map((m) =>
+                '<label class="row" style="margin-top:5px;">'
+                + '<input type="checkbox" class="edit-chan-member-chk" value="' + esc(m.id) + '" ' + ((targetCh.memberIds || []).includes(m.id) ? 'checked' : '') + ' /> '
+                + '<span>' + esc(m.name) + (m.id === state.myUserId ? ' (You)' : '') + '</span></label>'
+              ).join('')
+              + '<div class="row-between" style="margin-top:12px;">'
+              + '<button class="btn-primary" id="doSaveChannel">Save Sub-Group</button>'
+              + '<button class="btn-danger" data-delete-chan="' + esc(targetCh.id) + '" data-delete-chan-name="' + esc(targetCh.name) + '">🗑 Remove Sub-Group</button>'
+              + '</div>'
+            : '<div class="muted">Members (' + (targetCh.memberIds || []).length + '): '
+              + members.filter((m) => (targetCh.memberIds || []).includes(m.id)).map((m) => esc(m.name)).join(', ')
+              + '</div>'
+              + '<div class="row" style="margin-top:10px;"><button class="btn-sec" data-leave-chan="' + esc(targetCh.id) + '">Exit Sub-Group</button></div>')
           + '</div>';
       }
 
@@ -1382,6 +1449,21 @@ export function buildChatWebviewHtml(): string {
               + '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="chkLocalFullPerms" ' + (room.autoApproveLocalAi !== false ? 'checked' : '') + ' /> <strong>Full</strong></label>'
               + '</div>'
             : '')
+          + '<div style="font-weight:700;margin-top:12px;">Community Sub-Groups (' + (room.channels || []).length + ')</div>'
+          + (room.channels || []).map((c) => {
+            const isSub = c.kind === 'subgroup';
+            const canManage = isSub && (amAdmin || c.createdByUserId === state.myUserId);
+            return '<div class="card-row">'
+              + '<div style="min-width:0;">'
+              + '<div style="font-weight:600;">#' + esc(c.name) + (c.kind === 'general' ? ' <span class="badge">Main</span>' : ' <span class="muted">(' + (c.memberIds || []).length + ' members)</span>') + '</div>'
+              + (c.description ? '<div class="muted">' + esc(c.description) + '</div>' : '')
+              + '</div>'
+              + '<div style="display:flex;gap:5px;">'
+              + (canManage ? '<button class="btn-sec" data-edit-chan="' + esc(c.id) + '">Manage</button>' : '')
+              + (canManage ? '<button class="btn-danger" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '">Remove</button>' : '')
+              + (isSub && !canManage ? '<button class="btn-sec" data-leave-chan="' + esc(c.id) + '">Exit</button>' : '')
+              + '</div></div>';
+          }).join('')
           + '<div style="font-weight:700;margin-top:12px;">Connected AI Models (' + (room.aiModels || []).length + ')</div>'
           + ((room.aiModels || []).length
             ? '<div class="row">' + room.aiModels.map((m) => '<span class="badge">' + esc(m.label) + ' (' + esc(m.mention) + ')</span>').join('') + '</div>'
@@ -1725,21 +1807,21 @@ export function buildChatWebviewHtml(): string {
           + (!isMe ? '<div class="avatar" style="background:' + (isAi ? 'var(--gc-accent)' : avatarColor(m.senderName)) + '">' + (isAi ? '✦' : esc(initials(m.senderName))) + '</div>' : '')
           + '<div class="msg-col">'
           + '<div class="bubble">'
+          + '<div class="msg-sender">'
+          + '<span class="msg-sender-left">'
           + (!isMe
-            ? '<div class="msg-sender">'
-              + '<span style="color:' + (isAi ? 'var(--gc-link)' : avatarColor(m.senderName)) + '">' + esc(m.senderName) + '</span>'
+            ? '<span style="color:' + (isAi ? 'var(--gc-link)' : avatarColor(m.senderName)) + '">' + esc(m.senderName) + '</span>'
               + (isSenderOwner ? '<span class="badge owner">Owner</span>' : isSenderAdmin ? '<span class="badge admin">Admin</span>' : '')
-              + (isAi && m.billedToUserName ? '<span class="muted" style="font-weight:400;">billed: ' + esc(m.billedToUserName) + (m.tokenUsage && m.tokenUsage.totalTokens ? ' · ' + m.tokenUsage.totalTokens.toLocaleString() + ' tok' : '') + '</span>' : '')
-              + '</div>'
-            : '')
+              + (isAi && m.billedToUserName ? '<span class="muted" style="font-weight:400;">' + esc(m.billedToUserName) + (m.tokenUsage && m.tokenUsage.totalTokens ? ' · ' + m.tokenUsage.totalTokens.toLocaleString() + ' tok' : '') + '</span>' : '')
+            : '<span style="color:var(--gc-link)">You</span>')
+          + (m.pinned ? '<span>📌</span>' : '')
+          + '</span>'
+          + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (isMe ? '<span class="ticks">✓✓</span>' : '') + '</span>'
+          + '</div>'
           + (quoted ? '<div class="reply-quote"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
           + (m.poll ? pollHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>')
           + imgsHtml
           + toolsHtml
-          + '<div class="msg-foot">'
-          + '<span>' + (m.pinned ? '📌 Pinned' : '') + '</span>'
-          + '<span>' + fmtTime(m.createdAt) + (isMe ? '<span class="ticks">✓✓</span>' : '') + '</span>'
-          + '</div>'
           + '</div>'
           + '<div class="msg-actions ' + (rxEntries.length ? 'has-rx' : '') + '">'
           + rxEntries.map(([em, users]) =>
@@ -1826,12 +1908,21 @@ export function buildChatWebviewHtml(): string {
         + '<button class="tbtn ' + (drawer === 'join' ? 'active' : '') + '" data-drawer="join">Join</button>'
         + '</div></div>';
 
-      // Channel Tabs Bar
+      // Channel Tabs Bar (WhatsApp Communities style with quick sub-group manage/remove!)
       if (room) {
+        const amAdmin = isAmAdmin();
         html += '<div class="chan-bar">'
-          + channels.map((c) =>
-            '<button class="chan-tab ' + (state.activeChannelId === c.id ? 'active' : '') + '" data-chan="' + esc(c.id) + '">#' + esc(c.name) + '</button>'
-          ).join('')
+          + channels.map((c) => {
+            const isActive = state.activeChannelId === c.id;
+            const isSub = c.kind === 'subgroup';
+            const canManage = isSub && (amAdmin || c.createdByUserId === state.myUserId);
+            return '<span class="chan-tab-wrap">'
+              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" title="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + '</button>'
+              + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" title="Manage sub-group members &amp; settings">⚙</button>' : '')
+              + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" title="Remove sub-group">✕</button>' : '')
+              + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" title="Exit sub-group">↪</button>' : '')
+              + '</span>';
+          }).join('')
           + '<button class="chan-tab solo ' + (state.activeChannelId === 'solo' ? 'active' : '') + '" data-chan="solo">🔒 Solo AI</button>'
           + '<button class="chan-tab" data-drawer="channel">+ Sub-Group</button>'
           + '</div>';
@@ -2036,12 +2127,51 @@ export function buildChatWebviewHtml(): string {
       if (doCreateChannel) {
         doCreateChannel.addEventListener('click', () => {
           const name = ((document.getElementById('newChanName') || {}).value || '').trim();
+          const description = ((document.getElementById('newChanDesc') || {}).value || '').trim();
           const memberIds = Array.from(document.querySelectorAll('.chan-member-chk:checked')).map((el) => el.value);
           if (!name) return showToast('Enter a sub-group name.');
           drawer = null;
-          vscode.postMessage({ type: 'createChannel', name, memberIds });
+          vscode.postMessage({ type: 'createChannel', name, description, memberIds });
         });
       }
+
+      document.querySelectorAll('[data-edit-chan]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          editingChannelId = btn.getAttribute('data-edit-chan') || '';
+          drawer = 'editChannel';
+          render();
+        });
+      });
+
+      const doSaveChannel = document.getElementById('doSaveChannel');
+      if (doSaveChannel) {
+        doSaveChannel.addEventListener('click', () => {
+          const name = ((document.getElementById('editChanName') || {}).value || '').trim();
+          const description = ((document.getElementById('editChanDesc') || {}).value || '').trim();
+          const memberIds = Array.from(document.querySelectorAll('.edit-chan-member-chk:checked')).map((el) => el.value);
+          if (!name) return showToast('Sub-group name cannot be empty.');
+          if (!memberIds.length) return showToast('Select at least 1 member.');
+          drawer = null;
+          vscode.postMessage({ type: 'updateChannel', channelId: editingChannelId, name, description, memberIds });
+        });
+      }
+
+      document.querySelectorAll('[data-delete-chan]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const channelId = btn.getAttribute('data-delete-chan');
+          const channelName = btn.getAttribute('data-delete-chan-name') || 'sub-group';
+          drawer = null;
+          vscode.postMessage({ type: 'deleteChannel', channelId, channelName });
+        });
+      });
+
+      document.querySelectorAll('[data-leave-chan]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const channelId = btn.getAttribute('data-leave-chan');
+          drawer = null;
+          vscode.postMessage({ type: 'leaveChannel', channelId });
+        });
+      });
 
       const doCopyInvite = document.getElementById('doCopyInvite');
       if (doCopyInvite) doCopyInvite.addEventListener('click', () => vscode.postMessage({ type: 'copyInvite' }));
@@ -2471,6 +2601,13 @@ export function buildChatWebviewHtml(): string {
         const prevKey = state.activeRoomKey;
         state = { ...state, ...msg.payload };
         busyAddModels.clear();
+        // Auto-fallback to #general if the currently open sub-group was removed
+        if (state.bundle && state.bundle.room && state.activeChannelId !== 'solo') {
+          const chIds = (state.bundle.room.channels || []).map((c) => c.id);
+          if (chIds.length && !chIds.includes(state.activeChannelId)) {
+            state.activeChannelId = 'general';
+          }
+        }
         if (prevKey !== state.activeRoomKey) {
           liveStreams = {};
           typingPeers = {};

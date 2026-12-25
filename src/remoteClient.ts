@@ -297,19 +297,96 @@ export class RemoteRoomClient extends EventEmitter {
     return data.message;
   }
 
-  async createSubgroupChannel(name: string, memberIds: string[]): Promise<void> {
+  async createSubgroupChannel(name: string, memberIds: string[], description?: string): Promise<void> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels`,
       {
         method: 'POST',
         headers: buildHeaders(this.record.memberToken),
-        body: JSON.stringify({ name, memberIds }),
+        body: JSON.stringify({ name, description, memberIds }),
       },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
       throw new Error(err.detail || `Failed to create sub-group (${resp.status})`);
+    }
+    const data = (await resp.json()) as { room?: RoomSummary };
+    if (data.room && this.cachedBundle) {
+      this.cachedBundle.room = {
+        ...data.room,
+        key: this.record.key,
+        kind: 'remote',
+        hostUrl: this.record.hostUrl,
+        connected: this.connected,
+      };
+      this.emit('event', { type: 'room_updated', room: this.cachedBundle.room });
+    }
+  }
+
+  async deleteSubgroupChannel(channelId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels/${encodeURIComponent(channelId)}`,
+      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to remove sub-group (${resp.status})`);
+    }
+    const data = (await resp.json()) as { room?: RoomSummary };
+    if (data.room && this.cachedBundle) {
+      this.cachedBundle.room = {
+        ...data.room,
+        key: this.record.key,
+        kind: 'remote',
+        hostUrl: this.record.hostUrl,
+        connected: this.connected,
+      };
+      this.cachedBundle.messages = this.cachedBundle.messages.filter((m) => m.channelId !== channelId);
+      this.emit('event', { type: 'room_updated', room: this.cachedBundle.room });
+    }
+  }
+
+  async updateSubgroupChannel(
+    channelId: string,
+    patch: { name?: string; description?: string; memberIds?: string[] },
+  ): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels/${encodeURIComponent(channelId)}`,
+      {
+        method: 'PATCH',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(patch),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to update sub-group (${resp.status})`);
+    }
+    const data = (await resp.json()) as { room?: RoomSummary };
+    if (data.room && this.cachedBundle) {
+      this.cachedBundle.room = {
+        ...data.room,
+        key: this.record.key,
+        kind: 'remote',
+        hostUrl: this.record.hostUrl,
+        connected: this.connected,
+      };
+      this.emit('event', { type: 'room_updated', room: this.cachedBundle.room });
+    }
+  }
+
+  async leaveSubgroupChannel(channelId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels/${encodeURIComponent(channelId)}/leave`,
+      { method: 'POST', headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to leave sub-group (${resp.status})`);
     }
     const data = (await resp.json()) as { room?: RoomSummary };
     if (data.room && this.cachedBundle) {

@@ -1092,7 +1092,36 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             roomKey,
             String(msg.name || '').trim(),
             Array.isArray(msg.memberIds) ? msg.memberIds.map(String) : [],
+            typeof msg.description === 'string' ? msg.description.trim() : undefined,
           );
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'deleteChannel' && roomKey) {
+          const chId = String(msg.channelId || '');
+          const chName = String(msg.channelName || 'this sub-group');
+          const confirm = await vscode.window.showWarningMessage(
+            `Remove sub-group "#${chName}" from this Community? All messages in this sub-group will be deleted.`,
+            { modal: true },
+            'Remove Sub-Group',
+          );
+          if (confirm !== 'Remove Sub-Group') return;
+          await federation.deleteSubgroupChannel(roomKey, chId);
+          if (getActiveChannel(roomKey) === chId) {
+            activeChannelByRoom.set(roomKey, 'general');
+          }
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'updateChannel' && roomKey) {
+          await federation.updateSubgroupChannel(roomKey, String(msg.channelId || ''), {
+            name: typeof msg.name === 'string' ? msg.name : undefined,
+            description: typeof msg.description === 'string' ? msg.description : undefined,
+            memberIds: Array.isArray(msg.memberIds) ? msg.memberIds.map(String) : undefined,
+          });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'leaveChannel' && roomKey) {
+          const chId = String(msg.channelId || '');
+          await federation.leaveSubgroupChannel(roomKey, chId);
+          if (getActiveChannel(roomKey) === chId) {
+            activeChannelByRoom.set(roomKey, 'general');
+          }
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'createRoom') {
           const baseDir = vscode.workspace.getConfiguration('workspaceGc').get<string>('defaultProjectsDir', '');

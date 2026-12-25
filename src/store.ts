@@ -599,7 +599,7 @@ export class WorkspaceGcStore {
 
   createSubgroupChannel(
     roomId: string,
-    input: { name: string; memberIds: string[]; createdByUserId: string },
+    input: { name: string; description?: string; memberIds: string[]; createdByUserId: string },
   ): RoomChannel {
     const room = this.data.hostedRooms[roomId];
     if (!room) throw new Error('Project Space not found.');
@@ -614,12 +614,65 @@ export class WorkspaceGcStore {
     const ch: RoomChannel = {
       id: makeId('ch'),
       name: cleanName,
+      description: input.description ? String(input.description).trim().slice(0, 140) : undefined,
       kind: 'subgroup',
       memberIds: validMembers,
       createdByUserId: input.createdByUserId,
       createdAt: new Date().toISOString(),
     };
     room.channels.push(ch);
+    this.save();
+    return ch;
+  }
+
+  deleteSubgroupChannel(roomId: string, channelId: string): RoomChannel | null {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !channelId || channelId === 'general') return null;
+    const idx = room.channels.findIndex((c) => c.id === channelId && c.kind === 'subgroup');
+    if (idx < 0) return null;
+    const [removed] = room.channels.splice(idx, 1);
+    if (this.data.messages[roomId]) {
+      this.data.messages[roomId] = this.data.messages[roomId].filter((m) => m.channelId !== channelId);
+    }
+    if (this.data.schedules[roomId]) {
+      this.data.schedules[roomId] = this.data.schedules[roomId].filter((s) => s.channelId !== channelId);
+    }
+    this.save();
+    return removed;
+  }
+
+  updateSubgroupChannel(
+    roomId: string,
+    channelId: string,
+    patch: { name?: string; description?: string; memberIds?: string[] },
+  ): RoomChannel | null {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !channelId || channelId === 'general') return null;
+    const ch = room.channels.find((c) => c.id === channelId && c.kind === 'subgroup');
+    if (!ch) return null;
+    if (patch.name !== undefined && patch.name.trim()) {
+      ch.name = patch.name.trim().slice(0, 48);
+    }
+    if (patch.description !== undefined) {
+      ch.description = String(patch.description).trim().slice(0, 140) || undefined;
+    }
+    if (Array.isArray(patch.memberIds)) {
+      const valid = Array.from(new Set(patch.memberIds.filter((uid) => room.members.includes(uid))));
+      if (valid.length > 0) ch.memberIds = valid;
+    }
+    this.save();
+    return ch;
+  }
+
+  leaveSubgroupChannel(roomId: string, channelId: string, userId: string): RoomChannel | null {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !channelId || channelId === 'general') return null;
+    const ch = room.channels.find((c) => c.id === channelId && c.kind === 'subgroup');
+    if (!ch) return null;
+    ch.memberIds = ch.memberIds.filter((id) => id !== userId);
+    if (ch.memberIds.length === 0) {
+      return this.deleteSubgroupChannel(roomId, channelId);
+    }
     this.save();
     return ch;
   }

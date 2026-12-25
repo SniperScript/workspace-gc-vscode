@@ -227,15 +227,50 @@ export class FederationManager extends EventEmitter {
     roomKey: string,
     name: string,
     memberIds: string[],
+    description?: string,
   ): Promise<void> {
     if (roomKey.startsWith('local:')) {
       const roomId = roomKey.slice('local:'.length);
-      this.hub.createSubgroupChannel(roomId, this.getLocalUser().id, name, memberIds);
+      this.hub.createSubgroupChannel(roomId, this.getLocalUser().id, name, memberIds, description);
       return;
     }
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Not connected to remote Group Chat.');
-    await client.createSubgroupChannel(name, memberIds);
+    await client.createSubgroupChannel(name, memberIds, description);
+  }
+
+  async deleteSubgroupChannel(roomKey: string, channelId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.deleteSubgroupChannelAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, channelId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    await client.deleteSubgroupChannel(channelId);
+  }
+
+  async updateSubgroupChannel(
+    roomKey: string,
+    channelId: string,
+    patch: { name?: string; description?: string; memberIds?: string[] },
+  ): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.updateSubgroupChannelAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, channelId, patch);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    await client.updateSubgroupChannel(channelId, patch);
+  }
+
+  async leaveSubgroupChannel(roomKey: string, channelId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.leaveSubgroupChannelAsUser(roomKey.slice('local:'.length), this.getLocalUser().id, channelId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Not connected to remote Group Chat.');
+    await client.leaveSubgroupChannel(channelId);
   }
 
   async postRemoteAiReply(
