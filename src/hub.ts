@@ -13,6 +13,7 @@ import { buildToolPreview, executeRoomTool, READ_ONLY_TOOLS } from './executor';
 import {
   constantTimeEqual,
   encodeInviteToken,
+  makeId,
   signMemberToken,
   SlidingWindowRateLimiter,
   verifyMemberToken,
@@ -23,11 +24,15 @@ import { TunnelController } from './tunnel';
 import type {
   AiModelDescriptor,
   ChatAttachment,
+  ChatMessage,
+  ChatPoll,
+  NameChangeRequest,
   ProviderSecrets,
   RoomApproval,
   RoomBundle,
   RoomStatus,
   RoomSummary,
+  ScheduledPrompt,
   TunnelProviderName,
   TunnelStatus,
 } from './types';
@@ -141,6 +146,7 @@ export class CyberproofHostHub extends EventEmitter {
   >();
   private readonly joinLimiter = new SlidingWindowRateLimiter(12, 60_000);
   private readonly apiLimiter = new SlidingWindowRateLimiter(180, 60_000);
+  private scheduleTimer: NodeJS.Timeout | null = null;
   /** In-memory unguessable token exclusively held by the local Host process */
   private readonly hostAdminToken = crypto.randomBytes(32).toString('hex');
 
@@ -195,6 +201,7 @@ export class CyberproofHostHub extends EventEmitter {
       try {
         const bound = await this.tryListen(port);
         this.boundPort = bound;
+        this.startScheduleLoop();
         return bound;
       } catch (err) {
         if (port === 0) throw err;
@@ -203,7 +210,55 @@ export class CyberproofHostHub extends EventEmitter {
     throw new Error('Could not bind Embedded Group Chat Hub.');
   }
 
+  private startScheduleLoop(): void {
+    if (this.scheduleTimer) clearInterval(this.scheduleTimer);
+    this.scheduleTimer = setInterval(() => {
+      this.runDueSchedules().catch(() => {});
+    }, 10_000);
+    if (typeof this.scheduleTimer.unref === 'function') {
+      this.scheduleTimer.unref();
+    }
+  }
+
+  async runDueSchedules(): Promise<number> {
+    const now = Date.now();
+    let fired = 0;
+    for (const roomId of this.opts.store.listAllScheduledRoomIds()) {
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room) continue;
+      const list = this.opts.store.listSchedules(roomId);
+      for (const sched of list) {
+        if (!sched.enabled) continue;
+        const dueMs = Date.parse(sched.nextRunAt);
+        if (!Number.isFinite(dueMs) || dueMs > now) continue;
+        this.opts.store.markScheduleRan(roomId, sched.id);
+        fired += 1;
+        const hasMention = sched.modelMention && sched.prompt.toLowerCase().includes(sched.modelMention.toLowerCase());
+        const fullPrompt = sched.modelMention && !hasMention
+          ? `${sched.modelMention} ${sched.prompt}`
+          : sched.prompt;
+        const actorId = room.members.includes(sched.createdByUserId) ? sched.createdByUserId : room.hostUserId;
+        await this.postMessageAsUser(
+          roomId,
+          actorId,
+          `⏰ [Scheduled] ${fullPrompt}`,
+          null,
+          sched.channelId || 'general',
+        ).catch(() => {});
+        this.broadcastToRoom(roomId, {
+          type: 'schedules_updated',
+          schedules: this.opts.store.listSchedules(roomId),
+        });
+      }
+    }
+    return fired;
+  }
+
   async stop(): Promise<void> {
+    if (this.scheduleTimer) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = null;
+    }
     this.tunnel.stop();
     for (const s of this.sockets) {
       try {
@@ -295,6 +350,29 @@ export class CyberproofHostHub extends EventEmitter {
                         }),
                       );
                     });
+                  }
+                } else if (msg.type === 'vote_poll') {
+                  const msgId = String(msg.messageId || '');
+                  const optId = String(msg.optionId || '');
+                  if (msgId && optId) {
+                    try {
+                      this.votePollAsUser(claims.roomId, claims.userId, msgId, optId);
+                    } catch {
+                      // ignore invalid vote
+                    }
+                  }
+                } else if (msg.type === 'create_poll') {
+                  try {
+                    this.createPollAsUser(
+                      claims.roomId,
+                      claims.userId,
+                      typeof msg.channelId === 'string' ? msg.channelId : 'general',
+                      String(msg.question || ''),
+                      Array.isArray(msg.options) ? msg.options.map(String) : [],
+                      Boolean(msg.allowMultiple),
+                    );
+                  } catch {
+                    // ignore invalid poll
                   }
                 } else if (msg.type === 'ping') {
                   ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
@@ -421,6 +499,10 @@ export class CyberproofHostHub extends EventEmitter {
       artifacts: this.opts.store
         .listArtifacts(roomId)
         .filter((a) => !a.channelId || visibleChIds.has(a.channelId)),
+      nameRequests: this.opts.store.listNameChangeRequests(roomId),
+      schedules: this.opts.store
+        .listSchedules(roomId)
+        .filter((s) => visibleChIds.has(s.channelId || 'general')),
       status: this.roomStatuses.get(roomId) || { state: 'idle', detail: '' },
     };
   }
@@ -470,22 +552,264 @@ export class CyberproofHostHub extends EventEmitter {
     return summary;
   }
 
-  kickMember(roomId: string, targetUserId: string): RoomSummary | null {
+  kickMember(roomId: string, targetUserId: string, actorUserId?: string): RoomSummary | null {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) return null;
+    const effectiveActor = actorUserId || room.hostUserId;
+    if (!this.opts.store.isRoomAdmin(roomId, effectiveActor)) {
+      throw new Error('Forbidden: Only Group Chat admins can remove members.');
+    }
+    if (targetUserId === room.hostUserId) {
+      throw new Error('Forbidden: Cannot remove the Group Chat owner.');
+    }
+    const targetName = this.opts.store.getUser(targetUserId)?.name || 'Member';
+    const actorName = this.opts.store.getUser(effectiveActor)?.name || 'Admin';
     const updated = this.opts.store.kickMemberFromHostedRoom(roomId, targetUserId);
     if (!updated) return null;
     for (const s of [...this.sockets]) {
       if (s.roomId === roomId && s.userId === targetUserId) {
         try {
-          s.ws.close(4003, 'Removed by host');
+          s.ws.close(4003, 'Removed by admin');
         } catch {
           // ignore
         }
         this.sockets.delete(s);
       }
     }
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: `**${actorName}** removed **${targetName}** from the Group Chat.`,
+    });
     const summary = this.getHostedRoomSummary(roomId);
     if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
     return summary;
+  }
+
+  setRoomAdminAsActor(
+    roomId: string,
+    actorUserId: string,
+    targetUserId: string,
+    makeAdmin: boolean,
+  ): RoomSummary {
+    if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
+      throw new Error('Forbidden: Only Group Chat admins can manage admin roles.');
+    }
+    const updated = this.opts.store.setRoomAdmin(roomId, targetUserId, makeAdmin);
+    if (!updated) throw new Error('Member not found in this Group Chat.');
+    const actorName = this.opts.store.getUser(actorUserId)?.name || 'Admin';
+    const targetName = this.opts.store.getUser(targetUserId)?.name || 'Member';
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: makeAdmin
+        ? `**${actorName}** made **${targetName}** a Group Admin.`
+        : `**${actorName}** dismissed **${targetName}** as Group Admin.`,
+    });
+    const summary = this.getHostedRoomSummary(roomId)!;
+    this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
+    return summary;
+  }
+
+  deleteHostedRoomAsActor(roomId: string, actorUserId: string): boolean {
+    if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
+      throw new Error('Forbidden: Only Group Chat admins can delete this Group Chat.');
+    }
+    this.broadcastToRoom(roomId, { type: 'room_deleted', roomId });
+    for (const s of [...this.sockets]) {
+      if (s.roomId === roomId) {
+        try {
+          s.ws.close(4004, 'Group Chat deleted by admin');
+        } catch {
+          // ignore
+        }
+        this.sockets.delete(s);
+      }
+    }
+    return this.opts.store.deleteHostedRoom(roomId);
+  }
+
+  directRenameMemberAsActor(
+    roomId: string,
+    actorUserId: string,
+    targetUserId: string,
+    newName: string,
+  ): RoomSummary {
+    if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
+      throw new Error('Forbidden: Only Group Chat admins can change member names.');
+    }
+    const oldName = this.opts.store.getUser(targetUserId)?.name || 'Member';
+    const renamed = this.opts.store.renameUser(targetUserId, newName);
+    if (!renamed) throw new Error('Member not found.');
+    const actorName = this.opts.store.getUser(actorUserId)?.name || 'Admin';
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: `**${actorName}** renamed **${oldName}** → **${renamed.name}**.`,
+    });
+    const summary = this.getHostedRoomSummary(roomId)!;
+    this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
+    return summary;
+  }
+
+  requestNameChangeAsUser(roomId: string, userId: string, requestedName: string): NameChangeRequest {
+    const req = this.opts.store.createNameChangeRequest(roomId, userId, requestedName);
+    this.broadcastToRoom(roomId, {
+      type: 'name_requests_updated',
+      nameRequests: this.opts.store.listNameChangeRequests(roomId),
+    });
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: `**${req.currentName}** requested to change their display name to **${req.requestedName}** (awaiting Admin approval).`,
+    });
+    this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
+    return req;
+  }
+
+  decideNameChangeAsActor(
+    roomId: string,
+    actorUserId: string,
+    requestId: string,
+    decision: 'approved' | 'denied',
+  ): NameChangeRequest {
+    if (!this.opts.store.isRoomAdmin(roomId, actorUserId)) {
+      throw new Error('Forbidden: Only Group Chat admins can approve or deny name change requests.');
+    }
+    const actorName = this.opts.store.getUser(actorUserId)?.name || 'Admin';
+    const decided = this.opts.store.decideNameChangeRequest(roomId, requestId, decision, actorName);
+    if (!decided) throw new Error('Name change request not found or already decided.');
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content:
+        decision === 'approved'
+          ? `**${actorName}** approved name change: **${decided.currentName}** → **${decided.requestedName}**.`
+          : `**${actorName}** denied **${decided.currentName}**'s name change request.`,
+    });
+    const summary = this.getHostedRoomSummary(roomId)!;
+    this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
+    this.broadcastToRoom(roomId, {
+      type: 'name_requests_updated',
+      nameRequests: this.opts.store.listNameChangeRequests(roomId),
+    });
+    this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
+    return decided;
+  }
+
+  createPollAsUser(
+    roomId: string,
+    userId: string,
+    channelId: string,
+    question: string,
+    options: string[],
+    allowMultiple = false,
+  ): ChatMessage {
+    if (!this.opts.store.canUserAccessChannel(roomId, channelId, userId)) {
+      throw new Error('Forbidden: You are not a member of this channel.');
+    }
+    const cleanQ = String(question || '').trim().slice(0, 240);
+    if (!cleanQ) throw new Error('Poll question is required.');
+    const cleanOpts = options
+      .map((o) => String(o || '').trim().slice(0, 120))
+      .filter(Boolean)
+      .slice(0, 8);
+    if (cleanOpts.length < 2) throw new Error('A poll needs at least 2 options.');
+    const sender = this.opts.store.getUser(userId);
+    const senderName = sender?.name || 'Member';
+    const poll: ChatPoll = {
+      id: makeId('poll'),
+      question: cleanQ,
+      options: cleanOpts.map((text, idx) => ({ id: `opt_${idx}_${makeId('o').slice(-4)}`, text, voterIds: [] })),
+      allowMultiple: Boolean(allowMultiple),
+      createdByUserId: userId,
+      createdByName: senderName,
+      createdAt: new Date().toISOString(),
+    };
+    const msg = this.opts.store.addMessage(roomId, {
+      channelId,
+      senderType: 'human',
+      senderId: userId,
+      senderName,
+      content: `📊 Poll: ${cleanQ}`,
+      poll,
+    });
+    this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
+    return msg;
+  }
+
+  votePollAsUser(roomId: string, userId: string, messageId: string, optionId: string): ChatMessage {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room || !room.members.includes(userId)) throw new Error('Unauthorized.');
+    const updated = this.opts.store.votePoll(roomId, messageId, optionId, userId);
+    if (!updated) throw new Error('Poll or option not found.');
+    this.broadcastToChannel(roomId, updated.channelId || 'general', {
+      type: 'message_updated',
+      message: updated,
+    });
+    return updated;
+  }
+
+  createScheduleAsUser(
+    roomId: string,
+    userId: string,
+    channelId: string,
+    prompt: string,
+    delayMinutes: number,
+    intervalMinutes: number,
+    modelMention?: string,
+  ): ScheduledPrompt {
+    if (!this.opts.store.canUserAccessChannel(roomId, channelId, userId)) {
+      throw new Error('Forbidden: You are not a member of this channel.');
+    }
+    const sender = this.opts.store.getUser(userId);
+    const sched = this.opts.store.createSchedule(roomId, {
+      channelId,
+      prompt,
+      modelMention,
+      createdByUserId: userId,
+      createdByName: sender?.name || 'Member',
+      delayMinutes,
+      intervalMinutes,
+    });
+    this.broadcastToRoom(roomId, {
+      type: 'schedules_updated',
+      schedules: this.opts.store.listSchedules(roomId),
+    });
+    const sysMsg = this.opts.store.addMessage(roomId, {
+      channelId,
+      senderType: 'system',
+      senderId: null,
+      senderName: 'System',
+      content: `⏰ **${sched.createdByName}** scheduled prompt ${sched.modelMention ? `(${sched.modelMention}) ` : ''}"${sched.prompt.slice(0, 90)}"${sched.intervalMinutes > 0 ? ` every ${sched.intervalMinutes}m` : ''}.`,
+    });
+    this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: sysMsg });
+    return sched;
+  }
+
+  deleteScheduleAsUser(roomId: string, userId: string, scheduleId: string): boolean {
+    const list = this.opts.store.listSchedules(roomId);
+    const target = list.find((s) => s.id === scheduleId);
+    if (!target) return false;
+    if (target.createdByUserId !== userId && !this.opts.store.isRoomAdmin(roomId, userId)) {
+      throw new Error('Forbidden: Only the creator or a Group Admin can remove this schedule.');
+    }
+    const ok = this.opts.store.deleteSchedule(roomId, scheduleId);
+    if (ok) {
+      this.broadcastToRoom(roomId, {
+        type: 'schedules_updated',
+        schedules: this.opts.store.listSchedules(roomId),
+      });
+    }
+    return ok;
   }
 
   async addAiToHostedRoom(
@@ -499,18 +823,23 @@ export class CyberproofHostHub extends EventEmitter {
     if (!picked) throw new Error('Model not found.');
     if (!picked.ready) throw new Error(picked.note || 'Configure credentials for this model first.');
 
+    const existingRoom = this.opts.store.getHostedRoom(roomId);
+    const alreadyAdded = Boolean(existingRoom?.aiModels.some((m) => m.id === picked.id));
+
     this.opts.store.addAiModelToRoom(roomId, picked);
     const hostUser = this.opts.store.getOrCreateLocalProfile();
-    const sysMsg = this.opts.store.addMessage(roomId, {
-      senderType: 'system',
-      senderId: null,
-      senderName: 'System',
-      content: `${hostUser.name} added **${picked.label}** (${picked.mention}) to this Group Chat.`,
-    });
-
     const summary = this.getHostedRoomSummary(roomId)!;
     this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
-    this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
+
+    if (!alreadyAdded) {
+      const sysMsg = this.opts.store.addMessage(roomId, {
+        senderType: 'system',
+        senderId: null,
+        senderName: 'System',
+        content: `${hostUser.name} added **${picked.label}** (${picked.mention}) to this Group Chat.`,
+      });
+      this.broadcastToRoom(roomId, { type: 'message_created', message: sysMsg });
+    }
 
     if (readHistoryAndAct) {
       this.enqueueRoomAi(roomId, picked, hostUser.id, hostUser.name, true);
@@ -1060,14 +1389,23 @@ export class CyberproofHostHub extends EventEmitter {
         return;
       }
 
+      const existingId = typeof body.existingUserId === 'string' ? body.existingUserId : undefined;
+      const existingUser = existingId ? this.opts.store.getUser(existingId) : null;
+      const nameLocked = existingId ? this.opts.store.isMemberNameLocked(roomId, existingId) : false;
+      const effectiveName = nameLocked && existingUser
+        ? existingUser.name
+        : String(body.name || 'Teammate').trim() || 'Teammate';
+
       const peer = this.opts.store.upsertPeerUser({
-        id: typeof body.existingUserId === 'string' ? body.existingUserId : undefined,
-        name: String(body.name || 'Teammate'),
+        id: existingId,
+        name: effectiveName,
         email: typeof body.email === 'string' ? body.email : undefined,
         authProvider: body.authProvider === 'google' || body.authProvider === 'github' ? body.authProvider : 'local',
       });
 
       this.opts.store.addMemberToHostedRoom(roomId, peer.id);
+      // Lock display name upon first join (WhatsApp-style: only Admins can approve name changes afterward!)
+      this.opts.store.lockMemberName(roomId, peer.id);
       const memberToken = signMemberToken(this.opts.store.getMasterSecret(), {
         roomId: room.id,
         userId: peer.id,
@@ -1257,6 +1595,148 @@ export class CyberproofHostHub extends EventEmitter {
       const msgId = decodeURIComponent(sub.slice('messages/'.length, -'/pin'.length));
       const updated = this.togglePinAsUser(roomId, msgId);
       sendJson(res, 200, updated);
+      return;
+    }
+
+    // --- WhatsApp-Style Admin, Locked Names, Polls & Scheduled Prompts ---
+
+    if (method === 'DELETE' && sub === '') {
+      try {
+        this.deleteHostedRoomAsActor(roomId, claims.userId);
+        sendJson(res, 200, { deleted: true });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'admins') {
+      const body = await readBodyLimited(req);
+      try {
+        const room = this.setRoomAdminAsActor(
+          roomId,
+          claims.userId,
+          String(body.targetUserId || ''),
+          Boolean(body.makeAdmin),
+        );
+        sendJson(res, 200, { room });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'kick') {
+      const body = await readBodyLimited(req);
+      try {
+        const room = this.kickMember(roomId, String(body.targetUserId || ''), claims.userId);
+        sendJson(res, 200, { room });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'rename') {
+      const body = await readBodyLimited(req);
+      try {
+        const room = this.directRenameMemberAsActor(
+          roomId,
+          claims.userId,
+          String(body.targetUserId || ''),
+          String(body.newName || ''),
+        );
+        sendJson(res, 200, { room });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'name-requests') {
+      const body = await readBodyLimited(req);
+      try {
+        const request = this.requestNameChangeAsUser(roomId, claims.userId, String(body.requestedName || ''));
+        sendJson(res, 200, { request });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Bad request.' });
+      }
+      return;
+    }
+
+    const nameDecideMatch = sub.match(/^name-requests\/([^/]+)\/decide$/);
+    if (method === 'POST' && nameDecideMatch) {
+      const reqId = decodeURIComponent(nameDecideMatch[1]);
+      const body = await readBodyLimited(req);
+      const decision = body.decision === 'approved' ? 'approved' : 'denied';
+      try {
+        const request = this.decideNameChangeAsActor(roomId, claims.userId, reqId, decision);
+        sendJson(res, 200, { request });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'polls') {
+      const body = await readBodyLimited(req);
+      try {
+        const message = this.createPollAsUser(
+          roomId,
+          claims.userId,
+          typeof body.channelId === 'string' ? body.channelId : 'general',
+          String(body.question || ''),
+          Array.isArray(body.options) ? body.options.map(String) : [],
+          Boolean(body.allowMultiple),
+        );
+        sendJson(res, 200, { message });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Invalid poll.' });
+      }
+      return;
+    }
+
+    const pollVoteMatch = sub.match(/^polls\/([^/]+)\/vote$/);
+    if (method === 'POST' && pollVoteMatch) {
+      const msgId = decodeURIComponent(pollVoteMatch[1]);
+      const body = await readBodyLimited(req);
+      try {
+        const message = this.votePollAsUser(roomId, claims.userId, msgId, String(body.optionId || ''));
+        sendJson(res, 200, { message });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Vote failed.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'schedules') {
+      const body = await readBodyLimited(req);
+      try {
+        const schedule = this.createScheduleAsUser(
+          roomId,
+          claims.userId,
+          typeof body.channelId === 'string' ? body.channelId : 'general',
+          String(body.prompt || ''),
+          Number(body.delayMinutes || 5),
+          Number(body.intervalMinutes || 0),
+          typeof body.modelMention === 'string' ? body.modelMention : undefined,
+        );
+        sendJson(res, 200, { schedule });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Invalid schedule.' });
+      }
+      return;
+    }
+
+    const schedDelMatch = sub.match(/^schedules\/([^/]+)$/);
+    if (method === 'DELETE' && schedDelMatch) {
+      const schedId = decodeURIComponent(schedDelMatch[1]);
+      try {
+        const deleted = this.deleteScheduleAsUser(roomId, claims.userId, schedId);
+        sendJson(res, 200, { deleted });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
       return;
     }
 

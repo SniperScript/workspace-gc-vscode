@@ -4,11 +4,13 @@ import type {
   ChatAttachment,
   ChatMessage,
   JoinedRemoteRoomRecord,
+  NameChangeRequest,
   RoomApproval,
   RoomArtifact,
   RoomBundle,
   RoomStatus,
   RoomSummary,
+  ScheduledPrompt,
   UserIdentity,
 } from './types';
 
@@ -16,7 +18,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.3.0',
+    'User-Agent': 'workspace-gc-vscode/0.4.0',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -144,6 +146,8 @@ export class RemoteRoomClient extends EventEmitter {
       hostUrl: this.record.hostUrl,
       hostUserId: '',
       hostName: 'Remote Host',
+      adminUserIds: [],
+      nameLockedUserIds: [],
       members: [this.record.myRemoteUserId],
       memberProfiles: [],
       onlineUserIds: [],
@@ -213,11 +217,15 @@ export class RemoteRoomClient extends EventEmitter {
         messages: [],
         approvals: [],
         artifacts: [],
+        nameRequests: [],
+        schedules: [],
         status: { state: 'idle', detail: '' },
       };
     }
     return {
       ...this.cachedBundle,
+      nameRequests: this.cachedBundle.nameRequests || [],
+      schedules: this.cachedBundle.schedules || [],
       room: this.getCachedSummary(),
     };
   }
@@ -429,9 +437,183 @@ export class RemoteRoomClient extends EventEmitter {
     return updated;
   }
 
-  sendTyping(isTyping: boolean): void {
+  sendTyping(isTyping: boolean, channelId = 'general'): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'typing', isTyping }));
+      this.ws.send(JSON.stringify({ type: 'typing', isTyping, channelId }));
+    }
+  }
+
+  async createPoll(channelId: string, question: string, options: string[], allowMultiple: boolean): Promise<ChatMessage> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/polls`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ channelId, question, options, allowMultiple }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to create poll (${resp.status})`);
+    }
+    const data = (await resp.json()) as { message: ChatMessage };
+    this.mergeMessage(data.message);
+    this.emit('event', { type: 'message_created', message: data.message });
+    return data.message;
+  }
+
+  async votePoll(messageId: string, optionId: string): Promise<ChatMessage | null> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'vote_poll', messageId, optionId }));
+      return null;
+    }
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/polls/${encodeURIComponent(messageId)}/vote`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ optionId }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Vote failed (${resp.status})`);
+    }
+    const data = (await resp.json()) as { message: ChatMessage };
+    this.updateMessage(data.message);
+    this.emit('event', { type: 'message_updated', message: data.message });
+    return data.message;
+  }
+
+  async createSchedule(
+    channelId: string,
+    prompt: string,
+    delayMinutes: number,
+    intervalMinutes: number,
+    modelMention?: string,
+  ): Promise<ScheduledPrompt> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/schedules`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ channelId, prompt, delayMinutes, intervalMinutes, modelMention }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to create schedule (${resp.status})`);
+    }
+    const data = (await resp.json()) as { schedule: ScheduledPrompt };
+    return data.schedule;
+  }
+
+  async deleteSchedule(scheduleId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to remove schedule (${resp.status})`);
+    }
+  }
+
+  async setAdmin(targetUserId: string, makeAdmin: boolean): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/admins`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ targetUserId, makeAdmin }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Admin update failed (${resp.status})`);
+    }
+  }
+
+  async kickMember(targetUserId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/kick`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ targetUserId }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Kick failed (${resp.status})`);
+    }
+  }
+
+  async deleteRoom(): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}`,
+      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Delete GC failed (${resp.status})`);
+    }
+  }
+
+  async requestNameChange(requestedName: string): Promise<NameChangeRequest> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/name-requests`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ requestedName }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Name request failed (${resp.status})`);
+    }
+    const data = (await resp.json()) as { request: NameChangeRequest };
+    return data.request;
+  }
+
+  async decideNameChange(requestId: string, decision: 'approved' | 'denied'): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/name-requests/${encodeURIComponent(requestId)}/decide`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ decision }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Decision failed (${resp.status})`);
+    }
+  }
+
+  async directRenameMember(targetUserId: string, newName: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/rename`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ targetUserId, newName }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Rename failed (${resp.status})`);
     }
   }
 
@@ -488,7 +670,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.3.0',
+        'User-Agent': 'workspace-gc-vscode/0.4.0',
       },
     });
     this.ws = ws;
@@ -545,6 +727,12 @@ export class RemoteRoomClient extends EventEmitter {
           if (!this.cachedBundle.artifacts.some((a) => a.id === art.id)) {
             this.cachedBundle.artifacts = [art, ...this.cachedBundle.artifacts];
           }
+        } else if (ev.type === 'name_requests_updated' && Array.isArray(ev.nameRequests) && this.cachedBundle) {
+          this.cachedBundle.nameRequests = ev.nameRequests as NameChangeRequest[];
+        } else if (ev.type === 'schedules_updated' && Array.isArray(ev.schedules) && this.cachedBundle) {
+          this.cachedBundle.schedules = ev.schedules as ScheduledPrompt[];
+        } else if (ev.type === 'room_deleted') {
+          this.revoked = true;
         }
         this.emit('event', ev);
       } catch {
@@ -558,7 +746,7 @@ export class RemoteRoomClient extends EventEmitter {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      if (code === 4003) {
+      if (code === 4003 || code === 4004) {
         this.revoked = true;
       }
       this.emit('event', { type: 'connection', connected: false, code });

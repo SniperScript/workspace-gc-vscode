@@ -1,8 +1,8 @@
 {
   "name": "workspace-gc",
-  "displayName": "Workspace Group Chat",
-  "description": "Cyberproof multiplayer coding group chats inside VS Code — invite friends seamlessly across any network and invoke Antigravity, Gemini, Local LLMs & VS Code models per project.",
-  "version": "0.3.0",
+  "displayName": "Workspace (XC) — Group Chat",
+  "description": "Cyberproof multiplayer coding group chats inside VS Code — WhatsApp-style rooms, polls, scheduled AI prompts, real Antigravity quota, and multi-user collaboration.",
+  "version": "0.4.0",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -24,28 +24,35 @@
   "main": "./dist/extension.js",
   "contributes": {
     "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "workspace-xc",
+          "title": "Workspace (XC)",
+          "icon": "resources/xc-logo.svg"
+        }
+      ],
       "secondarySidebar": [
         {
           "id": "workspace-gc-secondary",
-          "title": "Group Chat",
-          "icon": "resources/icon.svg"
+          "title": "Workspace (XC)",
+          "icon": "resources/xc-logo.svg"
         }
       ]
     },
     "views": {
-      "explorer": [
+      "workspace-xc": [
         {
           "id": "workspaceGc.roomsTree",
           "name": "Group Chats",
-          "contextualTitle": "Group Chats"
+          "contextualTitle": "Workspace (XC)"
         }
       ],
       "workspace-gc-secondary": [
         {
           "type": "webview",
           "id": "workspaceGc.chatView",
-          "name": "Group Chat",
-          "icon": "resources/icon.svg"
+          "name": "Workspace (XC)",
+          "icon": "resources/xc-logo.svg"
         }
       ]
     },
@@ -252,7 +259,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.3.0.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.4.0.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

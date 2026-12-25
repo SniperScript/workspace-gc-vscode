@@ -1,9 +1,12 @@
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   clearAgyCaches,
+  disposeAgySessions,
   getAgyInstallCommand,
+  getCachedAgyStatus,
   probeAgyStatus,
 } from './agyBridge';
 import {
@@ -420,10 +423,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const tokenBudget = vscode.workspace
       .getConfiguration('workspaceGc')
       .get<number>('tokenBudget', 250_000);
-    const [models, agyStatus] = await Promise.all([
-      includeModels ? discoverModels(secrets, readAiConfig(), vsCodeLmBridge, forceRefresh) : Promise.resolve(undefined),
-      probeAgyStatus(forceRefresh),
-    ]);
+    // ZERO-LAG: always use 0ms synchronous cache here; background poller refreshes real `agy usage --json` asynchronously!
+    const agyStatus = getCachedAgyStatus();
+    const models = includeModels
+      ? await discoverModels(secrets, readAiConfig(), vsCodeLmBridge, forceRefresh)
+      : undefined;
 
     surface.webview.postMessage({
       type: 'state',
@@ -460,6 +464,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   };
 
+  // Non-blocking background Antigravity quota sync (syncs real cross-platform App/Web/CLI/VS Code usage every 90s!)
+  const refreshAgyQuotaBackground = (force = false) => {
+    probeAgyStatus(force)
+      .then((agyStatus) => {
+        for (const s of surfaces) {
+          s.webview.postMessage({ type: 'agyStatus', agyStatus });
+        }
+      })
+      .catch(() => {});
+  };
+  refreshAgyQuotaBackground(true);
+  const agyBgInterval = setInterval(() => refreshAgyQuotaBackground(true), 90_000);
+  context.subscriptions.push({
+    dispose: () => {
+      clearInterval(agyBgInterval);
+      disposeAgySessions();
+    },
+  });
+
   let agyPollTimer: NodeJS.Timeout | null = null;
   const runSetupAntigravityCli = async () => {
     const term = vscode.window.createTerminal({ name: 'Antigravity CLI Setup' });
@@ -491,7 +514,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   };
 
   federation.on('changed', (roomKey: string, ev?: Record<string, unknown>) => {
-    // Fast-path: stream token deltas straight to Webview without full state rebuild!
+    // Fast-path: stream token deltas & typing indicators straight to Webview without full state rebuild!
     if (ev && ev.type === 'message_stream') {
       for (const s of surfaces) {
         const targetKey = s.pinnedRoomKey || activeRoomKey;
@@ -500,6 +523,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             type: 'streamDelta',
             payload: { ...ev, roomKey },
           });
+        }
+      }
+      return;
+    }
+    if (ev && ev.type === 'typing') {
+      for (const s of surfaces) {
+        const targetKey = s.pinnedRoomKey || activeRoomKey;
+        if (targetKey === roomKey) {
+          s.webview.postMessage({ type: 'typing', payload: ev });
         }
       }
       return;
@@ -539,11 +571,52 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         if (msg.type === 'ready') {
           surface.webview.postMessage({ type: 'theme', theme: resolveCurrentVsCodeTheme() });
           await pushStateToSurface(surface, true);
+          refreshAgyQuotaBackground(false);
         } else if (msg.type === 'refreshModels') {
           await pushStateToSurface(surface, true, false);
         } else if (msg.type === 'refreshQuota') {
           clearAgyCaches();
-          await pushStateToSurface(surface, true, true);
+          refreshAgyQuotaBackground(true);
+          surface.webview.postMessage({ type: 'toast', message: 'Syncing live Antigravity quota...' });
+          await pushStateToSurface(surface, true, false);
+        } else if (msg.type === 'pickImageFiles') {
+          const uris = await vscode.window.showOpenDialog({
+            canSelectFiles: true,
+            canSelectFolders: false,
+            canSelectMany: true,
+            openLabel: 'Attach Image(s)',
+            filters: { Images: ['png', 'jpg', 'jpeg', 'webp', 'gif'] },
+          });
+          if (uris && uris.length > 0) {
+            const images: Array<{ name: string; mimeType: string; dataBase64: string }> = [];
+            for (const u of uris.slice(0, 4)) {
+              try {
+                const buf = fs.readFileSync(u.fsPath);
+                if (buf.length > 8 * 1024 * 1024) continue;
+                const ext = path.extname(u.fsPath).toLowerCase();
+                const mimeType =
+                  ext === '.jpg' || ext === '.jpeg'
+                    ? 'image/jpeg'
+                    : ext === '.webp'
+                      ? 'image/webp'
+                      : ext === '.gif'
+                        ? 'image/gif'
+                        : 'image/png';
+                images.push({
+                  name: path.basename(u.fsPath),
+                  mimeType,
+                  dataBase64: buf.toString('base64'),
+                });
+              } catch {
+                // ignore unreadable file
+              }
+            }
+            if (images.length > 0) {
+              surface.webview.postMessage({ type: 'pickedImages', images });
+            }
+          }
+        } else if (msg.type === 'typing' && roomKey) {
+          federation.sendTyping(roomKey, Boolean(msg.isTyping), String(msg.channelId || getActiveChannel(roomKey)));
         } else if (msg.type === 'installOrLoginAgy') {
           await runSetupAntigravityCli();
         } else if (msg.type === 'resetTokenUsage') {
@@ -575,7 +648,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           activeRoomKey = created.key;
           await broadcastAllSurfaces(true);
         } else if (msg.type === 'joinRoom') {
-          const joined = await federation.joinRemoteRoomByToken(msg.token);
+          const joined = await federation.joinRemoteRoomByToken(msg.token, msg.displayName);
           activeRoomKey = joined.key;
           await broadcastAllSurfaces(false);
           vscode.window.showInformationMessage(`Joined Group Chat #${joined.name}`);
@@ -653,10 +726,92 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'bindFolder' && roomKey.startsWith('local:')) {
           await vscode.commands.executeCommand('workspaceGc.bindFolder');
-        } else if (msg.type === 'kickMember' && roomKey.startsWith('local:')) {
-          hub.kickMember(roomKey.slice('local:'.length), msg.userId);
+        } else if (msg.type === 'kickMember' && roomKey) {
+          await federation.kickMember(roomKey, String(msg.userId || ''));
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'setAdmin' && roomKey) {
+          await federation.setRoomAdmin(roomKey, String(msg.userId || ''), Boolean(msg.makeAdmin));
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'deleteRoom' && roomKey) {
+          const rooms = federation.listAllRooms();
+          const target = rooms.find((r) => r.key === roomKey);
+          const confirm = await vscode.window.showWarningMessage(
+            `Permanently delete Group Chat "#${target?.name || 'this room'}" for all members? Only Group Admins can do this.`,
+            { modal: true },
+            'Delete Group Chat',
+          );
+          if (confirm !== 'Delete Group Chat') return;
+          await federation.deleteRoomAsAdmin(roomKey);
+          if (activeRoomKey === roomKey) {
+            activeRoomKey = federation.listAllRooms()[0]?.key || '';
+          }
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'leaveRoom' && roomKey && !roomKey.startsWith('local:')) {
+          const rooms = federation.listAllRooms();
+          const target = rooms.find((r) => r.key === roomKey);
+          const confirm = await vscode.window.showWarningMessage(
+            `Leave Group Chat "#${target?.name || 'this room'}"?`,
+            { modal: true },
+            'Leave',
+          );
+          if (confirm !== 'Leave') return;
+          federation.leaveOrDeleteRoom(roomKey);
+          if (activeRoomKey === roomKey) {
+            activeRoomKey = federation.listAllRooms()[0]?.key || '';
+          }
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'requestNameChange' && roomKey) {
+          await federation.requestNameChange(roomKey, String(msg.requestedName || ''));
+          surface.webview.postMessage({ type: 'toast', message: 'Name change request sent to Group Admins!' });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'decideNameChange' && roomKey) {
+          await federation.decideNameChange(roomKey, String(msg.requestId || ''), msg.decision === 'approved' ? 'approved' : 'denied');
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'directRenameMember' && roomKey) {
+          const nextName = await vscode.window.showInputBox({
+            title: 'Admin: Rename Member',
+            prompt: `Enter new display name for ${String(msg.currentName || 'member')}`,
+            value: String(msg.currentName || ''),
+          });
+          if (!nextName?.trim()) return;
+          await federation.directRenameMember(roomKey, String(msg.userId || ''), nextName.trim());
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'createPoll' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          await federation.createPoll(
+            roomKey,
+            chId,
+            String(msg.question || ''),
+            Array.isArray(msg.options) ? msg.options.map(String) : [],
+            Boolean(msg.allowMultiple),
+          );
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'votePoll' && roomKey) {
+          await federation.votePoll(roomKey, String(msg.messageId || ''), String(msg.optionId || ''));
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'createSchedule' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          await federation.createSchedule(
+            roomKey,
+            chId,
+            String(msg.prompt || ''),
+            Number(msg.delayMinutes || 5),
+            Number(msg.intervalMinutes || 0),
+            typeof msg.modelMention === 'string' && msg.modelMention.trim() ? msg.modelMention.trim() : undefined,
+          );
+          surface.webview.postMessage({ type: 'toast', message: 'Scheduled AI prompt created!' });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'deleteSchedule' && roomKey) {
+          await federation.deleteSchedule(roomKey, String(msg.scheduleId || ''));
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'updateProfileName') {
+          if (roomKey && !roomKey.startsWith('local:')) {
+            surface.webview.postMessage({
+              type: 'toast',
+              message: 'Your name is locked in joined Group Chats — ask a Group Admin to approve a rename in Group Info.',
+            });
+            return;
+          }
           store.updateLocalProfile({ name: msg.name });
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'googleSignIn') {
@@ -846,7 +1001,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         placeHolder: 'wsvs1:...',
       });
       if (!token?.trim()) return;
-      const joined = await federation.joinRemoteRoomByToken(token.trim());
+      const displayName = await vscode.window.showInputBox({
+        title: 'Choose Your Display Name (Locked After Joining)',
+        prompt: 'Set the name teammates will see in this Group Chat. After joining, only a Group Admin can change it.',
+        value: federation.getLocalUser().name,
+        placeHolder: 'e.g. Pradyumna',
+      });
+      if (displayName === undefined) return;
+      const joined = await federation.joinRemoteRoomByToken(token.trim(), displayName.trim());
       activeRoomKey = joined.key;
       await broadcastAllSurfaces(false);
       await vscode.commands.executeCommand('workspaceGc.chatView.focus');

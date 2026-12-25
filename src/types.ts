@@ -20,19 +20,76 @@ export interface ChatAttachment {
 }
 
 export interface AgyQuotaBucket {
+  id: string;
   label: string;
+  window: 'weekly' | '5h' | string;
   remainingPercent: number | null;
   usedPercent: number | null;
+  disabled?: boolean;
   detail: string;
   resetsAt?: string;
+  resetHuman?: string;
+}
+
+export interface AgyQuotaGroup {
+  name: string;
+  description?: string;
+  buckets: AgyQuotaBucket[];
 }
 
 export interface AgyStatusSummary {
   installed: boolean;
   binaryPath: string;
   authenticated: boolean;
+  planLabel?: string;
+  groups: AgyQuotaGroup[];
   quotas: AgyQuotaBucket[];
   checkedAt: string;
+}
+
+export interface ChatPollOption {
+  id: string;
+  text: string;
+  voterIds: string[];
+}
+
+export interface ChatPoll {
+  id: string;
+  question: string;
+  options: ChatPollOption[];
+  allowMultiple: boolean;
+  createdByUserId: string;
+  createdByName: string;
+  closed?: boolean;
+  createdAt: string;
+}
+
+export interface NameChangeRequest {
+  id: string;
+  roomId: string;
+  userId: string;
+  currentName: string;
+  requestedName: string;
+  status: 'pending' | 'approved' | 'denied';
+  createdAt: string;
+  decidedByName?: string;
+  decidedAt?: string | null;
+}
+
+export interface ScheduledPrompt {
+  id: string;
+  roomId: string;
+  channelId: string;
+  prompt: string;
+  modelMention?: string;
+  createdByUserId: string;
+  createdByName: string;
+  nextRunAt: string;
+  intervalMinutes: number;
+  lastRunAt?: string | null;
+  runCount: number;
+  enabled: boolean;
+  createdAt: string;
 }
 
 export interface AiModelDescriptor {
@@ -118,6 +175,7 @@ export interface ChatMessage {
   } | null;
   content: string;
   attachments?: ChatAttachment[];
+  poll?: ChatPoll | null;
   thoughts?: string;
   toolEvents?: ToolEventRecord[];
   replyToId?: string | null;
@@ -174,6 +232,8 @@ export interface RoomSummary {
   hostUrl: string;
   hostUserId: string;
   hostName: string;
+  adminUserIds: string[];
+  nameLockedUserIds?: string[];
   members: string[];
   memberProfiles: UserIdentity[];
   onlineUserIds: string[];
@@ -195,6 +255,8 @@ export interface RoomBundle {
   messages: ChatMessage[];
   approvals: RoomApproval[];
   artifacts: RoomArtifact[];
+  nameRequests: NameChangeRequest[];
+  schedules: ScheduledPrompt[];
   status: RoomStatus;
 }
 

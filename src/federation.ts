@@ -118,17 +118,19 @@ export class FederationManager extends EventEmitter {
     return summary;
   }
 
-  async joinRemoteRoomByToken(rawInviteToken: string): Promise<RoomSummary> {
+  async joinRemoteRoomByToken(rawInviteToken: string, displayName?: string): Promise<RoomSummary> {
     const decoded = decodeInviteToken(rawInviteToken);
     const roomKey = `remote:${Buffer.from(`${decoded.h}|${decoded.r}`).toString('base64url')}`;
     const existing = this.store.getJoinedRemoteRoom(roomKey);
     const me = this.getLocalUser();
+    const chosenName = String(displayName || '').trim();
+    const effectiveUser: UserIdentity = chosenName ? { ...me, name: chosenName.slice(0, 60) } : me;
 
     const joined = await performRemoteJoin({
       hostUrl: decoded.h,
       remoteRoomId: decoded.r,
       roomSecret: decoded.s,
-      localUser: me,
+      localUser: effectiveUser,
       existingRemoteUserId: existing?.myRemoteUserId,
     });
 
@@ -288,10 +290,143 @@ export class FederationManager extends EventEmitter {
     return client.togglePin(messageId);
   }
 
-  sendTyping(roomKey: string, isTyping: boolean): void {
+  sendTyping(roomKey: string, isTyping: boolean, channelId = 'general'): void {
     if (!roomKey.startsWith('local:')) {
-      this.remoteClients.get(roomKey)?.sendTyping(isTyping);
+      this.remoteClients.get(roomKey)?.sendTyping(isTyping, channelId);
     }
+  }
+
+  async createPoll(
+    roomKey: string,
+    channelId: string,
+    question: string,
+    options: string[],
+    allowMultiple: boolean,
+  ): Promise<ChatMessage> {
+    if (roomKey.startsWith('local:')) {
+      return this.hub.createPollAsUser(
+        roomKey.slice('local:'.length),
+        this.getLocalUser().id,
+        channelId,
+        question,
+        options,
+        allowMultiple,
+      );
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.createPoll(channelId, question, options, allowMultiple);
+  }
+
+  async votePoll(roomKey: string, messageId: string, optionId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.votePollAsUser(roomKey.slice('local:'.length), this.getLocalUser().id, messageId, optionId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.votePoll(messageId, optionId);
+  }
+
+  async createSchedule(
+    roomKey: string,
+    channelId: string,
+    prompt: string,
+    delayMinutes: number,
+    intervalMinutes: number,
+    modelMention?: string,
+  ): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.createScheduleAsUser(
+        roomKey.slice('local:'.length),
+        this.getLocalUser().id,
+        channelId,
+        prompt,
+        delayMinutes,
+        intervalMinutes,
+        modelMention,
+      );
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.createSchedule(channelId, prompt, delayMinutes, intervalMinutes, modelMention);
+  }
+
+  async deleteSchedule(roomKey: string, scheduleId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.deleteScheduleAsUser(roomKey.slice('local:'.length), this.getLocalUser().id, scheduleId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.deleteSchedule(scheduleId);
+  }
+
+  async setRoomAdmin(roomKey: string, targetUserId: string, makeAdmin: boolean): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.setRoomAdminAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, targetUserId, makeAdmin);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.setAdmin(targetUserId, makeAdmin);
+  }
+
+  async kickMember(roomKey: string, targetUserId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.kickMember(roomKey.slice('local:'.length), targetUserId, this.getLocalUser().id);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.kickMember(targetUserId);
+  }
+
+  async deleteRoomAsAdmin(roomKey: string): Promise<boolean> {
+    if (roomKey.startsWith('local:')) {
+      const ok = this.hub.deleteHostedRoomAsActor(roomKey.slice('local:'.length), this.getLocalUser().id);
+      this.emit('changed', roomKey, { type: 'room_removed' });
+      return ok;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.deleteRoom();
+    client.dispose();
+    this.remoteClients.delete(roomKey);
+    const ok = this.store.removeJoinedRemoteRoom(roomKey);
+    this.emit('changed', roomKey, { type: 'room_removed' });
+    return ok;
+  }
+
+  async requestNameChange(roomKey: string, requestedName: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.requestNameChangeAsUser(roomKey.slice('local:'.length), this.getLocalUser().id, requestedName);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.requestNameChange(requestedName);
+  }
+
+  async decideNameChange(roomKey: string, requestId: string, decision: 'approved' | 'denied'): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.decideNameChangeAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, requestId, decision);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.decideNameChange(requestId, decision);
+  }
+
+  async directRenameMember(roomKey: string, targetUserId: string, newName: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.directRenameMemberAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, targetUserId, newName);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.directRenameMember(targetUserId, newName);
   }
 
   decideApproval(roomKey: string, approvalId: string, decision: 'approved' | 'denied'): RoomApproval | null {

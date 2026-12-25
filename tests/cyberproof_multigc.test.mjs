@@ -697,6 +697,7 @@ test('6. v0.3.0: Image Attachment WS Round-Trip, SSE 429 Auto-Fallback, Token Bu
             hostUrl: '',
             hostUserId: 'h1',
             hostName: 'Host',
+            adminUserIds: ['h1'],
             members: ['h1', 'u1'],
             memberProfiles: [],
             onlineUserIds: [],
@@ -715,6 +716,8 @@ test('6. v0.3.0: Image Attachment WS Round-Trip, SSE 429 Auto-Fallback, Token Bu
           messages: [],
           approvals: [],
           artifacts: [],
+          nameRequests: [],
+          schedules: [],
           status: { state: 'idle', detail: '' },
         },
       }),
@@ -812,6 +815,191 @@ test('6. v0.3.0: Image Attachment WS Round-Trip, SSE 429 Auto-Fallback, Token Bu
     await host.fed.shutdown();
     await new Promise((r) => mockGemini.close(r));
     await new Promise((r) => mock503.close(r));
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(f1Dir, { recursive: true, force: true });
+    fs.rmSync(f2Dir, { recursive: true, force: true });
+  }
+});
+
+test('7. v0.4.0: Real Agy Quota Parser, WhatsApp Admin 403s, Locked Names, Polls, Schedules & Idempotent AI Add', async () => {
+  const { parseAgyUsageJson } = require('../out/agyBridge.js');
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+
+  // 1. Verify Webview CSP allows data: and blob: images!
+  const html = buildChatWebviewHtml();
+  assert.match(html, /img-src data: blob: https:/);
+
+  // 2. Real `agy usage --json` schema parsing (zero hallucinated "usage" / "command" bars!)
+  const realFixture = {
+    status: 'SUCCESS',
+    response:
+      'Gemini Models\tWeekly Limit Remaining\t86%\t2026-12-29T17:00:50Z\nGemini Models\tFive Hour Limit Remaining\t42%\t2026-12-25T11:13:37Z\nClaude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-25T17:46:25Z\nClaude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini Neon, Gemini Carbon',
+            buckets: [
+              {
+                id: 'gemini-weekly',
+                name: 'Weekly Limit Remaining',
+                description: 'Resets in 4 days, 7 hours.',
+                window: 'weekly',
+                remaining_fraction: 0.85517,
+                reset_time: '2026-12-29T17:00:50Z',
+              },
+              {
+                id: 'gemini-5h',
+                name: 'Five Hour Limit Remaining',
+                description: 'Resets in 1 hour, 41 minutes.',
+                window: '5h',
+                remaining_fraction: 0.42068,
+                reset_time: '2026-12-25T11:13:37Z',
+              },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+            buckets: [
+              {
+                id: '3p-weekly',
+                name: 'Weekly Limit Remaining',
+                window: 'weekly',
+                remaining_fraction: 0,
+                reset_time: '2026-12-25T17:46:25Z',
+              },
+              {
+                id: '3p-5h',
+                name: 'Five Hour Limit Remaining',
+                window: '5h',
+                disabled: true,
+                remaining_fraction: 1,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const parsed = parseAgyUsageJson(realFixture);
+  assert.equal(parsed.groups.length, 2);
+  assert.equal(parsed.groups[0].name, 'Gemini Models');
+  assert.equal(parsed.groups[0].buckets[0].label, 'Weekly limit');
+  assert.equal(parsed.groups[0].buckets[0].remainingPercent, 86);
+  assert.equal(parsed.groups[0].buckets[1].label, '5h limit');
+  assert.equal(parsed.groups[0].buckets[1].remainingPercent, 42);
+  assert.equal(parsed.groups[1].name, 'Claude and GPT models');
+  assert.equal(parsed.groups[1].buckets[0].remainingPercent, 0);
+  assert.equal(parsed.groups[1].buckets[1].disabled, true);
+  assert.equal(parsed.quotas.some((q) => q.label.toLowerCase() === 'usage'), false);
+
+  // 3. WhatsApp Admin Logic, Locked Names, Polls & Scheduled Prompts
+  const hostDir = mkTempDir('v4-host');
+  const f1Dir = mkTempDir('v4-f1');
+  const f2Dir = mkTempDir('v4-f2');
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiModel: 'local-coder',
+    googleCloudProject: '',
+  });
+  const mkFed = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+  const host = mkFed(hostDir);
+  const f1 = mkFed(f1Dir);
+  const f2 = mkFed(f2Dir);
+
+  try {
+    await host.fed.initialize('OwnerHost');
+    await f1.fed.initialize('DefaultF1');
+    await f2.fed.initialize('DefaultF2');
+
+    const room = host.fed.createHostedRoom({ name: 'WhatsAppXC' });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+
+    // Idempotent AI add: calling twice only produces ONE "added ..." system message!
+    const localModelId = 'local-openai:http://127.0.0.1:65530/v1|local-coder';
+    await host.hub.addAiToHostedRoom(room.id, localModelId, false);
+    await host.hub.addAiToHostedRoom(room.id, localModelId, false);
+    const addMsgs = host.store.listMessages(room.id).filter((m) => m.content.includes('added **'));
+    assert.equal(addMsgs.length, 1);
+
+    // FriendOne joins with chosen display name "Pradyumna" -> immediately locked!
+    const j1 = await f1.fed.joinRemoteRoomByToken(invite, 'Pradyumna');
+    const j2 = await f2.fed.joinRemoteRoomByToken(invite, 'Aarav');
+    const rec1 = f1.store.getJoinedRemoteRoom(j1.key);
+    const rec2 = f2.store.getJoinedRemoteRoom(j2.key);
+    assert.equal(host.store.getUser(rec1.myRemoteUserId).name, 'Pradyumna');
+
+    // Re-joining with a different name CANNOT bypass the name lock!
+    await f1.fed.joinRemoteRoomByToken(invite, 'SneakyHacker');
+    assert.equal(host.store.getUser(rec1.myRemoteUserId).name, 'Pradyumna');
+
+    // Non-admin FriendOne gets 403 trying to delete GC, promote admin, or kick FriendTwo
+    await assert.rejects(() => f1.fed.deleteRoomAsAdmin(j1.key), /Forbidden/);
+    await assert.rejects(() => f1.fed.setRoomAdmin(j1.key, rec2.myRemoteUserId, true), /Forbidden/);
+    await assert.rejects(() => f1.fed.kickMember(j1.key, rec2.myRemoteUserId), /Forbidden/);
+
+    // FriendOne submits a Name Change Request -> non-admin cannot self-approve -> Owner approves -> name updates!
+    await f1.fed.requestNameChange(j1.key, 'PradyumnaV');
+    const pendingReq = host.store.listNameChangeRequests(room.id).find((r) => r.status === 'pending');
+    assert.ok(pendingReq);
+    await assert.rejects(() => f1.fed.decideNameChange(j1.key, pendingReq.id, 'approved'), /Forbidden/);
+    await host.fed.decideNameChange(room.key, pendingReq.id, 'approved');
+    assert.equal(host.store.getUser(rec1.myRemoteUserId).name, 'PradyumnaV');
+
+    // Owner promotes FriendOne to Admin -> FriendOne CAN now kick FriendTwo, but CANNOT demote Owner!
+    await host.fed.setRoomAdmin(room.key, rec1.myRemoteUserId, true);
+    await assert.rejects(() => f1.fed.setRoomAdmin(j1.key, host.fed.getLocalUser().id, false), /owner/i);
+    await f1.fed.kickMember(j1.key, rec2.myRemoteUserId);
+    assert.equal(host.store.getHostedRoom(room.id).members.includes(rec2.myRemoteUserId), false);
+
+    // Interactive Polls: single-choice & multi-choice voting
+    const pollMsg = await host.fed.createPoll(room.key, 'general', 'Which DB?', ['Postgres', 'SQLite'], false);
+    assert.ok(pollMsg.poll);
+    const opt0 = pollMsg.poll.options[0].id;
+    const opt1 = pollMsg.poll.options[1].id;
+    await host.fed.votePoll(room.key, pollMsg.id, opt0);
+    await host.fed.votePoll(room.key, pollMsg.id, opt1);
+    const afterSingle = host.store.listMessages(room.id).find((m) => m.id === pollMsg.id);
+    assert.equal(afterSingle.poll.options[0].voterIds.length, 0);
+    assert.equal(afterSingle.poll.options[1].voterIds.length, 1);
+
+    const multiPoll = await f1.fed.createPoll(j1.key, 'general', 'Features?', ['Polls', 'Schedules'], true);
+    await host.fed.votePoll(room.key, multiPoll.id, multiPoll.poll.options[0].id);
+    await host.fed.votePoll(room.key, multiPoll.id, multiPoll.poll.options[1].id);
+    const afterMulti = host.store.listMessages(room.id).find((m) => m.id === multiPoll.id);
+    assert.equal(afterMulti.poll.options[0].voterIds.length, 1);
+    assert.equal(afterMulti.poll.options[1].voterIds.length, 1);
+
+    // Scheduled AI Prompts: create schedule, force due timestamp, runDueSchedules fires it!
+    const sched = host.hub.createScheduleAsUser(room.id, host.fed.getLocalUser().id, 'general', 'Daily standup summary', 5, 60);
+    sched.nextRunAt = new Date(Date.now() - 1000).toISOString();
+    const firedCount = await host.hub.runDueSchedules();
+    assert.equal(firedCount, 1);
+    assert.ok(host.store.listMessages(room.id).some((m) => m.content.includes('Daily standup summary')));
+
+    // Promoted Admin FriendOne CAN delete the Group Chat!
+    await f1.fed.deleteRoomAsAdmin(j1.key);
+    assert.equal(host.store.getHostedRoom(room.id), null);
+  } finally {
+    await f2.fed.shutdown();
+    await f1.fed.shutdown();
+    await host.fed.shutdown();
     fs.rmSync(hostDir, { recursive: true, force: true });
     fs.rmSync(f1Dir, { recursive: true, force: true });
     fs.rmSync(f2Dir, { recursive: true, force: true });

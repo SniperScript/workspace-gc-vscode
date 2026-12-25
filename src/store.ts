@@ -8,11 +8,14 @@ import {
 import type {
   AiModelDescriptor,
   ChatMessage,
+  ChatPoll,
   JoinedRemoteRoomRecord,
+  NameChangeRequest,
   RoomApproval,
   RoomArtifact,
   RoomChannel,
   RoomSummary,
+  ScheduledPrompt,
   TokenUsageRecord,
   TokenUsageSummary,
   UserIdentity,
@@ -26,6 +29,8 @@ export interface HostedRoomInternal {
   secretVersion: number;
   revokedUserIds: string[];
   hostUserId: string;
+  adminUserIds: string[];
+  nameLockedUserIds: string[];
   members: string[];
   aiModels: AiModelDescriptor[];
   channels: RoomChannel[];
@@ -47,6 +52,8 @@ interface PersistedState {
   soloMessages: Record<string, ChatMessage[]>;
   approvals: Record<string, RoomApproval[]>;
   artifacts: Record<string, RoomArtifact[]>;
+  nameRequests: Record<string, NameChangeRequest[]>;
+  schedules: Record<string, ScheduledPrompt[]>;
   tokenUsage: TokenUsageRecord[];
 }
 
@@ -80,6 +87,8 @@ export class WorkspaceGcStore {
       soloMessages: {},
       approvals: {},
       artifacts: {},
+      nameRequests: {},
+      schedules: {},
       tokenUsage: [],
     };
   }
@@ -98,10 +107,20 @@ export class WorkspaceGcStore {
         ...parsed,
         masterSecret: parsed.masterSecret || base.masterSecret,
         soloMessages: parsed.soloMessages || {},
+        nameRequests: parsed.nameRequests || {},
+        schedules: parsed.schedules || {},
         tokenUsage: Array.isArray(parsed.tokenUsage) ? parsed.tokenUsage : [],
       };
-      // Backfill channels & channelId on migrated rooms/messages
+      // Backfill channels, adminUserIds, nameLockedUserIds & channelId on migrated rooms/messages
       for (const room of Object.values(merged.hostedRooms)) {
+        if (!Array.isArray(room.adminUserIds) || room.adminUserIds.length === 0) {
+          room.adminUserIds = [room.hostUserId];
+        } else if (!room.adminUserIds.includes(room.hostUserId)) {
+          room.adminUserIds.unshift(room.hostUserId);
+        }
+        if (!Array.isArray(room.nameLockedUserIds)) {
+          room.nameLockedUserIds = [];
+        }
         if (!Array.isArray(room.channels) || room.channels.length === 0) {
           room.channels = [
             {
@@ -228,6 +247,8 @@ export class WorkspaceGcStore {
       secretVersion: 1,
       revokedUserIds: [],
       hostUserId: input.hostUserId,
+      adminUserIds: [input.hostUserId],
+      nameLockedUserIds: [],
       members: [input.hostUserId],
       aiModels: [],
       channels: [
@@ -250,6 +271,8 @@ export class WorkspaceGcStore {
     this.data.messages[id] = [];
     this.data.approvals[id] = [];
     this.data.artifacts[id] = [];
+    this.data.nameRequests[id] = [];
+    this.data.schedules[id] = [];
     this.save();
     return room;
   }
@@ -268,6 +291,8 @@ export class WorkspaceGcStore {
     delete this.data.messages[roomId];
     delete this.data.approvals[roomId];
     delete this.data.artifacts[roomId];
+    delete this.data.nameRequests[roomId];
+    delete this.data.schedules[roomId];
     this.save();
     return true;
   }
@@ -325,11 +350,186 @@ export class WorkspaceGcStore {
     const room = this.data.hostedRooms[roomId];
     if (!room || targetUserId === room.hostUserId) return null;
     room.members = room.members.filter((id) => id !== targetUserId);
+    room.adminUserIds = room.adminUserIds.filter((id) => id !== targetUserId);
     if (!room.revokedUserIds.includes(targetUserId)) {
       room.revokedUserIds.push(targetUserId);
     }
     this.save();
     return room;
+  }
+
+  isRoomAdmin(roomId: string, userId: string): boolean {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !userId) return false;
+    return room.hostUserId === userId || room.adminUserIds.includes(userId);
+  }
+
+  setRoomAdmin(roomId: string, targetUserId: string, makeAdmin: boolean): HostedRoomInternal | null {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !room.members.includes(targetUserId)) return null;
+    if (!makeAdmin && targetUserId === room.hostUserId) {
+      throw new Error('The Group Chat owner cannot be dismissed from Admin.');
+    }
+    if (makeAdmin) {
+      if (!room.adminUserIds.includes(targetUserId)) room.adminUserIds.push(targetUserId);
+    } else {
+      room.adminUserIds = room.adminUserIds.filter((id) => id !== targetUserId);
+    }
+    this.save();
+    return room;
+  }
+
+  lockMemberName(roomId: string, userId: string): void {
+    const room = this.data.hostedRooms[roomId];
+    if (!room) return;
+    if (!room.nameLockedUserIds.includes(userId)) {
+      room.nameLockedUserIds.push(userId);
+      this.save();
+    }
+  }
+
+  isMemberNameLocked(roomId: string, userId: string): boolean {
+    const room = this.data.hostedRooms[roomId];
+    if (!room) return false;
+    return room.nameLockedUserIds.includes(userId);
+  }
+
+  renameUser(userId: string, newName: string): UserIdentity | null {
+    const clean = String(newName || '').trim().slice(0, 60);
+    if (!clean) throw new Error('New display name cannot be empty.');
+    const user = this.data.users[userId];
+    if (!user) return null;
+    user.name = clean;
+    if (this.data.localProfile && this.data.localProfile.id === userId) {
+      this.data.localProfile.name = clean;
+    }
+    this.save();
+    return { ...user };
+  }
+
+  listNameChangeRequests(roomId: string): NameChangeRequest[] {
+    return this.data.nameRequests[roomId] || [];
+  }
+
+  createNameChangeRequest(roomId: string, userId: string, requestedName: string): NameChangeRequest {
+    const room = this.data.hostedRooms[roomId];
+    if (!room || !room.members.includes(userId)) throw new Error('Not a member of this Group Chat.');
+    const clean = String(requestedName || '').trim().slice(0, 60);
+    if (!clean) throw new Error('Requested name cannot be empty.');
+    const user = this.data.users[userId];
+    if (!this.data.nameRequests[roomId]) this.data.nameRequests[roomId] = [];
+    // Replace any existing pending request by this user
+    this.data.nameRequests[roomId] = this.data.nameRequests[roomId].filter(
+      (r) => !(r.userId === userId && r.status === 'pending'),
+    );
+    const req: NameChangeRequest = {
+      id: makeId('nreq'),
+      roomId,
+      userId,
+      currentName: user?.name || 'Member',
+      requestedName: clean,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      decidedAt: null,
+    };
+    this.data.nameRequests[roomId].unshift(req);
+    this.save();
+    return req;
+  }
+
+  decideNameChangeRequest(
+    roomId: string,
+    requestId: string,
+    decision: 'approved' | 'denied',
+    decidedByName: string,
+  ): NameChangeRequest | null {
+    const list = this.data.nameRequests[roomId] || [];
+    const req = list.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return null;
+    req.status = decision;
+    req.decidedByName = decidedByName;
+    req.decidedAt = new Date().toISOString();
+    if (decision === 'approved') {
+      this.renameUser(req.userId, req.requestedName);
+    } else {
+      this.save();
+    }
+    return req;
+  }
+
+  // --- Scheduled AI Prompts ---
+
+  listSchedules(roomId: string): ScheduledPrompt[] {
+    return this.data.schedules[roomId] || [];
+  }
+
+  createSchedule(
+    roomId: string,
+    input: {
+      channelId: string;
+      prompt: string;
+      modelMention?: string;
+      createdByUserId: string;
+      createdByName: string;
+      delayMinutes: number;
+      intervalMinutes: number;
+    },
+  ): ScheduledPrompt {
+    const cleanPrompt = String(input.prompt || '').trim().slice(0, 2000);
+    if (!cleanPrompt) throw new Error('Scheduled prompt cannot be empty.');
+    const safeDelay = Math.max(0.05, Number(input.delayMinutes) || 1);
+    const safeInterval = Math.max(0, Number(input.intervalMinutes) || 0);
+    const now = Date.now();
+    const sched: ScheduledPrompt = {
+      id: makeId('sched'),
+      roomId,
+      channelId: input.channelId || 'general',
+      prompt: cleanPrompt,
+      modelMention: input.modelMention ? String(input.modelMention).trim().slice(0, 48) : undefined,
+      createdByUserId: input.createdByUserId,
+      createdByName: input.createdByName,
+      nextRunAt: new Date(now + Math.round(safeDelay * 60_000)).toISOString(),
+      intervalMinutes: safeInterval,
+      lastRunAt: null,
+      runCount: 0,
+      enabled: true,
+      createdAt: new Date(now).toISOString(),
+    };
+    if (!this.data.schedules[roomId]) this.data.schedules[roomId] = [];
+    this.data.schedules[roomId].unshift(sched);
+    this.save();
+    return sched;
+  }
+
+  deleteSchedule(roomId: string, scheduleId: string): boolean {
+    const list = this.data.schedules[roomId] || [];
+    const next = list.filter((s) => s.id !== scheduleId);
+    if (next.length === list.length) return false;
+    this.data.schedules[roomId] = next;
+    this.save();
+    return true;
+  }
+
+  markScheduleRan(roomId: string, scheduleId: string): ScheduledPrompt | null {
+    const list = this.data.schedules[roomId] || [];
+    const sched = list.find((s) => s.id === scheduleId);
+    if (!sched) return null;
+    const now = Date.now();
+    sched.lastRunAt = new Date(now).toISOString();
+    sched.runCount += 1;
+    if (sched.intervalMinutes > 0) {
+      sched.nextRunAt = new Date(now + Math.round(sched.intervalMinutes * 60_000)).toISOString();
+    } else {
+      sched.enabled = false;
+    }
+    this.save();
+    return sched;
+  }
+
+  listAllScheduledRoomIds(): string[] {
+    return Object.keys(this.data.schedules).filter((rid) =>
+      (this.data.schedules[rid] || []).some((s) => s.enabled),
+    );
   }
 
   addAiModelToRoom(roomId: string, model: AiModelDescriptor): HostedRoomInternal | null {
@@ -422,6 +622,8 @@ export class WorkspaceGcStore {
       hostUrl,
       hostUserId: room.hostUserId,
       hostName: hostUser ? hostUser.name : 'Host',
+      adminUserIds: [...room.adminUserIds],
+      nameLockedUserIds: [...room.nameLockedUserIds],
       members: [...room.members],
       memberProfiles,
       onlineUserIds: onlineUserIds.filter((id) => room.members.includes(id)),
@@ -594,6 +796,7 @@ export class WorkspaceGcStore {
       tokenUsage?: ChatMessage['tokenUsage'];
       content: string;
       attachments?: ChatMessage['attachments'];
+      poll?: ChatPoll | null;
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
       replyToId?: string | null;
@@ -614,6 +817,7 @@ export class WorkspaceGcStore {
       tokenUsage: input.tokenUsage || null,
       content: String(input.content || '').slice(0, 32000),
       attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
+      poll: input.poll || null,
       thoughts: input.thoughts || '',
       toolEvents: input.toolEvents || [],
       replyToId: input.replyToId || null,
@@ -650,6 +854,30 @@ export class WorkspaceGcStore {
     const msg = list.find((m) => m.id === messageId);
     if (!msg) return null;
     msg.pinned = !msg.pinned;
+    this.save();
+    return msg;
+  }
+
+  votePoll(roomId: string, messageId: string, optionId: string, userId: string): ChatMessage | null {
+    const list = this.data.messages[roomId] || [];
+    const msg = list.find((m) => m.id === messageId);
+    if (!msg || !msg.poll || msg.poll.closed) return null;
+    const targetOpt = msg.poll.options.find((o) => o.id === optionId);
+    if (!targetOpt) return null;
+
+    const alreadyVoted = targetOpt.voterIds.includes(userId);
+    if (!msg.poll.allowMultiple) {
+      for (const opt of msg.poll.options) {
+        opt.voterIds = opt.voterIds.filter((uid) => uid !== userId);
+      }
+      if (!alreadyVoted) targetOpt.voterIds.push(userId);
+    } else {
+      if (alreadyVoted) {
+        targetOpt.voterIds = targetOpt.voterIds.filter((uid) => uid !== userId);
+      } else {
+        targetOpt.voterIds.push(userId);
+      }
+    }
     this.save();
     return msg;
   }
