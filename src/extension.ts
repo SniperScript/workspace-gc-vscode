@@ -723,6 +723,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     userText: string,
     surface: BoundWebviewSurface,
     triggerMessageId?: string,
+    preferredModelId?: string,
   ) => {
     const secrets = await readSecrets();
     const aiCfg = readAiConfig();
@@ -731,9 +732,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const isRemoteRoom = !roomKey.startsWith('local:');
     const hostSharedLocals = isRemoteRoom ? await federation.fetchHostSharedLocalModels(roomKey).catch(() => []) : [];
 
-    // PRIORITY #1 in Solo AI: Local GPU Coding AI (either my own local GPU OR Host's shared RTX GPU!), then Antigravity/Gemini!
+    // PRIORITY #1 in Solo AI: explicit dropdown pick -> @mention -> Local GPU Coding AI -> Antigravity/Gemini!
     let picked = matchMentionedLocalModel(myModels, userText);
     let useHostSharedLocal = false;
+
+    if (channelId === 'solo' && !picked && preferredModelId) {
+      picked = readyModels.find((m) => m.id === preferredModelId) || null;
+      if (!picked) {
+        const hl = hostSharedLocals.find((m) => m.id === preferredModelId);
+        if (hl) {
+          picked = hl;
+          useHostSharedLocal = true;
+        }
+      }
+    }
 
     if (channelId === 'solo' && !picked) {
       const matchedHostLocal = matchMentionedLocalModel(hostSharedLocals, userText);
@@ -1757,6 +1769,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         } else if (msg.type === 'sendMessage' && roomKey) {
           const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
           const attachments = Array.isArray(msg.attachments) ? (msg.attachments as ChatAttachment[]) : [];
+          const preferredModelId = typeof msg.preferredModelId === 'string' ? msg.preferredModelId : undefined;
           if (chId === 'solo') {
             const me = federation.getLocalUser();
             store.addSoloMessage(roomKey, {
@@ -1767,7 +1780,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               attachments,
             });
             await broadcastAllSurfaces(false);
-            runLocalUserAi(roomKey, 'solo', String(msg.content || ''), surface).catch(() => {});
+            runLocalUserAi(roomKey, 'solo', String(msg.content || ''), surface, undefined, preferredModelId).catch(() => {});
           } else {
             const sentMsg = await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId, attachments);
             await broadcastAllSurfaces(false);

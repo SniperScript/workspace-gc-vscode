@@ -1258,9 +1258,211 @@ export function buildChatWebviewHtml(): string {
       font-style: italic;
       margin-left: 4px;
     }
+
+    /* Codicon-style inline SVG alignment */
+    .ico {
+      display: inline-block;
+      vertical-align: middle;
+      flex-shrink: 0;
+    }
+    .ico-spin {
+      animation: gcSpin 1s linear infinite;
+    }
+    @keyframes gcSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    /* Antigravity background snow layer */
+    .snow-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .topbar, .chan-bar, .search-bar, .drawer, .pins-bar, .stream {
+      position: relative;
+      z-index: 1;
+    }
+    .composer-wrap {
+      z-index: 25;
+    }
+
+    /* Collapsible Antigravity-style tool trace */
+    .tool-trace {
+      margin-top: 7px;
+      border-top: 1px solid color-mix(in srgb, var(--gc-border) 65%, transparent);
+      padding-top: 5px;
+    }
+    .tool-trace summary {
+      cursor: pointer;
+      font-size: 0.78em;
+      color: var(--gc-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      user-select: none;
+      list-style: none;
+    }
+    .tool-trace summary::-webkit-details-marker { display: none; }
+    .tool-trace summary:hover { color: var(--gc-fg); }
+
+    /* Antigravity Model Picker Pill & Floating Model/Usage Popover */
+    .model-picker-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: color-mix(in srgb, var(--gc-hover) 55%, transparent);
+      border: 1px solid var(--gc-border);
+      border-radius: var(--gc-radius-pill);
+      padding: 3px 9px;
+      font-size: 0.79em;
+      font-weight: 500;
+      color: var(--gc-fg);
+      cursor: pointer;
+      white-space: nowrap;
+      max-width: 210px;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .model-picker-btn:hover, .model-picker-btn.active {
+      background: var(--gc-hover);
+      border-color: var(--gc-link);
+    }
+    .model-picker-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .agy-popover-wrap {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: calc(100% - 2px);
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      z-index: 60;
+      pointer-events: none;
+    }
+    .agy-model-pop, .agy-usage-pop {
+      pointer-events: auto;
+      background: color-mix(in srgb, var(--gc-surface) 94%, var(--gc-card));
+      border: 1px solid var(--gc-border);
+      border-radius: 14px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.44);
+      padding: 8px;
+      backdrop-filter: blur(14px);
+      animation: slideDown 0.12s ease;
+    }
+    .agy-model-pop {
+      width: min(310px, 100%);
+      max-height: 360px;
+      display: flex;
+      flex-direction: column;
+    }
+    .agy-usage-pop {
+      width: min(260px, 100%);
+      padding: 10px 12px;
+      max-height: 340px;
+      overflow-y: auto;
+    }
+    @media (max-width: 580px) {
+      .agy-popover-wrap {
+        flex-direction: column-reverse;
+        align-items: stretch;
+      }
+      .agy-model-pop, .agy-usage-pop { width: 100%; }
+    }
+    .agy-pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 6px 6px 6px;
+      font-size: 0.8em;
+      font-weight: 600;
+      color: var(--gc-muted);
+    }
+    .agy-pop-list {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .agy-pop-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      padding: 7px 8px;
+      text-align: left;
+      font-size: 0.86em;
+      color: var(--gc-fg);
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .agy-pop-row:hover { background: var(--gc-hover); }
+    .agy-pop-row.selected {
+      background: color-mix(in srgb, var(--gc-hover) 80%, transparent);
+    }
+    .agy-pop-row-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      flex: 1;
+    }
+    .agy-pop-title {
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .agy-pop-tier {
+      color: var(--gc-muted);
+      font-size: 0.9em;
+      font-weight: 400;
+      white-space: nowrap;
+    }
+    .agy-pop-badge {
+      font-size: 0.68em;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 99px;
+      border: 1px solid var(--gc-border);
+      color: var(--gc-muted);
+      white-space: nowrap;
+    }
+    .agy-pop-row-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--gc-muted);
+      font-size: 0.78em;
+      flex-shrink: 0;
+    }
+    .agy-pop-sep {
+      height: 1px;
+      background: var(--gc-border);
+      margin: 6px 2px;
+    }
+    .agy-pop-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 6px 2px 6px;
+      font-size: 0.78em;
+    }
   </style>
 </head>
 <body>
+  <canvas id="gc-snow" class="snow-canvas" aria-hidden="true"></canvas>
   <div id="root" class="app"></div>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
@@ -1312,6 +1514,153 @@ export function buildChatWebviewHtml(): string {
     let seenMsgIds = new Set();
     let initializedSeenRoom = '';
     let showJumpBtn = false;
+    const savedUiState = (typeof vscode.getState === 'function' && vscode.getState()) || {};
+    let snowEnabled = savedUiState.snowEnabled !== undefined ? Boolean(savedUiState.snowEnabled) : true;
+    let modelPopOpen = false;
+    let usageFlyoutOpen = false;
+    let selectedModelIdByRoom = savedUiState.selectedModelIdByRoom && typeof savedUiState.selectedModelIdByRoom === 'object'
+      ? { ...savedUiState.selectedModelIdByRoom }
+      : {};
+
+    function persistUiState() {
+      if (typeof vscode.setState === 'function') {
+        vscode.setState({ snowEnabled, selectedModelIdByRoom });
+      }
+    }
+
+    // Crisp VS Code Codicon-style inline SVG icons (zero Unicode emojis!)
+    const ICONS = {
+      sparkle: '<path fill="currentColor" d="M8 1.5l1.35 4.15L13.5 7l-4.15 1.35L8 12.5 6.65 8.35 2.5 7l4.15-1.35L8 1.5z"/>',
+      claude: '<path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M8 1.5v13M2.37 4.75l11.26 6.5M13.63 4.75l-11.26 6.5"/>',
+      zap: '<path fill="currentColor" d="M9.1 1.2L3 9h4.3l-.4 5.8L13 7H8.7l.4-5.8z"/>',
+      folder: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.8 3.8h4.1l1.2 1.4h7.1v7.6a1 1 0 0 1-1 1H2.8a1 1 0 0 1-1-1V3.8z"/>',
+      folderAdd: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.8 3.8h4.1l1.2 1.4h7.1v7.6a1 1 0 0 1-1 1H2.8a1 1 0 0 1-1-1V3.8z"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 7.6v4M6 9.6h4"/>',
+      file: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M3.5 1.8h6l3 3v9.4h-9V1.8z"/><path fill="none" stroke="currentColor" stroke-width="1.2" d="M9.5 1.8v3h3"/>',
+      fileAdd: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M3.5 1.8h6l3 3v9.4h-9V1.8z"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 7.5v4M6 9.5h4"/>',
+      upload: '<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M8 10.8V2.5M4.8 5.5L8 2.3l3.2 3.2M2.5 12.2v1.3h11v-1.3"/>',
+      download: '<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M8 2.3v8.3M4.8 7.6L8 10.8l3.2-3.2M2.5 12.2v1.3h11v-1.3"/>',
+      refresh: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3M12.5 2v2.8H9.7"/>',
+      search: '<circle cx="7" cy="7" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M10.2 10.2l3.4 3.4"/>',
+      globe: '<circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" stroke-width="1.4"/><ellipse cx="8" cy="8" rx="2.6" ry="5.8" fill="none" stroke="currentColor" stroke-width="1.2"/><path stroke="currentColor" stroke-width="1.2" d="M2.4 8h11.2"/>',
+      lock: '<rect x="3.2" y="7" width="9.6" height="6.8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.4" d="M5.2 7V5a2.8 2.8 0 0 1 5.6 0v2"/>',
+      plus: '<path stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M8 2.8v10.4M2.8 8h10.4"/>',
+      close: '<path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4"/>',
+      check: '<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M2.8 8.3l3.4 3.4 7-7"/>',
+      chevronDown: '<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M4.2 6.2L8 10l3.8-3.8"/>',
+      chevronRight: '<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M6.2 4.2L10 8l-3.8 3.8"/>',
+      gauge: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" d="M2.8 11.4a5.8 5.8 0 1 1 10.4 0"/><path stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M8 9.2l2.9-3.1"/>',
+      shield: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M8 1.6l5.2 2v4.3c0 3.3-2.2 5.4-5.2 6.5-3-1.1-5.2-3.2-5.2-6.5V3.6L8 1.6z"/>',
+      trash: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2.8 4.2h10.4M6 4.2V2.6h4v1.6M4.4 4.2l.7 9.4h5.8l.7-9.4"/>',
+      edit: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2.5 13.5l2.7-.6 7.4-7.4a1.4 1.4 0 0 0-2-2l-7.4 7.4-.7 2.6z"/>',
+      pin: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M5.5 2.4h5l-.6 4.2 2 1.8v1.2H4.1V8.4l2-1.8-.6-4.2zM8 9.6v4.2"/>',
+      reply: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M6.4 4L2.4 7.8l4 3.8M2.8 7.8h6.4a4.2 4.2 0 0 1 4.2 4.2v1.2"/>',
+      copy: '<rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.4" d="M10.6 5.4V3.6a1.2 1.2 0 0 0-1.2-1.2H3.6a1.2 1.2 0 0 0-1.2 1.2v5.8a1.2 1.2 0 0 0 1.2 1.2h1.8"/>',
+      image: '<rect x="2" y="2.8" width="12" height="10.4" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5.6" cy="6.2" r="1.1" fill="currentColor"/><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" d="M2.5 11.4l3.3-3 2.5 2.2 2.2-1.8 3 2.6"/>',
+      code: '<path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="M5.5 4.4L2 8l3.5 3.6M10.5 4.4L14 8l-3.5 3.6"/>',
+      poll: '<path stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M3.8 12.8V8.2M8 12.8V3.4M12.2 12.8V6.2"/>',
+      clock: '<circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 4.6v3.6l2.4 1.6"/>',
+      stop: '<rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor"/>',
+      warning: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M8 2L1.8 13h12.4L8 2z"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 6v3.4M8 11.2h.01"/>',
+      git: '<circle cx="4.6" cy="3.6" r="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="4.6" cy="12.4" r="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="11.4" cy="5.6" r="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.4" d="M4.6 5.2v5.6M11.4 7.2c0 2.8-6.8 1.5-6.8 3.6"/>',
+      thumbsUp: '<path fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" d="M5.2 7.2l2.1-4.5c.7-.3 1.4.2 1.3 1l-.3 2.5h4.2c.9 0 1.5.8 1.3 1.7l-.8 3.8c-.2.7-.8 1.2-1.5 1.2H5.2V7.2zM2.2 7.2h3v5.7h-3z"/>',
+      flame: '<path fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" d="M8.4 1.8c.4 2.1-.6 3.3-1.4 4.1-.5-.8-.8-1.5-.8-2.3-1.8 1.2-3 3.3-3 5.4a4.8 4.8 0 0 0 9.6 0c0-2.6-1.8-5.4-4.4-7.2z"/>',
+      settings: '<circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>',
+      link: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M6.8 9.2l2.4-2.4M5.4 10.6L4.2 11.8a2.3 2.3 0 0 1-3.2-3.2l2.1-2.1a2.3 2.3 0 0 1 3.2 0M10.6 5.4l1.2-1.2a2.3 2.3 0 0 1 3.2 3.2l-2.1 2.1a2.3 2.3 0 0 1-3.2 0"/>',
+      external: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M9.6 2.4h4v4M13.6 2.4L7.2 8.8M11.8 8.8v4.2a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V5.2a1 1 0 0 1 1-1h4.2"/>',
+      snowflake: '<path stroke="currentColor" stroke-width="1.35" stroke-linecap="round" d="M8 1.8v12.4M2.6 4.9l10.8 6.2M13.4 4.9L2.6 11.1M6.4 3L8 4.2 9.6 3M6.4 13L8 11.8 9.6 13"/>',
+      computer: '<rect x="1.8" y="2.8" width="12.4" height="8.2" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M5.2 13.4h5.6M8 11v2.4"/>',
+      users: '<circle cx="6" cy="5.4" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M2 13.2a4 4 0 0 1 8 0"/><path fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" d="M10.4 3.6a2 2 0 0 1 0 3.8M11.6 9.8a3.2 3.2 0 0 1 2.4 3.2"/>',
+      chat: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M2.2 3.2h11.6a1 1 0 0 1 1 1v6.8a1 1 0 0 1-1 1H6.2L2.8 14.4V12H2.2a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1z"/>',
+      play: '<path fill="currentColor" d="M4.2 2.8l8.6 5.2-8.6 5.2V2.8z"/>',
+      arrowDown: '<path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M8 2.8v10M4 9l4 4 4-4"/>',
+      logout: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M6 2.6H3a1 1 0 0 0-1 1v8.8a1 1 0 0 0 1 1h3M10.2 5l3.2 3-3.2 3M6.2 8h7"/>',
+      home: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2 7.6L8 2.4l6 5.2M3.6 6.4v6.8h8.8V6.4"/>',
+      rocket: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M9.6 2.2c2.2 0 3.9 1.6 4.1 3.8-.5 2.4-2.2 4.6-4.7 6L6 9c1.4-2.5 3.6-4.2 6-4.7zM6 9L3.6 12.4M6.8 12.2l1.4-1.4M3.6 8.2l1.4-1.4"/>',
+      dot: '<circle cx="8" cy="8" r="3.2" fill="currentColor"/>',
+    };
+
+    function ico(name, size, extraStyle) {
+      const s = size || 14;
+      const body = ICONS[name] || ICONS.sparkle;
+      return '<svg class="ico" width="' + s + '" height="' + s + '" viewBox="0 0 16 16" aria-hidden="true"' + (extraStyle ? ' style="' + extraStyle + '"' : '') + '>' + body + '</svg>';
+    }
+
+    function modelIcon(m, size) {
+      const s = size || 14;
+      const txt = ((m && m.label) || '') + ' ' + ((m && m.model) || '') + ' ' + ((m && m.mention) || '');
+      if (m && (m.provider === 'local-openai' || m.provider === 'ollama')) {
+        return ico('zap', s, 'color:var(--gc-added)');
+      }
+      if (/claude/i.test(txt)) {
+        return ico('claude', s, 'color:#d97757');
+      }
+      if (/neon/i.test(txt)) return ico('sparkle', s, 'color:#60a5fa');
+      if (/carbon/i.test(txt)) return ico('sparkle', s, 'color:#a78bfa');
+      if (/helium/i.test(txt)) return ico('sparkle', s, 'color:#2dd4bf');
+      if (/hydrogen/i.test(txt)) return ico('sparkle', s, 'color:#fbbf24');
+      if (/orchestrator/i.test(txt)) return ico('sparkle', s, 'color:#38bdf8');
+      return ico('sparkle', s, 'color:var(--gc-link)');
+    }
+
+    function splitModelDisplay(m) {
+      const raw = String((m && m.label) || 'Model').replace(/\\s*\\(AGY\\)\\s*/i, '').trim();
+      const tierMatch = raw.match(/^(.*?)\\s*\\((High|Medium|Low|XHigh)\\)$/i);
+      if (tierMatch) return { name: tierMatch[1].trim(), tier: tierMatch[2] };
+      if (/^Local GPU\\s*·\\s*/i.test(raw)) return { name: 'Local GPU', tier: raw.replace(/^Local GPU\\s*·\\s*/i, '') };
+      return { name: raw, tier: '' };
+    }
+
+    function isNewModelBadge(m) {
+      const txt = ((m && m.label) || '') + ' ' + ((m && m.model) || '');
+      return /neon|helium|orchestrator/i.test(txt) && m.provider === 'agy-cli';
+    }
+
+    function getReadyModelsForDropdown() {
+      const room = state.bundle && state.bundle.room;
+      const seen = new Set();
+      const combined = [];
+      const push = (m) => {
+        if (!m || m.ready === false) return;
+        const key = (m.mention || m.id || '').toLowerCase();
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        combined.push(m);
+      };
+      // Prioritize user's live ready models first, then room-added models
+      (state.models || []).forEach(push);
+      ((room && room.aiModels) || []).forEach(push);
+      return combined;
+    }
+
+    function getSelectedModelObj() {
+      const ready = getReadyModelsForDropdown();
+      if (!ready.length) return null;
+      const wantedId = selectedModelIdByRoom[state.activeRoomKey] || '';
+      return ready.find((m) => m.id === wantedId) || ready[0];
+    }
+
+    function getModelUsageHint(m) {
+      if (!m) return { text: '', pct: null, warn: false };
+      if (m.provider === 'local-openai' || m.provider === 'ollama') {
+        return { text: '∞', pct: 100, warn: false };
+      }
+      const agy = state.agyStatus || {};
+      const groups = agy.groups || [];
+      if (m.provider === 'agy-cli' && groups.length > 0) {
+        const isClaude = /claude|gpt/i.test((m.label || '') + ' ' + (m.model || ''));
+        const grp = groups.find((g) => isClaude ? /claude|gpt/i.test(g.name) : /gemini/i.test(g.name)) || groups[0];
+        const activeBuckets = (grp && grp.buckets ? grp.buckets : []).filter((b) => !b.disabled && b.remainingPercent !== null);
+        if (activeBuckets.length > 0) {
+          const lowest = activeBuckets.reduce((a, b) => (a.remainingPercent <= b.remainingPercent ? a : b));
+          return {
+            text: lowest.remainingPercent + '%',
+            pct: lowest.remainingPercent,
+            warn: lowest.remainingPercent <= 15,
+          };
+        }
+      }
+      return { text: '', pct: null, warn: false };
+    }
 
     function showToast(text) {
       toastMsg = text;
@@ -1431,11 +1780,11 @@ export function buildChatWebviewHtml(): string {
         let h = esc(seg);
         // Markdown file:/// links -> clickable VS Code open chip
         h = h.replace(/\\[([^\\]]+)\\]\\((file:\\/\\/\\/[^\\s)]+)\\)/g, (_m, lbl, uri) => {
-          return '<button class="file-link-chip" data-open-uri="' + uri + '" data-tip="Open file in VS Code">📄 ' + lbl + '</button>';
+          return '<button class="file-link-chip" data-open-uri="' + uri + '" data-tip="Open file in VS Code">' + ico('file', 12) + ' ' + lbl + '</button>';
         });
         // Markdown https:// / http:// links -> safe external link
         h = h.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, (_m, lbl, url) => {
-          return '<a class="ext-link" href="#" data-open-ext="' + url + '" data-tip="Open in browser: ' + url + '">' + lbl + ' ↗</a>';
+          return '<a class="ext-link" href="#" data-open-ext="' + url + '" data-tip="Open in browser: ' + url + '">' + lbl + ' ' + ico('external', 11) + '</a>';
         });
         h = h.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
         h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
@@ -1620,7 +1969,7 @@ export function buildChatWebviewHtml(): string {
 
       if (drawer === 'create') {
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>✨ New Group Chat</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('plus', 15) + ' New Group Chat</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Creates an isolated coding Group Chat with its own dedicated project folder (auto-provisioned in <code>~/WorkspaceXC-Projects</code> if none is open — <strong>zero VS Code reload</strong>), auto-attached Local GPU AI, channels, polls &amp; offline sync.</div>'
           + '<input id="newRoomName" class="field" placeholder="e.g. proximity-mesh, hackathon-squad" />'
           + '<label class="row muted"><input id="bindCurrentChk" type="checkbox" checked /> Bind current VS Code folder (otherwise auto-create a dedicated folder with zero reload)</label>'
@@ -1644,15 +1993,15 @@ export function buildChatWebviewHtml(): string {
         const hostFolderLabel = (room.folderPath || '').split(/[\\/]/).filter(Boolean).pop() || 'project';
         return '<div class="' + dCls + '">'
           + '<div class="drawer-head">'
-          + '<span>📁 ' + (activePeer ? esc(activePeer.userName) + '&#39;s Shared Folder' : 'Project Files &amp; Offline Sync') + ' (' + allFiles.length + ')</span>'
+          + '<span>' + ico('folder', 15) + ' ' + (activePeer ? esc(activePeer.userName) + '&#39;s Shared Folder' : 'Project Files &amp; Offline Sync') + ' (' + allFiles.length + ')</span>'
           + '<div style="display:flex;gap:4px;align-items:center;">'
-          + (!activePeer && ss ? '<span class="sync-pill">' + (ss.state === 'syncing' ? '↻ Syncing' : ss.state === 'error' ? '⚠ Error' : '✓ Synced') + '</span>' : '')
+          + (!activePeer && ss ? '<span class="sync-pill">' + (ss.state === 'syncing' ? ico('refresh', 12) + ' Syncing' : ss.state === 'error' ? ico('warning', 12) + ' Error' : ico('check', 12) + ' Synced') + '</span>' : '')
           + (activePeer ? '<span class="sync-pill">' + (activePeer.writable ? 'R/W' : 'RO') + '</span>' : '')
-          + '<button class="tbtn" data-close-drawer>✕</button></div></div>'
+          + '<button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div></div>'
           + '<div class="device-bar">'
-          + '<button class="device-pill ' + (!activePeer ? 'active' : '') + '" data-file-peer="" data-tip="Browse &amp; sync Host&#39;s shared project folder">🖥 Host · ' + esc(hostFolderLabel) + '</button>'
+          + '<button class="device-pill ' + (!activePeer ? 'active' : '') + '" data-file-peer="" data-tip="Browse &amp; sync Host&#39;s shared project folder">' + ico('computer', 13) + ' Host · ' + esc(hostFolderLabel) + '</button>'
           + peerShares.map((p) =>
-              '<button class="device-pill ' + (selectedFilePeerId === p.userId ? 'active' : '') + '" data-file-peer="' + esc(p.userId) + '" data-tip="Browse ' + esc(p.userName) + '&#39;s shared PC folder (' + (p.writable ? 'Read/Write' : 'Read-Only') + ')">💻 ' + esc(p.userName) + ' · ' + esc(p.folderName || 'folder') + ' (' + (p.writable ? 'R/W' : 'RO') + ')</button>'
+              '<button class="device-pill ' + (selectedFilePeerId === p.userId ? 'active' : '') + '" data-file-peer="' + esc(p.userId) + '" data-tip="Browse ' + esc(p.userName) + '&#39;s shared PC folder (' + (p.writable ? 'Read/Write' : 'Read-Only') + ')">' + ico('computer', 13) + ' ' + esc(p.userName) + ' · ' + esc(p.folderName || 'folder') + ' (' + (p.writable ? 'R/W' : 'RO') + ')</button>'
             ).join('')
           + '</div>'
           + '<div class="drawer-desc">'
@@ -1673,7 +2022,7 @@ export function buildChatWebviewHtml(): string {
           + (!isHosted
             ? '<div class="card-row">'
               + '<div style="min-width:0;">'
-              + '<div style="font-weight:600;">💻 Share My PC Folder</div>'
+              + '<div style="font-weight:600;display:flex;align-items:center;gap:5px;">' + ico('computer', 14) + ' Share My PC Folder</div>'
               + '<div class="muted">' + (myShare ? 'Sharing <strong>' + esc(myShare.folderName || 'folder') + '</strong> (' + (myShare.writable ? 'Team R/W' : 'Read-Only') + ')' : 'Let teammates browse &amp; edit a folder on your PC.') + '</div>'
               + '</div>'
               + '<div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">'
@@ -1682,14 +2031,14 @@ export function buildChatWebviewHtml(): string {
               + '</div></div>'
             : '')
           + '<div class="row">'
-          + (!activePeer ? '<button class="btn-primary" id="doCreateFile" data-tip="Create a new file inside the shared project">+ New File</button>' : '')
-          + (!activePeer ? '<button class="btn-sec" id="doCreateFolder" data-tip="Create a new folder inside the shared project">+ Folder</button>' : '')
-          + '<button class="btn-sec" id="doUploadFiles" data-tip="Upload local file(s) into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">+ Upload Files</button>'
-          + '<button class="btn-sec" id="doUploadFolder" data-tip="Upload an entire local folder into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">+ Upload Folder</button>'
-          + (!activePeer ? '<button class="btn-sec" id="doSyncPull" data-tip="Pull latest changes from Host">⬇ Pull Now</button>' : '')
-          + (!activePeer ? '<button class="btn-sec" id="doSyncPush" data-tip="Push your local edits to Host">⬆ Push Now</button>' : '')
-          + (!activePeer && mf && mf.hasGitRemote ? '<button class="btn-sec" id="doGitSync" data-tip="Git pull &amp; push remote repo">🔀 Git Pull/Push</button>' : '')
-          + '<button class="btn-sec" id="doRefreshFiles" data-tip="Refresh file listing">↻</button>'
+          + (!activePeer ? '<button class="btn-primary" id="doCreateFile" data-tip="Create a new file inside the shared project">' + ico('fileAdd', 13) + ' New File</button>' : '')
+          + (!activePeer ? '<button class="btn-sec" id="doCreateFolder" data-tip="Create a new folder inside the shared project">' + ico('folderAdd', 13) + ' Folder</button>' : '')
+          + '<button class="btn-sec" id="doUploadFiles" data-tip="Upload local file(s) into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">' + ico('upload', 13) + ' Upload Files</button>'
+          + '<button class="btn-sec" id="doUploadFolder" data-tip="Upload an entire local folder into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">' + ico('folder', 13) + ' Upload Folder</button>'
+          + (!activePeer ? '<button class="btn-sec" id="doSyncPull" data-tip="Pull latest changes from Host">' + ico('download', 13) + ' Pull</button>' : '')
+          + (!activePeer ? '<button class="btn-sec" id="doSyncPush" data-tip="Push your local edits to Host">' + ico('upload', 13) + ' Push</button>' : '')
+          + (!activePeer && mf && mf.hasGitRemote ? '<button class="btn-sec" id="doGitSync" data-tip="Git pull &amp; push remote repo">' + ico('git', 13) + ' Git Sync</button>' : '')
+          + '<button class="btn-sec" id="doRefreshFiles" data-tip="Refresh file listing">' + ico('refresh', 13) + '</button>'
           + '</div>'
           + '<div class="row"><input id="fileFilterInput" class="field" value="' + esc(fileFilterText) + '" placeholder="Filter files (e.g. src/, .ts, .py)..." /></div>'
           + '<div class="file-list">'
@@ -1697,14 +2046,14 @@ export function buildChatWebviewHtml(): string {
             ? filtered.slice(0, 120).map((f) =>
                 activePeer
                   ? '<div class="file-row" data-open-peer-file="' + esc(f.path) + '" data-peer-id="' + esc(activePeer.userId) + '" data-peer-name="' + esc(activePeer.userName) + '" data-tip="Open ' + esc(activePeer.userName) + '/' + esc(f.path) + ' in VS Code (Ctrl+S writes back to their PC)">'
-                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">📄 ' + esc(f.path) + '</span>'
+                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;display:inline-flex;align-items:center;gap:6px;">' + ico('file', 13) + ' ' + esc(f.path) + '</span>'
                     + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
-                    + (activePeer.writable ? '<button class="file-del-btn" data-del-file="' + esc(f.path) + '" data-del-peer="' + esc(activePeer.userId) + '" data-tip="Delete from ' + esc(activePeer.userName) + '&#39;s PC">🗑</button>' : '')
+                    + (activePeer.writable ? '<button class="file-del-btn" data-del-file="' + esc(f.path) + '" data-del-peer="' + esc(activePeer.userId) + '" data-tip="Delete from ' + esc(activePeer.userName) + '&#39;s PC">' + ico('trash', 13) + '</button>' : '')
                     + '</div>'
                   : '<div class="file-row" data-open-file="' + esc(f.path) + '" data-tip="Open in VS Code Editor (auto-syncs on save)">'
-                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">📄 ' + esc(f.path) + '</span>'
+                    + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;display:inline-flex;align-items:center;gap:6px;">' + ico('file', 13) + ' ' + esc(f.path) + '</span>'
                     + '<span class="muted" style="flex-shrink:0;">' + fmtSize(f.size) + '</span>'
-                    + '<button class="file-del-btn" data-del-file="' + esc(f.path) + '" data-del-peer="" data-tip="Delete file from shared project">🗑</button>'
+                    + '<button class="file-del-btn" data-del-file="' + esc(f.path) + '" data-del-peer="" data-tip="Delete file from shared project">' + ico('trash', 13) + '</button>'
                     + '</div>'
               ).join('')
             : '<div class="muted" style="padding:12px 4px;text-align:center;">'
@@ -1718,7 +2067,7 @@ export function buildChatWebviewHtml(): string {
 
       if (drawer === 'join') {
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>🔗 Join Friend&#39;s Group Chat</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('link', 15) + ' Join Friend&#39;s Group Chat</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Paste the encrypted <code>wsvs1:...</code> invite token from your friend and choose your display name. <strong>Note:</strong> Your display name is locked after joining — only a Group Admin can change it later.</div>'
           + '<input id="joinTokenInput" class="field mono" placeholder="Paste wsvs1:... invite token" />'
           + '<div class="row"><input id="joinNameInput" class="field" value="' + esc(state.localUser.name) + '" placeholder="Your Display Name (locked after joining)" /></div>'
@@ -1729,7 +2078,7 @@ export function buildChatWebviewHtml(): string {
       if (drawer === 'channel' && room) {
         const members = room.memberProfiles || [];
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span># New Community Sub-Group</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span># New Community Sub-Group</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Works just like <strong>WhatsApp Communities</strong>: create a focused sub-group inside <strong>#' + esc(room.name) + '</strong> with selected members. Admins or the creator can edit members or remove it anytime.</div>'
           + '<input id="newChanName" class="field" placeholder="Sub-group name (e.g. backend-team, ui-fixes)" />'
           + '<div class="row"><input id="newChanDesc" class="field" placeholder="Optional description (e.g. API &amp; database tasks)" /></div>'
@@ -1752,7 +2101,7 @@ export function buildChatWebviewHtml(): string {
         const canManage = amAdmin || targetCh.createdByUserId === state.myUserId;
         const members = room.memberProfiles || [];
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>⚙ Manage Sub-Group · #' + esc(targetCh.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('settings', 15) + ' Manage Sub-Group · #' + esc(targetCh.name) + '</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">WhatsApp Community sub-group settings — rename, add/remove members, exit sub-group, or permanently remove this sub-group.</div>'
           + (canManage
             ? '<input id="editChanName" class="field" value="' + esc(targetCh.name) + '" placeholder="Sub-group name" />'
@@ -1765,7 +2114,7 @@ export function buildChatWebviewHtml(): string {
               ).join('')
               + '<div class="row-between" style="margin-top:12px;">'
               + '<button class="btn-primary" id="doSaveChannel">Save Sub-Group</button>'
-              + '<button class="btn-danger" data-delete-chan="' + esc(targetCh.id) + '" data-delete-chan-name="' + esc(targetCh.name) + '">🗑 Remove Sub-Group</button>'
+              + '<button class="btn-danger" data-delete-chan="' + esc(targetCh.id) + '" data-delete-chan-name="' + esc(targetCh.name) + '">' + ico('trash', 13) + ' Remove Sub-Group</button>'
               + '</div>'
             : '<div class="muted">Members (' + (targetCh.memberIds || []).length + '): '
               + members.filter((m) => (targetCh.memberIds || []).includes(m.id)).map((m) => esc(m.name)).join(', ')
@@ -1779,7 +2128,7 @@ export function buildChatWebviewHtml(): string {
         const admins = room.adminUserIds || [room.hostUserId];
         const pendingNameReqs = ((state.bundle && state.bundle.nameRequests) || []).filter((r) => r.status === 'pending');
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>💬 Group Info · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('chat', 15) + ' Group Info · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Manage workspace overview, WhatsApp-style admin roles, locked display names, connected AI models, and room deletion.</div>'
           + '<div class="stat-grid">'
           + '<div class="stat-card"><div class="stat-val">' + members.length + '</div><div class="stat-lbl">Total People</div></div>'
@@ -1793,7 +2142,7 @@ export function buildChatWebviewHtml(): string {
           + '</div>'
           + (amAdmin
             ? '<div class="card-row">'
-              + '<div><div style="font-weight:600;">⚡ Local GPU AI Full Permissions</div><div class="muted">Allow Host&#39;s Local Coding AI to read, write, create, delete &amp; run commands inside this project folder automatically.</div></div>'
+              + '<div><div style="font-weight:600;display:flex;align-items:center;gap:5px;">' + ico('zap', 13, 'color:var(--gc-added)') + ' Local GPU AI Full Permissions</div><div class="muted">Allow Host&#39;s Local Coding AI to read, write, create, delete &amp; run commands inside this project folder automatically.</div></div>'
               + '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="chkLocalFullPerms" ' + (room.autoApproveLocalAi !== false ? 'checked' : '') + ' /> <strong>Full</strong></label>'
               + '</div>'
             : '')
@@ -1871,7 +2220,7 @@ export function buildChatWebviewHtml(): string {
             : '')
           + '<div class="row-between" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--gc-border);">'
           + (amAdmin
-            ? '<span class="muted">Only Group Admins can delete this Group Chat for everyone.</span><button class="btn-danger" id="doDeleteRoom">🗑 Delete Group Chat</button>'
+            ? '<span class="muted">Only Group Admins can delete this Group Chat for everyone.</span><button class="btn-danger" id="doDeleteRoom">' + ico('trash', 13) + ' Delete Group Chat</button>'
             : '<span class="muted">Only Group Admins can delete this Group Chat.</span><button class="btn-sec" id="doLeaveRoom">Leave Group Chat</button>')
           + '</div>'
           + '</div>';
@@ -1881,15 +2230,15 @@ export function buildChatWebviewHtml(): string {
         const t = state.tunnel;
         const live = t.status === 'running';
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>🌐 Invite Friends · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('globe', 15) + ' Invite Friends · #' + esc(room.name) + '</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Share an encrypted 256-bit <code>wsvs1:...</code> invite token. For friends on different Wi-Fi / networks, turn on <strong>Go Live</strong> first so your room gets a verified public tunnel.</div>'
           + '<div class="row">'
-          + '<button class="btn-primary" id="doCopyInvite">📋 Copy Secure Invite Token</button>'
-          + (isHosted ? '<button class="btn-sec" id="doToggleTunnel">' + (live ? '⏹ Stop Public Tunnel' : '🚀 Go Live (Public Internet)') + '</button>' : '')
-          + (isHosted ? '<button class="btn-sec" id="doRotateInvite">🛡 Rotate / Revoke Old Links</button>' : '')
+          + '<button class="btn-primary" id="doCopyInvite">' + ico('copy', 13) + ' Copy Secure Invite Token</button>'
+          + (isHosted ? '<button class="btn-sec" id="doToggleTunnel">' + (live ? ico('stop', 12) + ' Stop Public Tunnel' : ico('globe', 13) + ' Go Live (Public Internet)') + '</button>' : '')
+          + (isHosted ? '<button class="btn-sec" id="doRotateInvite">' + ico('shield', 13) + ' Rotate / Revoke Old Links</button>' : '')
           + '</div>'
           + '<div class="row-between">'
-          + '<span class="muted">' + (live ? '🟢 Public Tunnel Active (' + esc(t.provider) + '): ' + esc(t.publicUrl) : '🏠 Local LAN / Wi-Fi Mode (' + esc(room.hostUrl) + ')') + '</span>'
+          + '<span class="muted" style="display:inline-flex;align-items:center;gap:5px;">' + (live ? ico('dot', 10, 'color:var(--gc-added)') + ' Public Tunnel Active (' + esc(t.provider) + '): ' + esc(t.publicUrl) : ico('home', 13) + ' Local LAN / Wi-Fi Mode (' + esc(room.hostUrl) + ')') + '</span>'
           + '</div>'
           + (isHosted
             ? '<div class="row"><span class="muted">Tunnel Engine:</span>'
@@ -1912,8 +2261,8 @@ export function buildChatWebviewHtml(): string {
           + '<div class="drawer-head">'
           + '<span>Usage</span>'
           + '<div style="display:flex;gap:4px;align-items:center;">'
-          + '<button class="tbtn" id="doRefreshQuota" data-tip="Refresh live Antigravity quota">↻ Refresh</button>'
-          + '<button class="tbtn" data-close-drawer>✕</button>'
+          + '<button class="tbtn" id="doRefreshQuota" data-tip="Refresh live Antigravity quota">' + ico('refresh', 13) + ' Refresh</button>'
+          + '<button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button>'
           + '</div></div>'
           + '<div class="drawer-desc">Live cross-platform Antigravity account limits synced directly from your Google account across Antigravity App, Web, CLI &amp; VS Code.</div>'
           + (agy.installed && agy.authenticated
@@ -1964,18 +2313,18 @@ export function buildChatWebviewHtml(): string {
         const agy = state.agyStatus || {};
         const lAi = state.localAiStatus || {};
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>✦ AI Models (Local GPU Priority + Cloud)</span><button class="tbtn" data-close-drawer>✕</button></div>'
-          + '<div class="drawer-desc"><strong>Local GPU Coding AI</strong> runs first with full read/write/shell permissions and <strong>4 concurrent slots</strong> — shared with all teammates in Main GC AND their private <code>🔒 Solo AI</code> chats (zero cloud queue lag!). Mention <code>@local-coder</code>, <code>@neon</code>, <code>@carbon</code>, etc.</div>'
+          + '<div class="drawer-head"><span>' + ico('sparkle', 15, 'color:var(--gc-link)') + ' AI Models (Local GPU Priority + Cloud)</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
+          + '<div class="drawer-desc"><strong>Local GPU Coding AI</strong> runs first with full read/write/shell permissions and <strong>4 concurrent slots</strong> — shared with all teammates in Main GC AND their private <code>Solo AI</code> chats. Mention <code>@local-coder</code>, <code>@neon</code>, <code>@carbon</code>, etc.</div>'
           + '<div class="gpu-banner">'
           + '<div style="min-width:0;">'
-          + '<div style="font-weight:700;">' + (lAi.running ? '⚡ Local GPU Coding AI Active ✓' : '⚡ Local GPU Coding AI (RTX 4070)') + '</div>'
+          + '<div style="font-weight:700;display:flex;align-items:center;gap:6px;">' + ico('zap', 14, 'color:var(--gc-added)') + (lAi.running ? ' Local GPU Coding AI Active' : ' Local GPU Coding AI (RTX 4070)') + '</div>'
           + '<div class="muted">' + (lAi.running ? esc(lAi.modelName || 'Qwen2.5-Coder-7B') + ' · 4 concurrent slots · Shared with team' : 'Start local llama-server to replace slow free cloud models with instant GPU coding AI.') + '</div>'
           + '</div>'
-          + '<button class="' + (lAi.running ? 'btn-sec' : 'btn-primary') + '" id="doStartLocalAi">' + (lAi.running ? '↻ Check GPU' : '▶ Start Local GPU') + '</button>'
+          + '<button class="' + (lAi.running ? 'btn-sec' : 'btn-primary') + '" id="doStartLocalAi">' + (lAi.running ? ico('refresh', 13) + ' Check GPU' : ico('play', 12) + ' Start Local GPU') + '</button>'
           + '</div>'
           + '<div class="card-row">'
           + '<div>'
-          + '<div style="font-weight:700;">' + (agy.authenticated ? '✦ Google Antigravity Connected ✓' : '✦ Google Antigravity Sign-In') + '</div>'
+          + '<div style="font-weight:700;display:flex;align-items:center;gap:6px;">' + ico('sparkle', 14, 'color:var(--gc-link)') + (agy.authenticated ? ' Google Antigravity Connected' : ' Google Antigravity Sign-In') + '</div>'
           + '<div class="muted">' + (agy.authenticated ? 'Uses your synced Antigravity subscription across App, Web &amp; VS Code.' : 'One-click Google sign-in unlocks Gemini Neon, Carbon, Helium &amp; live cross-platform quota.') + '</div>'
           + '</div>'
           + '<div style="display:flex;gap:6px;">'
@@ -1992,12 +2341,12 @@ export function buildChatWebviewHtml(): string {
             const busy = busyAddModels.has(m.id);
             return '<div class="card-row">'
               + '<div style="min-width:0;">'
-              + '<div style="font-weight:600;">' + esc(m.label) + ' <span class="mention-chip">' + esc(m.mention) + '</span></div>'
+              + '<div style="font-weight:600;display:flex;align-items:center;gap:6px;">' + modelIcon(m, 14) + ' ' + esc(m.label) + ' <span class="mention-chip">' + esc(m.mention) + '</span></div>'
               + '<div class="muted">' + esc(m.note) + '</div>'
               + '</div>'
               + (isHosted
                 ? (added
-                  ? '<button class="btn-sec" data-remove-ai="' + esc(m.id) + '">Added ✓</button>'
+                  ? '<button class="btn-sec" data-remove-ai="' + esc(m.id) + '">' + ico('check', 12) + ' Added</button>'
                   : (m.ready
                     ? '<button class="btn-primary" data-add-ai="' + esc(m.id) + '"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Adding...' : '+ Add') + '</button>'
                     : (m.provider === 'agy-cli'
@@ -2008,7 +2357,7 @@ export function buildChatWebviewHtml(): string {
           }).join('')
           + '<details class="adv-box"><summary>Advanced: Optional Gemini API Key, GitHub &amp; Local LLMs</summary>'
           + '<div class="row" style="margin-top:8px;">'
-          + '<button class="btn-sec" id="doGeminiKey">' + (state.hasGeminiKey ? 'Update Gemini API Key ✓' : '+ Gemini API Key (AI Studio)') + '</button>'
+          + '<button class="btn-sec" id="doGeminiKey">' + (state.hasGeminiKey ? ico('check', 12) + ' Update Gemini API Key' : '+ Gemini API Key (AI Studio)') + '</button>'
           + '<button class="btn-sec" id="doGithubAuth">GitHub Identity</button>'
           + '<button class="btn-sec" id="doGoogleAuth">Google OAuth</button>'
           + '</div>'
@@ -2021,7 +2370,7 @@ export function buildChatWebviewHtml(): string {
 
       if (drawer === 'poll' && room) {
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>📊 Create Group Poll</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('poll', 15) + ' Create Group Poll</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Start a live WhatsApp-style poll in <strong>#' + esc(state.activeChannelId) + '</strong>. Everyone sees vote percentages update in real time.</div>'
           + '<input id="pollQuestion" class="field" placeholder="Ask a question (e.g. Which backend stack for v2?)" />'
           + '<div class="row"><input class="field poll-opt-in" placeholder="Option 1" /></div>'
@@ -2039,7 +2388,7 @@ export function buildChatWebviewHtml(): string {
         const schedules = (state.bundle && state.bundle.schedules) || [];
         const aiList = room.aiModels || [];
         return '<div class="' + dCls + '">'
-          + '<div class="drawer-head"><span>⏰ Scheduled AI Prompts</span><button class="tbtn" data-close-drawer>✕</button></div>'
+          + '<div class="drawer-head"><span>' + ico('clock', 15) + ' Scheduled AI Prompts</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Automatically send a prompt to an AI model in this channel after a delay or on a recurring interval (e.g. automated standups, build checks, or reminders).</div>'
           + '<div class="row">'
           + '<select id="schedModel" class="field" style="flex:1;">'
@@ -2105,17 +2454,17 @@ export function buildChatWebviewHtml(): string {
 
       let html = '';
       if (isSolo) {
-        html += '<div class="msg-row system"><div class="sys-pill">🔒 Private Solo AI Chat · Only visible on your machine · Uses your own account quota <button class="act-btn" id="btnClearSolo" data-tip="Clear private Solo AI history" style="margin-left:8px;">Clear</button></div></div>';
+        html += '<div class="msg-row system"><div class="sys-pill" style="display:inline-flex;align-items:center;gap:6px;">' + ico('lock', 13) + ' Private Solo AI Chat · Only visible on your machine · Uses your own account quota <button class="act-btn" id="btnClearSolo" data-tip="Clear private Solo AI history" style="margin-left:6px;">Clear</button></div></div>';
       }
       if (!messages.length && !pendingApprovals.length) {
         html += '<div class="empty-state">'
-          + '<div class="empty-title">' + (qSearch ? '🔍 No matching messages' : (isSolo ? '🔒 Private Solo AI' : '💬 #' + esc(bundle.room.name))) + '</div>'
+          + '<div class="empty-title" style="display:flex;align-items:center;justify-content:center;gap:7px;">' + (qSearch ? ico('search', 16) + ' No matching messages' : (isSolo ? ico('lock', 16) + ' Private Solo AI' : ico('chat', 16) + ' #' + esc(bundle.room.name))) + '</div>'
           + '<div class="muted">'
           + (qSearch
             ? 'No messages matched "' + esc(searchQuery) + '".'
             : (isSolo
               ? 'Ask your personal AI anything about this project privately without notifying teammates.'
-              : 'Chat with teammates like WhatsApp, paste screenshots with Ctrl+V, create 📊 polls, ⏰ schedule prompts, or @mention an AI model to code together.'))
+              : 'Chat with teammates, paste screenshots with Ctrl+V, create polls, schedule prompts, or pick a model below to code together.'))
           + '</div></div>';
       }
 
@@ -2132,13 +2481,13 @@ export function buildChatWebviewHtml(): string {
               : '';
             const localB64 = btoa(unescape(encodeURIComponent(localPrompt)));
             html += '<div class="msg-row system"><div class="sys-pill err">'
-              + '<div class="err-head">⚠ Model Error</div>'
+              + '<div class="err-head">' + ico('warning', 14) + ' Model Error</div>'
               + '<div class="msg-body">' + renderMarkdown(m.content) + '</div>'
               + (lastHumanPrompt && !isSolo
                 ? '<div class="err-actions">'
-                  + '<button class="btn-sec" style="padding:3px 10px;font-size:0.86em;" data-retry-prompt="' + retryB64 + '" data-tip="Re-send the previous prompt">↻ Retry</button>'
+                  + '<button class="btn-sec" style="padding:3px 10px;font-size:0.86em;" data-retry-prompt="' + retryB64 + '" data-tip="Re-send the previous prompt">' + ico('refresh', 12) + ' Retry</button>'
                   + (isCloudBusy && hasLocalGpu
-                    ? '<button class="btn-primary" style="padding:3px 10px;font-size:0.86em;" data-retry-prompt="' + localB64 + '" data-tip="Switch to your fast unlimited Local GPU Coding AI">⚡ Ask @local-coder</button>'
+                    ? '<button class="btn-primary" style="padding:3px 10px;font-size:0.86em;" data-retry-prompt="' + localB64 + '" data-tip="Switch to your fast unlimited Local GPU Coding AI">' + ico('zap', 12) + ' Ask @local-coder</button>'
                     : '')
                   + '</div>'
                 : '')
@@ -2160,7 +2509,7 @@ export function buildChatWebviewHtml(): string {
         if (m.poll) {
           const totalVotes = m.poll.options.reduce((acc, o) => acc + (o.voterIds || []).length, 0);
           pollHtml = '<div class="poll-card">'
-            + '<div class="poll-q">📊 ' + esc(m.poll.question) + '</div>'
+            + '<div class="poll-q" style="display:flex;align-items:center;gap:6px;">' + ico('poll', 14, 'color:var(--gc-link)') + ' ' + esc(m.poll.question) + '</div>'
             + '<div class="poll-sub">' + (m.poll.allowMultiple ? 'Select one or more' : 'Select one') + ' · ' + totalVotes + ' vote' + (totalVotes === 1 ? '' : 's') + '</div>'
             + m.poll.options.map((opt) => {
               const count = (opt.voterIds || []).length;
@@ -2168,7 +2517,7 @@ export function buildChatWebviewHtml(): string {
               const voted = (opt.voterIds || []).includes(state.myUserId);
               return '<button class="poll-opt ' + (voted ? 'voted' : '') + '" data-vote-msg="' + esc(m.id) + '" data-vote-opt="' + esc(opt.id) + '">'
                 + '<span class="poll-bar" style="width:' + pct + '%"></span>'
-                + '<span class="poll-opt-lbl">' + (voted ? '✓ ' : '') + esc(opt.text) + '</span>'
+                + '<span class="poll-opt-lbl">' + (voted ? ico('check', 12) + ' ' : '') + esc(opt.text) + '</span>'
                 + '<span class="poll-opt-stat">' + count + ' (' + pct + '%)</span>'
                 + '</button>';
             }).join('')
@@ -2183,15 +2532,16 @@ export function buildChatWebviewHtml(): string {
           : '';
 
         const toolsHtml = (m.toolEvents && m.toolEvents.length)
-          ? '<div class="tool-list">' + m.toolEvents.map((t) =>
+          ? '<details class="tool-trace"><summary>' + ico('code', 12) + ' Worked with ' + m.toolEvents.length + ' tool' + (m.toolEvents.length === 1 ? '' : 's') + ' ' + ico('chevronRight', 11) + '</summary>'
+            + '<div class="tool-list">' + m.toolEvents.map((t) =>
               '<span class="tool-pill" ' + (t.artifactId ? 'data-open-artifact="' + esc(t.artifactId) + '"' : '') + '>'
-              + (t.ok ? '✓' : '✕') + ' ' + esc(t.tool) + (t.targetName ? ' · ' + esc(t.targetName) : '')
+              + (t.ok ? ico('check', 11, 'color:var(--gc-added)') : ico('close', 11, 'color:var(--gc-deleted)')) + ' ' + esc(t.tool) + (t.targetName ? ' · ' + esc(t.targetName) : '')
               + '</span>'
-            ).join('') + '</div>'
+            ).join('') + '</div></details>'
           : '';
 
         html += '<div class="msg-row ' + rowCls + '">'
-          + (!isMe ? '<div class="avatar" style="background:' + (isAi ? 'var(--gc-accent)' : avatarColor(m.senderName)) + '">' + (isAi ? '✦' : esc(initials(m.senderName))) + '</div>' : '')
+          + (!isMe ? '<div class="avatar" style="background:' + (isAi ? 'color-mix(in srgb, var(--gc-accent) 26%, var(--gc-card))' : avatarColor(m.senderName)) + '">' + (isAi ? ico('sparkle', 14, 'color:var(--gc-link)') : esc(initials(m.senderName))) + '</div>' : '')
           + '<div class="msg-col">'
           + '<div class="bubble">'
           + '<div class="msg-sender">'
@@ -2201,9 +2551,9 @@ export function buildChatWebviewHtml(): string {
               + (isSenderOwner ? '<span class="badge owner">Owner</span>' : isSenderAdmin ? '<span class="badge admin">Admin</span>' : '')
               + (isAi && m.billedToUserName ? '<span class="muted" style="font-weight:400;">' + esc(m.billedToUserName) + (m.tokenUsage && m.tokenUsage.totalTokens ? ' · ' + m.tokenUsage.totalTokens.toLocaleString() + ' tok' : '') + '</span>' : '')
             : '<span style="color:var(--gc-link)">You</span>')
-          + (m.pinned ? '<span>📌</span>' : '')
+          + (m.pinned ? '<span style="color:var(--gc-link);">' + ico('pin', 12) + '</span>' : '')
           + '</span>'
-          + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">✓✓</span>' : '') + '</span>'
+          + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + ico('check', 12) + '</span>' : '') + '</span>'
           + '</div>'
           + (quoted ? '<div class="reply-quote"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
           + (m.poll ? pollHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>')
@@ -2211,15 +2561,16 @@ export function buildChatWebviewHtml(): string {
           + toolsHtml
           + '</div>'
           + '<div class="msg-actions ' + (rxEntries.length ? 'has-rx' : '') + '">'
-          + rxEntries.map(([em, users]) =>
-              '<button class="rx-chip ' + (users.includes(state.myUserId) ? 'mine' : '') + '" data-rx-msg="' + esc(m.id) + '" data-rx-em="' + esc(em) + '">' + esc(em) + ' ' + users.length + '</button>'
-            ).join('')
-          + '<button class="act-btn" data-rx-msg="' + esc(m.id) + '" data-rx-em="👍">👍</button>'
-          + '<button class="act-btn" data-rx-msg="' + esc(m.id) + '" data-rx-em="🔥">🔥</button>'
+          + rxEntries.map(([em, users]) => {
+              const rxLbl = em === '+1' || em === '\\uD83D\\uDC4D' ? ico('thumbsUp', 11) : em === 'fire' || em === '\\uD83D\\uDD25' ? ico('flame', 11) : esc(em);
+              return '<button class="rx-chip ' + (users.includes(state.myUserId) ? 'mine' : '') + '" data-rx-msg="' + esc(m.id) + '" data-rx-em="' + esc(em) + '">' + rxLbl + ' ' + users.length + '</button>';
+            }).join('')
+          + '<button class="act-btn" data-rx-msg="' + esc(m.id) + '" data-rx-em="+1" data-tip="Upvote">' + ico('thumbsUp', 12) + '</button>'
+          + '<button class="act-btn" data-rx-msg="' + esc(m.id) + '" data-rx-em="fire" data-tip="Highlight">' + ico('flame', 12) + '</button>'
           + (!isSolo ? '<button class="act-btn" data-reply="' + esc(m.id) + '">Reply</button>' : '')
           + (!isSolo ? '<button class="act-btn" data-pin="' + esc(m.id) + '">' + (m.pinned ? 'Unpin' : 'Pin') + '</button>' : '')
-          + (!isSolo && isMe && !m.poll ? '<button class="act-btn" data-edit-msg="' + esc(m.id) + '" data-edit-cur="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '" data-tip="Edit message">✎</button>' : '')
-          + (!isSolo && (isMe || isAmAdmin()) ? '<button class="act-btn" data-del-msg="' + esc(m.id) + '" data-tip="Delete message" style="color:var(--gc-deleted);">🗑</button>' : '')
+          + (!isSolo && isMe && !m.poll ? '<button class="act-btn" data-edit-msg="' + esc(m.id) + '" data-edit-cur="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '" data-tip="Edit message">' + ico('edit', 12) + '</button>' : '')
+          + (!isSolo && (isMe || isAmAdmin()) ? '<button class="act-btn" data-del-msg="' + esc(m.id) + '" data-tip="Delete message" style="color:var(--gc-deleted);">' + ico('trash', 12) + '</button>' : '')
           + '<button class="act-btn" data-copy-msg="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '">Copy</button>'
           + (isMe ? '<button class="act-btn" data-handoff="' + btoa(unescape(encodeURIComponent(m.content || ''))) + '">→ AGY</button>' : '')
           + '</div>'
@@ -2231,12 +2582,12 @@ export function buildChatWebviewHtml(): string {
       for (const a of pendingApprovals) {
         const isForMe = a.targetUserId === state.myUserId;
         html += '<div class="approval-card">'
-          + '<div class="approval-title">🛡 Permission Requested on ' + esc(a.targetName) + '&#39;s Machine · ' + esc(a.toolName) + '</div>'
+          + '<div class="approval-title" style="display:flex;align-items:center;gap:6px;">' + ico('shield', 14, 'color:var(--gc-warn)') + ' Permission Requested on ' + esc(a.targetName) + '&#39;s Machine · ' + esc(a.toolName) + '</div>'
           + '<div class="muted">' + esc(a.modelLabel) + ' (triggered by ' + esc(a.triggeredByName) + ')</div>'
           + '<div class="approval-diff">' + esc(a.previewDiff || JSON.stringify(a.toolArgs, null, 2)) + '</div>'
           + (isForMe
             ? '<div class="row">'
-              + '<button class="btn-primary" data-approve="' + esc(a.id) + '">✓ Approve &amp; Execute</button>'
+              + '<button class="btn-primary" data-approve="' + esc(a.id) + '">' + ico('check', 12) + ' Approve &amp; Execute</button>'
               + '<button class="btn-sec" data-preview-appr="' + esc(a.id) + '">View Diff</button>'
               + '<button class="btn-danger" data-deny="' + esc(a.id) + '">Deny</button>'
               + '</div>'
@@ -2254,10 +2605,10 @@ export function buildChatWebviewHtml(): string {
       let out = '';
       for (const ls of activeStreamList) {
         out += '<div class="msg-row ai">'
-          + '<div class="avatar" style="background:var(--gc-accent)">✦</div>'
+          + '<div class="avatar" style="background:color-mix(in srgb, var(--gc-accent) 26%, var(--gc-card))">' + ico('sparkle', 14, 'color:var(--gc-link)') + '</div>'
           + '<div class="msg-col"><div class="bubble">'
           + '<div class="msg-sender"><span style="color:var(--gc-link)">' + esc(ls.senderName || 'AI') + '</span>'
-          + '<span style="display:inline-flex;align-items:center;gap:6px;"><span class="pulse-dot"></span><button class="stop-stream-btn" data-stop-stream="' + esc(ls.streamId || '') + '" data-tip="Stop generating">⏹ Stop</button></span></div>'
+          + '<span style="display:inline-flex;align-items:center;gap:6px;"><span class="pulse-dot"></span><button class="stop-stream-btn" data-stop-stream="' + esc(ls.streamId || '') + '" data-tip="Stop generating">' + ico('stop', 10) + ' Stop</button></span></div>'
           + '<div class="msg-body">' + renderMarkdown(ls.text || 'Thinking...') + '</div>'
           + '</div></div></div>';
       }
@@ -2326,7 +2677,7 @@ export function buildChatWebviewHtml(): string {
         + '<div class="xc-badge" data-tip="Workspace (XC)">XC</div>'
         + (state.rooms.length
           ? '<select id="roomSelect" class="room-select">'
-            + state.rooms.map((r) => '<option value="' + esc(r.key) + '"' + (r.key === state.activeRoomKey ? ' selected' : '') + '>#' + esc(r.name) + (r.kind === 'remote' ? ' ↗' : '') + '</option>').join('')
+            + state.rooms.map((r) => '<option value="' + esc(r.key) + '"' + (r.key === state.activeRoomKey ? ' selected' : '') + '>#' + esc(r.name) + (r.kind === 'remote' ? ' (remote)' : '') + '</option>').join('')
             + '</select>'
           : '<span style="font-weight:700;">Workspace (XC)</span>')
         + (room
@@ -2337,8 +2688,9 @@ export function buildChatWebviewHtml(): string {
           : '')
         + '</div>'
         + '<div class="icon-row">'
-        + (room ? '<button class="tbtn ' + (searchOpen ? 'active' : '') + '" id="btnToggleSearch" data-tip="Search messages in this channel (Ctrl+F)">🔍</button>' : '')
-        + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">📁 Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
+        + '<button class="tbtn ' + (snowEnabled ? 'active' : '') + '" id="btnToggleSnow" data-tip="' + (snowEnabled ? 'Disable ambient snow' : 'Enable Antigravity snow') + '">' + ico('snowflake', 14) + '</button>'
+        + (room ? '<button class="tbtn ' + (searchOpen ? 'active' : '') + '" id="btnToggleSearch" data-tip="Search messages in this channel (Ctrl+F)">' + ico('search', 14) + '</button>' : '')
+        + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">' + ico('folder', 14) + ' Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
         + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" data-tip="Live Cross-Platform Antigravity Usage">'
         + ringSvg(quotaBadge.pct, quotaBadge.disabled, 16)
         + '<span>' + esc(quotaBadge.text) + '</span></button>'
@@ -2361,15 +2713,15 @@ export function buildChatWebviewHtml(): string {
             const canManage = isSub && (amAdmin || c.createdByUserId === state.myUserId);
             return '<span class="chan-tab-wrap">'
               + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" data-tip="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + (!isActive && unreadByChannel[c.id] ? '<span class="unread-dot">' + unreadByChannel[c.id] + '</span>' : '') + '</button>'
-              + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" data-tip="Manage sub-group members &amp; settings">⚙</button>' : '')
-              + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" data-tip="Remove sub-group">✕</button>' : '')
-              + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" data-tip="Exit sub-group">↪</button>' : '')
+              + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" data-tip="Manage sub-group members &amp; settings">' + ico('settings', 12) + '</button>' : '')
+              + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" data-tip="Remove sub-group">' + ico('close', 11) + '</button>' : '')
+              + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" data-tip="Exit sub-group">' + ico('logout', 12) + '</button>' : '')
               + '</span>';
           }).join('')
-          + '<button class="chan-tab solo ' + (state.activeChannelId === 'solo' ? 'active' : '') + '" data-chan="solo">🔒 Solo AI</button>'
+          + '<button class="chan-tab solo ' + (state.activeChannelId === 'solo' ? 'active' : '') + '" data-chan="solo">' + ico('lock', 12) + ' Solo AI</button>'
           + '<button class="chan-tab" data-drawer="channel">+ Sub-Group</button>'
           + (state.activeChannelId === 'general' && (room.baseModelId || (room.aiModels || []).some((m) => m.provider === 'local-openai'))
-            ? '<button class="base-ai-pill ' + (baseAuto ? '' : 'off') + '" id="btnToggleBaseAuto" data-tip="' + (amAdmin ? 'Click to toggle automatic base AI replies in #general (when ON, messages reply automatically without @mention)' : 'Base AI for #general (Admin controls Auto ON/OFF)') + '">⚡ Base: ' + esc(baseMention) + ' · Auto: ' + (baseAuto ? 'ON' : 'OFF') + '</button>'
+            ? '<button class="base-ai-pill ' + (baseAuto ? '' : 'off') + '" id="btnToggleBaseAuto" data-tip="' + (amAdmin ? 'Click to toggle automatic base AI replies in #general (when ON, messages reply automatically without @mention)' : 'Base AI for #general (Admin controls Auto ON/OFF)') + '">' + ico('zap', 12) + ' Base: ' + esc(baseMention) + ' · Auto: ' + (baseAuto ? 'ON' : 'OFF') + '</button>'
             : '')
           + '</div>';
       }
@@ -2378,7 +2730,7 @@ export function buildChatWebviewHtml(): string {
       if (room && searchOpen) {
         html += '<div class="search-bar">'
           + '<input id="chatSearchInput" value="' + esc(searchQuery) + '" placeholder="Search messages in #' + esc(state.activeChannelId) + '..." />'
-          + '<button class="tbtn" id="btnCloseSearch" data-tip="Close search">✕</button>'
+          + '<button class="tbtn" id="btnCloseSearch" data-tip="Close search">' + ico('close', 13) + '</button>'
           + '</div>';
       }
 
@@ -2388,7 +2740,7 @@ export function buildChatWebviewHtml(): string {
       // Pinned Message Banner
       if (pinnedMsgs.length) {
         const lastPin = pinnedMsgs[pinnedMsgs.length - 1];
-        html += '<div class="pins-bar">📌 <strong>' + esc(lastPin.senderName) + ':</strong> ' + esc(lastPin.content.slice(0, 100)) + '</div>';
+        html += '<div class="pins-bar" style="display:flex;align-items:center;gap:6px;">' + ico('pin', 12, 'color:var(--gc-link)') + ' <strong>' + esc(lastPin.senderName) + ':</strong> ' + esc(lastPin.content.slice(0, 100)) + '</div>';
       }
 
       // Chat Stream
@@ -2408,24 +2760,96 @@ export function buildChatWebviewHtml(): string {
 
       // Floating Jump-to-Latest Button
       if (room && showJumpBtn) {
-        html += '<button class="jump-btn" id="btnJumpLatest" data-tip="Scroll to latest message">↓ Latest</button>';
+        html += '<button class="jump-btn" id="btnJumpLatest" data-tip="Scroll to latest message">' + ico('arrowDown', 12) + ' Latest</button>';
       }
 
-      // Floating Curvy Composer
+      // Floating Curvy Composer with Antigravity-style Model & Usage Dropdown
       if (room) {
-        const seenMentions = new Set();
-        const aiChips = (room.aiModels || []).filter((m) => {
-          if (seenMentions.has(m.mention)) return false;
-          seenMentions.add(m.mention);
-          return true;
-        }).slice(0, 6);
+        const readyModels = getReadyModelsForDropdown();
+        const activeModel = getSelectedModelObj();
+        const activeDisp = activeModel ? splitModelDisplay(activeModel) : { name: 'Select Model', tier: '' };
+        const activeUsage = activeModel ? getModelUsageHint(activeModel) : { text: '', pct: null, warn: false };
+
+        let modelPopoverHtml = '';
+        if (modelPopOpen) {
+          const agy = state.agyStatus || {};
+          const lAi = state.localAiStatus || {};
+          const groups = agy.groups || [];
+          modelPopoverHtml = '<div class="agy-popover-wrap" id="modelPopoverWrap">'
+            + '<div class="agy-model-pop">'
+            + '<div class="agy-pop-head"><span>Model</span><button class="tbtn" id="btnPopRefreshModels" style="padding:2px 5px;" data-tip="Refresh available models &amp; usage">' + ico('refresh', 12) + '</button></div>'
+            + '<div class="agy-pop-list">'
+            + (readyModels.length
+              ? readyModels.map((m) => {
+                  const disp = splitModelDisplay(m);
+                  const isSel = activeModel && activeModel.id === m.id;
+                  const uh = getModelUsageHint(m);
+                  return '<button class="agy-pop-row ' + (isSel ? 'selected' : '') + '" data-pick-model-id="' + esc(m.id) + '" data-pick-model-mention="' + esc(m.mention) + '">'
+                    + '<span class="agy-pop-row-left">'
+                    + modelIcon(m, 14)
+                    + '<span class="agy-pop-title">' + esc(disp.name) + '</span>'
+                    + (disp.tier ? '<span class="agy-pop-tier">' + esc(disp.tier) + '</span>' : '')
+                    + (isNewModelBadge(m) ? '<span class="agy-pop-badge">New</span>' : '')
+                    + '</span>'
+                    + '<span class="agy-pop-row-right">'
+                    + (uh.text ? '<span style="' + (uh.warn ? 'color:var(--gc-warn);font-weight:600;' : '') + '">' + esc(uh.text) + '</span>' : '')
+                    + (isSel ? ico('check', 13, 'color:var(--gc-fg)') : ico('chevronRight', 12))
+                    + '</span></button>';
+                }).join('')
+              : '<div class="muted" style="padding:10px 8px;">No ready models detected. Open AI drawer to connect Local GPU or Antigravity.</div>')
+            + '</div>'
+            + '<div class="agy-pop-sep"></div>'
+            + '<button class="agy-pop-row" id="btnToggleUsageFlyout">'
+            + '<span class="agy-pop-row-left">' + ico('gauge', 14) + '<span>View Usage</span></span>'
+            + '<span class="agy-pop-row-right">' + ico('chevronRight', 12) + '</span>'
+            + '</button>'
+            + '<div class="agy-pop-sep"></div>'
+            + '<div class="agy-pop-foot">'
+            + '<div><div style="font-weight:600;">' + esc(agy.planLabel || (lAi.running ? 'Local GPU + Cloud' : 'Workspace (XC)')) + '</div>'
+            + '<div class="muted" style="font-size:0.9em;">' + (agy.authenticated ? 'Synced across App &amp; VS Code' : 'Only ready models shown') + '</div></div>'
+            + '<button class="btn-sec" id="btnOpenManageAi" style="padding:3px 9px;font-size:0.9em;">Manage</button>'
+            + '</div></div>';
+
+          if (usageFlyoutOpen) {
+            modelPopoverHtml += '<div class="agy-usage-pop">'
+              + '<div class="agy-pop-head"><span>Usage</span><button class="tbtn" id="btnPopRefreshUsage" style="padding:2px 5px;" data-tip="Refresh live usage">' + ico('refresh', 12) + '</button></div>'
+              + (lAi.running
+                ? '<div class="agy-usage-group" style="margin-top:4px;padding-top:4px;border-top:none;">'
+                  + '<div class="agy-group-title" style="font-size:0.88em;">Local GPU (RTX)</div>'
+                  + '<div class="agy-bucket-row" style="padding:4px 2px;">'
+                  + '<div class="agy-bucket-left"><div class="agy-bucket-name" style="font-size:0.84em;">4 concurrent slots</div><div class="agy-bucket-reset" style="font-size:0.76em;">Unlimited local</div></div>'
+                  + '<div class="agy-bucket-right" style="font-size:0.82em;"><span style="color:var(--gc-added);">100%</span>' + ringSvg(100, false, 16) + '</div>'
+                  + '</div></div>'
+                : '')
+              + (groups.length
+                ? groups.map((g) =>
+                    '<div class="agy-usage-group" style="margin-top:8px;padding-top:8px;">'
+                    + '<div class="agy-group-title" style="font-size:0.88em;">' + esc(g.name) + '</div>'
+                    + (g.buckets || []).map((b) => {
+                        const pctTxt = b.remainingPercent !== null ? b.remainingPercent + '% left' : '—';
+                        const pctCls = b.disabled ? 'agy-pct-muted' : (b.remainingPercent <= 15 ? 'agy-pct-warn' : '');
+                        return '<div class="agy-bucket-row" style="padding:4px 2px;">'
+                          + '<div class="agy-bucket-left"><div class="agy-bucket-name" style="font-size:0.84em;">' + esc(b.label) + '</div>'
+                          + (b.resetHuman ? '<div class="agy-bucket-reset" style="font-size:0.76em;">' + esc(b.resetHuman) + '</div>' : '')
+                          + '</div>'
+                          + '<div class="agy-bucket-right" style="font-size:0.82em;"><span class="' + pctCls + '">' + esc(pctTxt) + '</span>' + ringSvg(b.remainingPercent, b.disabled, 16) + '</div>'
+                          + '</div>';
+                      }).join('')
+                    + '</div>'
+                  ).join('')
+                : '<div class="muted" style="padding:6px 2px;">Sign in to Antigravity in Manage to sync live quota.</div>')
+              + '</div>';
+          }
+          modelPopoverHtml += '</div>';
+        }
 
         html += '<div class="composer-wrap">'
           + '<div id="statusLineHost">' + renderStatusLineHtml() + '</div>'
           + (replyTo
-            ? '<div class="reply-banner"><span>Replying to <strong>' + esc(replyTo.senderName) + '</strong>: ' + esc(replyTo.content.slice(0, 60)) + '</span><button class="tbtn" id="clearReply">✕</button></div>'
+            ? '<div class="reply-banner"><span>Replying to <strong>' + esc(replyTo.senderName) + '</strong>: ' + esc(replyTo.content.slice(0, 60)) + '</span><button class="tbtn" id="clearReply">' + ico('close', 12) + '</button></div>'
             : '')
           + '<div id="acContainer"></div>'
+          + modelPopoverHtml
           + '<div id="composerBox" class="composer">'
           + (pendingAttachments.length
             ? '<div class="attach-preview-bar">' + pendingAttachments.map((att) =>
@@ -2433,14 +2857,19 @@ export function buildChatWebviewHtml(): string {
                 + '<button class="attach-rm" data-rm-att="' + esc(att.id) + '">×</button></div>'
               ).join('') + '</div>'
             : '')
-          + '<textarea id="msgInput" rows="1" placeholder="' + (state.activeChannelId === 'solo' ? 'Ask your private AI anything, or paste screenshot (Ctrl+V)...' : 'Message #' + esc(state.activeChannelId) + ', @mention AI, or paste screenshot (Ctrl+V)...') + '">' + esc(draftText) + '</textarea>'
+          + '<textarea id="msgInput" rows="1" placeholder="' + (state.activeChannelId === 'solo' ? 'Ask ' + esc(activeDisp.name) + ' privately, or paste screenshot (Ctrl+V)...' : 'Message #' + esc(state.activeChannelId) + ', @mention AI, or / for commands...') + '">' + esc(draftText) + '</textarea>'
           + '<div class="composer-bar">'
           + '<div class="composer-tools">'
-          + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">📎 Image</button>'
-          + '<button class="pill-mini" id="btnAddSel" data-tip="Insert active VS Code selection">+ Code</button>'
-          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive WhatsApp poll">📊 Poll</button>' : '')
-          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" data-tip="Schedule AI prompts">⏰ Schedule</button>' : '')
-          + aiChips.map((m) => '<button class="pill-mini" data-insert-mention="' + esc(m.mention) + '" data-tip="' + esc(m.label) + ' (' + esc(m.provider) + ')">✦ ' + esc(m.mention) + '</button>').join('')
+          + '<button class="model-picker-btn ' + (modelPopOpen ? 'active' : '') + '" id="btnModelPicker" data-tip="Pick AI model &amp; view live usage (Alt+M)">'
+          + (activeModel ? modelIcon(activeModel, 13) : ico('sparkle', 13))
+          + '<span class="model-picker-name">' + esc(activeDisp.name) + (activeDisp.tier ? ' <span class="muted">' + esc(activeDisp.tier) + '</span>' : '') + '</span>'
+          + (activeUsage.text ? '<span style="font-size:0.88em;' + (activeUsage.warn ? 'color:var(--gc-warn);font-weight:600;' : 'color:var(--gc-muted);') + '">' + esc(activeUsage.text) + '</span>' : '')
+          + ico('chevronDown', 12)
+          + '</button>'
+          + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">' + ico('image', 12) + ' Image</button>'
+          + '<button class="pill-mini" id="btnAddSel" data-tip="Insert active VS Code selection">' + ico('code', 12) + ' Code</button>'
+          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive group poll">' + ico('poll', 12) + ' Poll</button>' : '')
+          + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" data-tip="Schedule AI prompts">' + ico('clock', 12) + ' Schedule</button>' : '')
           + '</div>'
           + '<button id="sendBtn" class="send-btn" data-tip="Send message">'
           + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>'
@@ -2527,10 +2956,10 @@ export function buildChatWebviewHtml(): string {
         box.innerHTML = '';
         return;
       }
-      acIdx = Math.min(acIdx, acItems.length - 1);
+      acIdx = Math.max(0, Math.min(acIdx, acItems.length - 1));
       box.innerHTML = '<div class="ac-menu">' + acItems.map((m, i) =>
         '<div class="ac-item ' + (i === acIdx ? 'active' : '') + '" data-ac-pick="' + i + '">'
-        + '<span><strong>' + esc(m.mention) + '</strong> · ' + esc(m.label) + '</span>'
+        + '<span style="display:inline-flex;align-items:center;gap:6px;">' + modelIcon(m, 13) + '<strong>' + esc(m.mention) + '</strong> · ' + esc(m.label) + '</span>'
         + '<span class="muted">' + esc(m.provider) + '</span></div>'
       ).join('') + '</div>';
       box.querySelectorAll('[data-ac-pick]').forEach((el) => {
@@ -2539,6 +2968,36 @@ export function buildChatWebviewHtml(): string {
           applyAutocomplete(textarea, Number(el.getAttribute('data-ac-pick')));
         });
       });
+    }
+
+    function applyAutocomplete(textarea, idx) {
+      const picked = acItems[idx];
+      if (!picked || !textarea) return;
+      const isSlash = String(picked.mention || '').startsWith('/');
+      const box = document.getElementById('acContainer');
+      if (isSlash) {
+        acItems = [];
+        acIdx = 0;
+        if (box) box.innerHTML = '';
+        textarea.value = '';
+        draftText = '';
+        runSlashCommand(picked.mention);
+        return;
+      }
+      const pos = textarea.selectionStart || textarea.value.length;
+      const start = acTriggerStart >= 0 ? acTriggerStart : pos;
+      const insertText = picked.mention + ' ';
+      const next = textarea.value.slice(0, start) + insertText + textarea.value.slice(pos);
+      const nextCaret = start + insertText.length;
+      textarea.value = next;
+      draftText = next;
+      textarea.style.height = 'auto';
+      textarea.style.height = Math.min(160, textarea.scrollHeight) + 'px';
+      acItems = [];
+      acIdx = 0;
+      if (box) box.innerHTML = '';
+      textarea.focus();
+      try { textarea.setSelectionRange(nextCaret, nextCaret); } catch {}
     }
 
     function runSlashCommand(cmd) {
@@ -2551,11 +3010,11 @@ export function buildChatWebviewHtml(): string {
       if (clean === '/solo') { state.activeChannelId = 'solo'; vscode.postMessage({ type: 'selectChannel', channelId: 'solo' }); render(); return true; }
       if (clean === '/clear') {
         if (state.activeChannelId === 'solo') vscode.postMessage({ type: 'clearSoloChat' });
-        else showToast('Use /clear inside 🔒 Solo AI to clear private history.');
+        else showToast('Use /clear inside Solo AI to clear private history.');
         return true;
       }
       if (clean === '/help') {
-        showToast('Commands: /files /invite /poll /schedule /notes /solo /clear · Ctrl+F search');
+        showToast('Commands: /files /invite /poll /schedule /notes /solo /clear · Alt+M models · Ctrl+F search');
         return true;
       }
       return false;
@@ -2575,6 +3034,8 @@ export function buildChatWebviewHtml(): string {
       pendingAttachments = [];
       const rId = replyTo ? replyTo.id : null;
       replyTo = null;
+      modelPopOpen = false;
+      const selModel = getSelectedModelObj();
       if (input) { input.value = ''; input.style.height = 'auto'; }
       vscode.postMessage({
         type: 'sendMessage',
@@ -2582,6 +3043,7 @@ export function buildChatWebviewHtml(): string {
         content: text,
         attachments: atts,
         replyToId: rId,
+        preferredModelId: selModel ? selModel.id : undefined,
       });
       render();
     }
@@ -2620,6 +3082,92 @@ export function buildChatWebviewHtml(): string {
           render();
         });
       });
+
+      const btnToggleSnow = document.getElementById('btnToggleSnow');
+      if (btnToggleSnow) {
+        btnToggleSnow.addEventListener('click', () => {
+          snowEnabled = !snowEnabled;
+          persistUiState();
+          if (window.__gcUpdateSnow) window.__gcUpdateSnow(snowEnabled);
+          render();
+        });
+      }
+
+      const btnModelPicker = document.getElementById('btnModelPicker');
+      if (btnModelPicker) {
+        btnModelPicker.addEventListener('click', (e) => {
+          e.stopPropagation();
+          modelPopOpen = !modelPopOpen;
+          if (modelPopOpen) {
+            vscode.postMessage({ type: 'refreshModels' });
+            vscode.postMessage({ type: 'refreshQuota' });
+          } else {
+            usageFlyoutOpen = false;
+          }
+          render();
+        });
+      }
+
+      document.querySelectorAll('[data-pick-model-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mid = btn.getAttribute('data-pick-model-id') || '';
+          const mention = btn.getAttribute('data-pick-model-mention') || '';
+          if (state.activeRoomKey && mid) {
+            selectedModelIdByRoom[state.activeRoomKey] = mid;
+            persistUiState();
+          }
+          modelPopOpen = false;
+          usageFlyoutOpen = false;
+          // In shared group channels, quickly insert the @mention if composer is empty or doesn't mention it
+          if (state.activeChannelId !== 'solo' && mention) {
+            const inp = document.getElementById('msgInput');
+            const cur = inp ? inp.value : draftText;
+            if (!cur.toLowerCase().includes(mention.toLowerCase())) {
+              draftText = mention + ' ' + cur.replace(/^@[a-zA-Z0-9._-]+\\s*/, '');
+            }
+          }
+          render();
+          const inp2 = document.getElementById('msgInput');
+          if (inp2) {
+            inp2.focus();
+            try { inp2.setSelectionRange(inp2.value.length, inp2.value.length); } catch {}
+          }
+        });
+      });
+
+      const btnToggleUsageFlyout = document.getElementById('btnToggleUsageFlyout');
+      if (btnToggleUsageFlyout) {
+        btnToggleUsageFlyout.addEventListener('click', () => {
+          usageFlyoutOpen = !usageFlyoutOpen;
+          if (usageFlyoutOpen) vscode.postMessage({ type: 'refreshQuota' });
+          render();
+        });
+      }
+      const btnPopRefreshModels = document.getElementById('btnPopRefreshModels');
+      if (btnPopRefreshModels) {
+        btnPopRefreshModels.addEventListener('click', () => {
+          vscode.postMessage({ type: 'refreshModels' });
+          vscode.postMessage({ type: 'refreshQuota' });
+          showToast('Refreshing models & usage...');
+        });
+      }
+      const btnPopRefreshUsage = document.getElementById('btnPopRefreshUsage');
+      if (btnPopRefreshUsage) {
+        btnPopRefreshUsage.addEventListener('click', () => {
+          vscode.postMessage({ type: 'refreshQuota' });
+          showToast('Refreshing usage...');
+        });
+      }
+      const btnOpenManageAi = document.getElementById('btnOpenManageAi');
+      if (btnOpenManageAi) {
+        btnOpenManageAi.addEventListener('click', () => {
+          modelPopOpen = false;
+          usageFlyoutOpen = false;
+          drawer = 'models';
+          vscode.postMessage({ type: 'refreshModels' });
+          render();
+        });
+      }
 
       const btnToggleSearch = document.getElementById('btnToggleSearch');
       if (btnToggleSearch) {
@@ -3286,7 +3834,7 @@ export function buildChatWebviewHtml(): string {
             if (e.key === 'ArrowDown') { e.preventDefault(); acIdx = (acIdx + 1) % acItems.length; updateAutocomplete(input); return; }
             if (e.key === 'ArrowUp') { e.preventDefault(); acIdx = (acIdx - 1 + acItems.length) % acItems.length; updateAutocomplete(input); return; }
             if (e.key === 'Tab' || e.key === 'Enter') { e.preventDefault(); applyAutocomplete(input, acIdx); return; }
-            if (e.key === 'Escape') { acItems = []; updateAutocomplete(input); return; }
+            if (e.key === 'Escape') { e.preventDefault(); acItems = []; acIdx = 0; const box = document.getElementById('acContainer'); if (box) box.innerHTML = ''; return; }
           }
           if (e.key === 'Enter' && !e.shiftKey && state.sendWithEnter) {
             e.preventDefault();
@@ -3474,6 +4022,16 @@ export function buildChatWebviewHtml(): string {
       }, true);
     })();
 
+    document.addEventListener('click', (e) => {
+      if (!modelPopOpen) return;
+      const inPop = e.target && e.target.closest && (e.target.closest('#modelPopoverWrap') || e.target.closest('#btnModelPicker'));
+      if (!inPop) {
+        modelPopOpen = false;
+        usageFlyoutOpen = false;
+        render();
+      }
+    });
+
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
@@ -3481,12 +4039,98 @@ export function buildChatWebviewHtml(): string {
         render();
         const inp = document.getElementById('chatSearchInput');
         if (inp) inp.focus();
+      } else if (e.altKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        modelPopOpen = !modelPopOpen;
+        if (modelPopOpen) {
+          vscode.postMessage({ type: 'refreshModels' });
+          vscode.postMessage({ type: 'refreshQuota' });
+        }
+        render();
+      } else if (e.key === 'Escape' && modelPopOpen) {
+        modelPopOpen = false;
+        usageFlyoutOpen = false;
+        render();
       } else if (e.key === 'Escape' && searchOpen) {
         searchOpen = false;
         searchQuery = '';
         render();
       }
     });
+
+    // Subtle Antigravity ambient snowfall background (respects theme & reduced-motion)
+    (function setupAntigravitySnow() {
+      const canvas = document.getElementById('gc-snow');
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let active = snowEnabled && !reduced;
+      let rafId = 0;
+      let w = 0;
+      let h = 0;
+      const flakes = [];
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        w = window.innerWidth;
+        h = window.innerHeight;
+        canvas.width = Math.max(1, Math.floor(w * dpr));
+        canvas.height = Math.max(1, Math.floor(h * dpr));
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function seedFlakes() {
+        flakes.length = 0;
+        const count = Math.min(54, Math.max(24, Math.floor((window.innerWidth * window.innerHeight) / 18000)));
+        for (let i = 0; i < count; i++) {
+          flakes.push({
+            x: Math.random() * (window.innerWidth || 600),
+            y: Math.random() * (window.innerHeight || 800),
+            r: 0.9 + Math.random() * 1.9,
+            vy: 0.25 + Math.random() * 0.55,
+            vx: (Math.random() - 0.5) * 0.25,
+            phase: Math.random() * Math.PI * 2,
+            alpha: 0.22 + Math.random() * 0.42,
+          });
+        }
+      }
+
+      function tick() {
+        if (!active) {
+          ctx.clearRect(0, 0, w, h);
+          rafId = 0;
+          return;
+        }
+        ctx.clearRect(0, 0, w, h);
+        const isLight = document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light');
+        const rgb = isLight ? '90, 115, 165' : '228, 236, 255';
+        for (const f of flakes) {
+          f.phase += 0.012;
+          f.y += f.vy;
+          f.x += f.vx + Math.sin(f.phase) * 0.18;
+          if (f.y > h + 6) { f.y = -6; f.x = Math.random() * w; }
+          if (f.x > w + 6) f.x = -6;
+          if (f.x < -6) f.x = w + 6;
+          ctx.beginPath();
+          ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(' + rgb + ',' + f.alpha.toFixed(2) + ')';
+          ctx.fill();
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+
+      window.__gcUpdateSnow = (on) => {
+        active = Boolean(on) && !reduced;
+        if (active && !rafId) rafId = requestAnimationFrame(tick);
+        if (!active) ctx.clearRect(0, 0, w, h);
+      };
+
+      resize();
+      seedFlakes();
+      window.addEventListener('resize', resize);
+      if (active) rafId = requestAnimationFrame(tick);
+    })();
 
     vscode.postMessage({ type: 'ready' });
   </script>

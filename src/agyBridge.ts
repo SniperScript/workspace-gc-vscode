@@ -444,22 +444,26 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
   };
 
   if (parsed.length > 0) {
-    addCurated((s) => /^gemini-4-neon-high$/i.test(s) || /neon.*high/i.test(s) || /neon/i.test(s), 'gemini-4-neon-high', 'Gemini Neon (High)', '@neon');
-    addCurated((s) => /^gemini-4-carbon-high$/i.test(s) || /carbon.*high/i.test(s) || /carbon/i.test(s), 'gemini-4-carbon-high', 'Gemini Carbon (High)', '@carbon');
-    addCurated((s) => /^gemini-helium-high$/i.test(s) || /helium.*high/i.test(s) || /helium/i.test(s), 'gemini-helium-high', 'Gemini Helium (High)', '@helium');
-    addCurated((s) => /^gemini-4-hydrogen-medium$/i.test(s) || /hydrogen/i.test(s), 'gemini-4-hydrogen-medium', 'Gemini Hydrogen', '@hydrogen');
+    addCurated((s) => /^gemini-4-neon-medium$/i.test(s) || /^gemini-4-neon-high$/i.test(s) || /neon/i.test(s), 'gemini-4-neon-medium', 'Gemini Neon (Medium)', '@neon');
+    addCurated((s) => /^gemini-4-carbon-medium$/i.test(s) || /^gemini-4-carbon-high$/i.test(s) || /carbon/i.test(s), 'gemini-4-carbon-medium', 'Gemini Carbon (Medium)', '@carbon');
+    addCurated((s) => /^gemini-helium-medium$/i.test(s) || /^gemini-helium-high$/i.test(s) || /helium/i.test(s), 'gemini-helium-medium', 'Gemini Helium (Medium)', '@helium');
+    addCurated((s) => /^gemini-4-hydrogen-medium$/i.test(s) || /hydrogen/i.test(s), 'gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)', '@hydrogen');
     addCurated((s) => /^gemini-pro-orchestrator-neon$/i.test(s) || /orchestrator/i.test(s), 'gemini-pro-orchestrator-neon', 'Orchestrator (Neon)', '@agy-orchestrator');
     for (const extra of parsed) {
-      if (out.length >= 8) break;
+      if (out.length >= 12) break;
       if (usedSlugs.has(extra.slug)) continue;
-      if (/3\.8-flash|3\.1-pro|claude/i.test(extra.slug)) {
+      if (/3\.8-flash|3\.1-pro|claude-(opus|sonnet)-5-5-medium|claude-(opus|sonnet)/i.test(extra.slug)) {
+        const isSonnet = /sonnet/i.test(extra.slug);
+        const isOpus = /opus/i.test(extra.slug);
+        if (isSonnet && out.some((m) => /sonnet/i.test(m.model))) continue;
+        if (isOpus && out.some((m) => /opus/i.test(m.model))) continue;
         usedSlugs.add(extra.slug);
         out.push({
           id: `agy-cli:${extra.slug}`,
           provider: 'agy-cli',
           model: extra.slug,
           label: `${extra.name} (AGY)`,
-          mention: `@${extra.slug.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`,
+          mention: isOpus ? '@claude-opus' : isSonnet ? '@claude-sonnet' : `@${extra.slug.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase()}`,
           ready: true,
           note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
         });

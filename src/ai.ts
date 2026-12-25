@@ -554,7 +554,7 @@ export async function discoverModels(
           id: `local-openai:${base}|${m.id}`,
           provider: 'local-openai',
           model: `${base}|${m.id}`,
-          label: isPrimary ? `⚡ Local GPU · ${rawShort.replace(/\.gguf$/i, '')}` : `Local LM · ${rawShort}`,
+          label: isPrimary ? `Local GPU · ${rawShort.replace(/\.gguf$/i, '')}` : `Local LM · ${rawShort}`,
           mention: isPrimary ? '@local-coder' : `@${cleanSlug}`,
           ready: true,
           note: `Priority Local GPU · Full Perms · Shared with Teammates (${base})`,
@@ -570,7 +570,7 @@ export async function discoverModels(
         id: `ollama:${m.name}`,
         provider: 'ollama',
         model: m.name,
-        label: `⚡ Local Ollama · ${m.name}`,
+        label: `Local Ollama · ${m.name}`,
         mention: `@${slug}`,
         ready: true,
         note: `Priority Local GPU · Shared with Teammates (${ollamaBase})`,
@@ -584,7 +584,7 @@ export async function discoverModels(
       id: `local-openai:${base}|${cfg.customOpenAiModel}`,
       provider: 'local-openai',
       model: `${base}|${cfg.customOpenAiModel}`,
-      label: `⚡ Local · ${cfg.customOpenAiModel}`,
+      label: `Local · ${cfg.customOpenAiModel}`,
       mention: '@local',
       ready: true,
       note: `Priority Local/Custom Server (${base})`,
@@ -1852,7 +1852,7 @@ export async function runOpenAiCompatLoop(opts: {
               trimmedStart.startsWith('<tool_call') ||
               (/^```(?:json)?\s*\n?\s*\{/.test(trimmedStart) && /"name"/.test(trimmedStart));
             if (looksLikeToolJson) {
-              opts.onStreamDelta?.('', '⚙ Preparing tool call...');
+              opts.onStreamDelta?.('', 'Preparing tool call...');
             } else {
               opts.onStreamDelta?.(delta.content, msgContent);
             }
@@ -1918,7 +1918,7 @@ export async function runOpenAiCompatLoop(opts: {
         const looksLikeToolJson =
           trimmedStart.startsWith('<tool_call') ||
           (/^```(?:json)?\s*\n?\s*\{/.test(trimmedStart) && /"name"/.test(trimmedStart));
-        opts.onStreamDelta?.(looksLikeToolJson ? '' : msgContent, looksLikeToolJson ? '⚙ Preparing tool call...' : msgContent);
+        opts.onStreamDelta?.(looksLikeToolJson ? '' : msgContent, looksLikeToolJson ? 'Preparing tool call...' : msgContent);
       }
       messages.push(msg);
       for (const tc of msg.tool_calls || []) {
@@ -1968,7 +1968,7 @@ export async function runOpenAiCompatLoop(opts: {
           });
           continue;
         }
-        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> ⚠️ **Verification:** No file tool actually ran on disk — nothing was created. Try phrasing as \`@local-coder create <filename> with <content>\`, click **Save** on a code block, or use \`@neon\`.`;
+        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> **Verification:** No file tool actually ran on disk — nothing was created. Try phrasing as \`@local-coder create <filename> with <content>\`, click **Save** on a code block, or use \`@neon\`.`;
         return {
           content: warned,
           thoughts: opts.thoughts.join('\n'),

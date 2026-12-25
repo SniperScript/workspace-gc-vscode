@@ -1537,8 +1537,9 @@ test('10. v0.7.0: Zero TOK0 highlighter, Rich Markdown Links, Embedded Tool Reco
   const hlFn = html.match(/function highlightCode\(raw\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
   const fmtInlineFn = html.match(/function formatInlineMd\(text\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
   const mdFn = html.match(/function renderMarkdown\(rawText\)\s*\{[\s\S]*?\n\s{4}\}/)[0];
+  const icoStub = 'function ico(name, size) { return "<svg data-ico=\'" + name + "\'></svg>"; }';
   const { highlightCode, renderMarkdown } = new Function(
-    `${escFn}\n${hlFn}\n${fmtInlineFn}\n${mdFn}\nreturn { highlightCode, renderMarkdown };`,
+    `${escFn}\n${icoStub}\n${hlFn}\n${fmtInlineFn}\n${mdFn}\nreturn { highlightCode, renderMarkdown };`,
   )();
 
   const pyHl = highlightCode('# comment line\nprint("Hello, World!")\n');
@@ -1862,4 +1863,86 @@ test('10. v0.7.0: Zero TOK0 highlighter, Rich Markdown Links, Embedded Tool Reco
   } finally {
     fs.rmSync(tmpProj, { recursive: true, force: true });
   }
+});
+
+test('11. v0.8.0: Enter Autocomplete Selection, Antigravity Model+Usage Dropdown, Ambient Snow & Zero Emojis', () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const html = buildChatWebviewHtml();
+
+  // 1. Webview <script> parses cleanly with zero syntax errors
+  const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scriptMatches.length >= 1, 'Expected inline <script> in webview HTML');
+  const scriptSrc = scriptMatches.map((m) => m[1]).join('\n');
+  assert.doesNotThrow(() => new Function(scriptSrc), 'Webview inline JS must parse with zero syntax errors');
+
+  // 2. applyAutocomplete exists & works when selecting @local -> @local-coder
+  assert.match(scriptSrc, /function applyAutocomplete\s*\(/, 'applyAutocomplete must be defined in webview script');
+  const fnMatch = scriptSrc.match(/function applyAutocomplete\s*\([\s\S]*?\n\s{4}\}/);
+  assert.ok(fnMatch, 'Expected applyAutocomplete function body');
+  let capturedDraft = '';
+  const fakeBox = { innerHTML: '<div>popup</div>' };
+  const fakeTa = {
+    value: '@local',
+    selectionStart: 6,
+    selectionEnd: 6,
+    scrollHeight: 40,
+    style: { height: '' },
+    focus() {},
+    setSelectionRange(a, b) {
+      this.selectionStart = a;
+      this.selectionEnd = b;
+    },
+  };
+  const applyFn = new Function(
+    'initItems',
+    'fakeDoc',
+    'setDraft',
+    `let acItems = initItems; let acIdx = 0; let acTriggerStart = 0; let draftText = '@local';
+     const document = fakeDoc;
+     function runSlashCommand() {}
+     ${fnMatch[0]}
+     return (ta, idx) => { applyAutocomplete(ta, idx); setDraft(draftText); return { value: ta.value, sel: ta.selectionStart, remaining: acItems.length, boxHtml: fakeDoc.getElementById('acContainer').innerHTML }; };`,
+  );
+  const runner = applyFn(
+    [{ kind: 'model', mention: '@local-coder', label: 'Local GPU · local-coder' }],
+    { getElementById: (id) => (id === 'acContainer' ? fakeBox : null) },
+    (v) => { capturedDraft = v; },
+  );
+  const res = runner(fakeTa, 0);
+  assert.equal(res.value, '@local-coder ');
+  assert.equal(capturedDraft, '@local-coder ');
+  assert.equal(res.sel, '@local-coder '.length);
+  assert.equal(res.remaining, 0);
+  assert.equal(res.boxHtml, '');
+
+  // 3. Antigravity Model+Usage dropdown, Ambient Snow & collapsible tool trace markup/classes
+  for (const token of [
+    'id="gc-snow"',
+    'model-picker-btn',
+    'agy-model-pop',
+    'agy-usage-pop',
+    'tool-trace',
+    'btnToggleSnow',
+    'btnModelPicker',
+    'setupAntigravitySnow',
+    'getReadyModelsForDropdown',
+  ]) {
+    assert.ok(html.includes(token), `Expected "${token}" in v0.8.0 webview HTML`);
+  }
+
+  // 4. Zero raw emoji glyphs anywhere in src/*.ts AND in generated webview HTML
+  const emojiRe = /[\p{Extended_Pictographic}\u2600-\u27BF]/gu;
+  const srcDir = path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '..', 'src');
+  const srcHits = [];
+  for (const f of fs.readdirSync(srcDir).filter((x) => x.endsWith('.ts'))) {
+    const content = fs.readFileSync(path.join(srcDir, f), 'utf8');
+    const found = content.match(emojiRe);
+    if (found) srcHits.push(`${f}: ${found.join('')}`);
+  }
+  assert.deepEqual(srcHits, [], `Found raw emojis in src/: ${srcHits.join(', ')}`);
+  const htmlEmojiHits = html.match(emojiRe) || [];
+  assert.deepEqual(htmlEmojiHits, [], `Found raw emojis in generated webview HTML: ${htmlEmojiHits.join('')}`);
+
+  // 5. Double-escaped regex in data-pick-model-id handler (no broken \s* in template literal)
+  assert.match(scriptSrc, /cur\.replace\(\/\^@\[a-zA-Z0-9\._-\]\+\\s\*\/,\s*''\)/);
 });

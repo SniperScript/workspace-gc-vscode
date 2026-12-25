@@ -296,7 +296,7 @@ export class CyberproofHostHub extends EventEmitter {
         await this.postMessageAsUser(
           roomId,
           actorId,
-          `⏰ [Scheduled] ${fullPrompt}`,
+          `[Scheduled] ${fullPrompt}`,
           null,
           sched.channelId || 'general',
         ).catch(() => {});
@@ -997,7 +997,7 @@ export class CyberproofHostHub extends EventEmitter {
       senderType: 'human',
       senderId: userId,
       senderName,
-      content: `📊 Poll: ${cleanQ}`,
+      content: `Poll: ${cleanQ}`,
       poll,
     });
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
@@ -1047,7 +1047,7 @@ export class CyberproofHostHub extends EventEmitter {
       senderType: 'system',
       senderId: null,
       senderName: 'System',
-      content: `⏰ **${sched.createdByName}** scheduled prompt ${sched.modelMention ? `(${sched.modelMention}) ` : ''}"${sched.prompt.slice(0, 90)}"${sched.intervalMinutes > 0 ? ` every ${sched.intervalMinutes}m` : ''}.`,
+      content: `**${sched.createdByName}** scheduled prompt ${sched.modelMention ? `(${sched.modelMention}) ` : ''}"${sched.prompt.slice(0, 90)}"${sched.intervalMinutes > 0 ? ` every ${sched.intervalMinutes}m` : ''}.`,
     });
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: sysMsg });
     return sched;
