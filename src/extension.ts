@@ -28,7 +28,7 @@ import {
 } from './localAiRuntime';
 import { resolveJailedPath } from './security';
 import { WorkspaceGcStore } from './store';
-import { ensureDefaultProjectFolder, runGitAutoSync } from './syncEngine';
+import { ensureDefaultProjectFolder, runGitAutoSync, writeJailedSyncPayloads } from './syncEngine';
 import { buildResolvedTheme } from './themeResolver';
 import { RoomsTreeProvider } from './treeView';
 import type {
@@ -265,7 +265,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const manifestByRoom = new Map<string, ProjectSyncManifest>();
   const syncStatusByRoom = new Map<string, SyncStatus>();
   const syncDebounceTimers = new Map<string, NodeJS.Timeout>();
+  const syncInFlightRooms = new Set<string>();
   treeProvider.setActiveRoomKey(activeRoomKey);
+
+  const emitProjectFilesToSurfaces = (roomKey: string, manifest: ProjectSyncManifest | null, status: SyncStatus) => {
+    for (const s of surfaces) {
+      if ((s.pinnedRoomKey || activeRoomKey) === roomKey) {
+        s.webview.postMessage({ type: 'projectFiles', roomKey, manifest, syncStatus: status });
+      }
+    }
+  };
 
   const getLocalFolderForRoom = (roomKey: string): string => {
     if (roomKey.startsWith('local:')) {
@@ -280,61 +289,87 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   const refreshManifestAndSync = async (roomKey: string, allowAutoPull = true): Promise<ProjectSyncManifest | null> => {
     if (!roomKey) return null;
+    if (syncInFlightRooms.has(roomKey)) {
+      return manifestByRoom.get(roomKey) || null;
+    }
+    syncInFlightRooms.add(roomKey);
     const isRemote = !roomKey.startsWith('local:');
     const localMirrorPath = getLocalFolderForRoom(roomKey);
     const autoSync = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('autoSyncFiles', true);
 
-    syncStatusByRoom.set(roomKey, {
+    const initialStatus: SyncStatus = {
       state: 'syncing',
       localMirrorPath,
       fileCount: manifestByRoom.get(roomKey)?.files.filter((f) => f.type === 'file').length || 0,
       revision: manifestByRoom.get(roomKey)?.revision || 1,
       lastSyncedAt: syncStatusByRoom.get(roomKey)?.lastSyncedAt || '',
-      detail: isRemote ? 'Syncing offline mirror...' : 'Scanning project files...',
-    });
+      detail: isRemote ? 'Fetching file list from Host...' : 'Scanning project files...',
+    };
+    syncStatusByRoom.set(roomKey, initialStatus);
+    emitProjectFilesToSurfaces(roomKey, manifestByRoom.get(roomKey) || null, initialStatus);
 
     try {
-      let detail = 'Up to date';
+      // 1. Fetch manifest FIRST so teammates immediately see all files & can open any file right away!
+      const manifest = await federation.fetchProjectManifest(roomKey);
+      manifestByRoom.set(roomKey, manifest);
+      const totalFiles = manifest.files.filter((f) => f.type === 'file').length;
+
+      if (isRemote && allowAutoPull && autoSync && totalFiles > 0) {
+        const pullingStatus: SyncStatus = {
+          state: 'syncing',
+          localMirrorPath: getLocalFolderForRoom(roomKey),
+          fileCount: totalFiles,
+          revision: manifest.revision,
+          lastSyncedAt: syncStatusByRoom.get(roomKey)?.lastSyncedAt || '',
+          detail: `Syncing ${totalFiles} files to offline copy (click any file to open now)...`,
+        };
+        syncStatusByRoom.set(roomKey, pullingStatus);
+        emitProjectFilesToSurfaces(roomKey, manifest, pullingStatus);
+      }
+
+      // 2. Pull changed/missing files into offline mirror using the already-fetched manifest
+      let detail = totalFiles > 0 ? `Offline copy synced (${totalFiles} files)` : 'Folder is empty';
       if (isRemote && allowAutoPull && autoSync) {
-        const pullRes = await federation.syncPullRemoteRoom(roomKey);
+        const pullRes = await federation.syncPullRemoteRoom(roomKey, undefined, manifest);
         detail =
           pullRes.pulledCount > 0
             ? `Pulled ${pullRes.pulledCount} updated file(s) to offline copy`
             : `Offline copy synced (${pullRes.totalFiles} files)`;
+      } else if (!isRemote) {
+        detail = `Host folder (${totalFiles} files)`;
       }
-      const manifest = await federation.fetchProjectManifest(roomKey);
-      manifestByRoom.set(roomKey, manifest);
+
       const status: SyncStatus = {
         state: 'synced',
         localMirrorPath: getLocalFolderForRoom(roomKey),
-        fileCount: manifest.files.filter((f) => f.type === 'file').length,
+        fileCount: totalFiles,
         revision: manifest.revision,
         lastSyncedAt: new Date().toISOString(),
         detail,
       };
       syncStatusByRoom.set(roomKey, status);
-      for (const s of surfaces) {
-        if ((s.pinnedRoomKey || activeRoomKey) === roomKey) {
-          s.webview.postMessage({ type: 'projectFiles', roomKey, manifest, syncStatus: status });
-        }
-      }
+      emitProjectFilesToSurfaces(roomKey, manifest, status);
       return manifest;
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Sync failed';
+      const friendlyDetail = /404|Endpoint not found/i.test(rawMsg)
+        ? 'Host needs to update Workspace (XC) to v0.5.2+ to share files.'
+        : /abort/i.test(rawMsg)
+          ? 'Sync timed out — click Pull Now to retry (or Host can restart tunnel).'
+          : rawMsg;
       const status: SyncStatus = {
         state: 'error',
         localMirrorPath,
-        fileCount: 0,
-        revision: 0,
+        fileCount: manifestByRoom.get(roomKey)?.files.filter((f) => f.type === 'file').length || 0,
+        revision: manifestByRoom.get(roomKey)?.revision || 0,
         lastSyncedAt: new Date().toISOString(),
-        detail: err instanceof Error ? err.message : 'Sync failed',
+        detail: friendlyDetail,
       };
       syncStatusByRoom.set(roomKey, status);
-      for (const s of surfaces) {
-        if ((s.pinnedRoomKey || activeRoomKey) === roomKey) {
-          s.webview.postMessage({ type: 'projectFiles', roomKey, manifest: manifestByRoom.get(roomKey) || null, syncStatus: status });
-        }
-      }
-      return null;
+      emitProjectFilesToSurfaces(roomKey, manifestByRoom.get(roomKey) || null, status);
+      return manifestByRoom.get(roomKey) || null;
+    } finally {
+      syncInFlightRooms.delete(roomKey);
     }
   };
 
@@ -931,13 +966,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (!relPath) return;
           let localDir = getLocalFolderForRoom(roomKey);
           if (!roomKey.startsWith('local:')) {
-            if (!localDir) {
-              const pull = await federation.syncPullRemoteRoom(roomKey);
-              localDir = pull.localMirrorPath;
-            } else {
+            const rec = store.getJoinedRemoteRoom(roomKey);
+            if (!localDir && rec) {
+              localDir = ensureDefaultProjectFolder(rec.cachedName || 'project', rec.remoteRoomId.slice(-5));
+              store.setRemoteRoomLocalFolder(roomKey, localDir);
+            }
+            if (localDir) {
+              fs.mkdirSync(localDir, { recursive: true });
               const targetLocal = resolveJailedPath(localDir, relPath);
               if (!fs.existsSync(targetLocal)) {
-                await federation.syncPullRemoteRoom(roomKey);
+                // Fast-path: fetch ONLY this single file on demand so opening is instant even during a full sync!
+                const payload = await federation.readProjectFile(roomKey, relPath);
+                writeJailedSyncPayloads(localDir, [payload]);
               }
             }
           }

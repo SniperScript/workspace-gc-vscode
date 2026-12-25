@@ -535,9 +535,10 @@ export class FederationManager extends EventEmitter {
   async syncPullRemoteRoom(
     roomKey: string,
     overrideLocalFolder?: string,
+    preloadedManifest?: ProjectSyncManifest,
   ): Promise<{ localMirrorPath: string; pulledCount: number; totalFiles: number; revision: number }> {
     if (roomKey.startsWith('local:')) {
-      const manifest = await this.fetchProjectManifest(roomKey);
+      const manifest = preloadedManifest || (await this.fetchProjectManifest(roomKey));
       const room = this.store.getHostedRoom(roomKey.slice('local:'.length));
       return {
         localMirrorPath: room?.folderPath || '',
@@ -557,7 +558,7 @@ export class FederationManager extends EventEmitter {
     }
     fs.mkdirSync(localDir, { recursive: true });
 
-    const manifest = await client.fetchFilesManifest();
+    const manifest = preloadedManifest || (await client.fetchFilesManifest());
     const { pathsToPull, dirsToEnsure } = computePathsToPull(manifest, localDir);
     for (const d of dirsToEnsure) {
       try {
@@ -567,9 +568,28 @@ export class FederationManager extends EventEmitter {
       }
     }
 
+    // Batch by BOTH file count (<=15) AND size (<=1.5 MB) so tunnel requests stay fast and never exceed body limits!
+    const sizeByPath = new Map<string, number>();
+    for (const f of manifest.files) {
+      if (f.type === 'file') sizeByPath.set(f.path, f.size || 0);
+    }
+    const batches: string[][] = [];
+    let curBatch: string[] = [];
+    let curBytes = 0;
+    for (const rel of pathsToPull) {
+      const sz = sizeByPath.get(rel) || 0;
+      if (curBatch.length >= 15 || (curBatch.length > 0 && curBytes + sz > 1_500_000)) {
+        batches.push(curBatch);
+        curBatch = [];
+        curBytes = 0;
+      }
+      curBatch.push(rel);
+      curBytes += sz;
+    }
+    if (curBatch.length > 0) batches.push(curBatch);
+
     let pulledCount = 0;
-    for (let i = 0; i < pathsToPull.length; i += 40) {
-      const chunk = pathsToPull.slice(i, i + 40);
+    for (const chunk of batches) {
       const batch = await client.pullSyncBatch(chunk);
       const res = writeJailedSyncPayloads(localDir, batch.files || []);
       pulledCount += res.written.length;

@@ -31,12 +31,16 @@ export async function fetchWithTunnelRetry(
   url: string,
   init: RequestInit,
   attempts = 3,
+  timeoutMs = 15_000,
 ): Promise<Response> {
   const delays = [600, 1400, 2200];
   let lastErr: unknown = null;
   for (let i = 0; i < attempts; i += 1) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const resp = await fetch(url, init);
+      const resp = await fetch(url, { ...init, signal: init.signal || ctrl.signal });
+      clearTimeout(timer);
       if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && i < attempts - 1) {
         await new Promise((r) => setTimeout(r, delays[i] || 1200));
         continue;
@@ -48,10 +52,11 @@ export async function fetchWithTunnelRetry(
       }
       return resp;
     } catch (err) {
+      clearTimeout(timer);
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       if (/HTTP 50[234]/.test(msg)) throw err;
-      if (i < attempts - 1 && /(fetch failed|ECONNRESET|UND_ERR_SOCKET|timeout|aborted)/i.test(msg)) {
+      if (i < attempts - 1 && /(fetch failed|ECONNRESET|UND_ERR_SOCKET|timeout|abort)/i.test(msg)) {
         await new Promise((r) => setTimeout(r, delays[i] || 1200));
         continue;
       }
