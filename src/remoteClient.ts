@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.9.4',
+    'User-Agent': 'workspace-gc-vscode/0.9.5',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -47,7 +47,7 @@ export async function fetchWithTunnelRetry(
       }
       if (resp.status === 502 || resp.status === 503 || resp.status === 504) {
         throw new Error(
-          `Host tunnel returned HTTP ${resp.status} (tunnel expired or busy). Ask the Host to click Invite → Go Live (Serveo SSH) and share a fresh Secure Invite Token.`,
+          `Host tunnel returned HTTP ${resp.status} (relay busy or expired). Ask the Host to click Invite -> Go Live (Auto / Cloudflared) and send a fresh Secure Invite Token.`,
         );
       }
       return resp;
@@ -614,6 +614,32 @@ export class RemoteRoomClient extends EventEmitter {
     ).catch(() => {});
   }
 
+  async forceStopRoom(): Promise<{ stoppedStreams: number; cancelledApprovals: number }> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/force-stop`,
+      { method: 'POST', headers: buildHeaders(this.record.memberToken) },
+      1,
+      8000,
+    );
+    if (!resp.ok) return { stoppedStreams: 0, cancelledApprovals: 0 };
+    return (await resp.json()) as { stoppedStreams: number; cancelledApprovals: number };
+  }
+
+  async cancelApproval(approvalId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/${encodeURIComponent(approvalId)}/cancel`,
+      { method: 'POST', headers: buildHeaders(this.record.memberToken) },
+      1,
+      8000,
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Cancel approval failed (${resp.status})`);
+    }
+  }
+
   sendTyping(isTyping: boolean, channelId = 'general'): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'typing', isTyping, channelId }));
@@ -1065,7 +1091,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.9.4',
+        'User-Agent': 'workspace-gc-vscode/0.9.5',
       },
     });
     this.ws = ws;

@@ -68,7 +68,7 @@ export const ROOM_TOOL_SPECS = [
   {
     name: 'write_file',
     description:
-      'Create or update a file in a bound project folder. Optionally specify target_users (e.g. ["self"], ["host"], ["@Teammate"], or ["all"]) to request execution on specific teammates’ machines (each target must approve).',
+      'Create or update a file in the shared bound project folder (auto-synced to all teammates). Omit target_users unless the user explicitly asks to execute on a specific teammate’s PC.',
     parameters: {
       type: 'object',
       properties: {
@@ -77,7 +77,7 @@ export const ROOM_TOOL_SPECS = [
         target_users: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional target machines: ["self"], ["host"], ["@Name"], or ["all"].',
+          description: 'ONLY use if the user explicitly names a specific teammate PC (e.g. ["@Name"]). Omit for normal shared project writes.',
         },
       },
       required: ['path', 'content'],
@@ -1077,8 +1077,8 @@ function buildSystemPrompt(
     '1. Never prefix your response with "[Model Name]:".',
     '2. Read real files via tools before making claims about the project — never guess or hallucinate file contents.',
     '3. When asked to create, edit, patch, read, list, search, move, delete files, or run commands in the project folder, ALWAYS invoke the matching tool (`write_file`, `patch_file`, `read_file`, `list_files`, `delete_file`, `create_directory`, `move_file`, `run_command`).',
-    '4. NEVER claim you created, edited, saved, or deleted a file unless you ACTUALLY invoked a tool in this turn and received `ok: true`. Printing code in a markdown block does NOT save it to disk.',
-    '5. Always use the exact filename and path requested by the user.',
+    '4. NEVER claim you created, edited, saved, cleared, or deleted a file — and NEVER say "I will write/clear..." and stop — unless you ACTUALLY invoked a tool in this turn and received `ok: true`. Printing code in a markdown block does NOT save it to disk.',
+    '5. Always use the exact filename and path requested by the user, and NEVER invent fake timestamps or dates. Omit `target_users` for normal shared project edits.',
     '6. Keep responses concise, technical, and clear.',
     folderCtx,
     notes ? `Shared Room Notes:\n${notes}` : '',
@@ -2184,23 +2184,29 @@ export async function runOpenAiCompatLoop(opts: {
     }
 
     if (calls.length === 0) {
-      // Unconditional anti-hallucination guardrail: NEVER let a model claim it created/edited/deleted a file with 0 tool calls!
-      const modelClaimedDone =
-        /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|updated|modified|deleted|removed|made|patched)\b/i.test(msgContent) ||
+      // Unconditional anti-hallucination guardrail: NEVER let a model claim or promise it wrote/cleared/saved a file with 0 tool calls!
+      const lastUserText = [...opts.history].reverse().find((h) => h.role === 'user')?.text || '';
+      const userAskedFileWrite =
+        /\b(write|save|create|make|clear|empty|update|edit|patch|delete|remove|append|log)\b/i.test(lastUserText) &&
+        (/\.[a-z0-9]{1,6}\b/i.test(lastUserText) || /\b(file|log|script|code|folder|directory)\b/i.test(lastUserText));
+      const modelClaimedOrPromised =
+        /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|cleared|updated|modified|deleted|removed|made|patched)\b/i.test(msgContent) ||
+        /\b(i'll|i will|let me|understood\.?\s+i\s+will|sure,?\s+i'll)\s+(create|write|save|clear|empty|update|edit|modify|delete|remove|patch|log)\b/i.test(msgContent) ||
         /\bcreated\s+(a\s+)?(new\s+)?[^\n]*file/i.test(msgContent) ||
-        /\bthis will create\s+/i.test(msgContent);
-      if (opts.hasFolder && totalToolsExecuted === 0 && modelClaimedDone) {
+        /\bthis will create\s+/i.test(msgContent) ||
+        (userAskedFileWrite && /```[\s\S]+```/.test(msgContent));
+      if (opts.hasFolder && totalToolsExecuted === 0 && modelClaimedOrPromised) {
         if (nudgesUsed < 2) {
           nudgesUsed += 1;
-          opts.thoughts.push(`Verification guardrail caught unexecuted file claim (nudge ${nudgesUsed}/2)`);
+          opts.thoughts.push(`Verification guardrail caught unexecuted file claim/promise (nudge ${nudgesUsed}/2)`);
           messages.push({
             role: 'user',
             content:
-              'SYSTEM ERROR: ZERO tools were executed, so NOTHING was created or changed on disk. Do NOT write bash commands or explain what you did. Reply with ONLY this exact XML+JSON format:\n<tool_call>\n{"name": "write_file", "arguments": {"path": "exact_filename.ext", "content": "file content here"}}\n</tool_call>',
+              'SYSTEM ERROR: ZERO tools were executed, so NOTHING was written, cleared, or saved on disk. Do NOT say "I will write..." or print a markdown code block. Call `write_file` NOW (omit `target_users`) using ONLY this exact XML+JSON format:\n<tool_call>\n{"name": "write_file", "arguments": {"path": "exact_filename.ext", "content": "file content here"}}\n</tool_call>',
           });
           continue;
         }
-        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> **Verification:** No file tool actually ran on disk — nothing was created. Try phrasing as \`@local-coder create <filename> with <content>\`, click **Save** on a code block, or use \`@neon\`.`;
+        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> **Verification:** No file tool actually ran on disk — nothing was saved. Click **Save** on the code block above, or try \`@neon\`.`;
         return {
           content: warned,
           thoughts: opts.thoughts.join('\n'),

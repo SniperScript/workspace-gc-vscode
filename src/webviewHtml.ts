@@ -2827,7 +2827,12 @@ export function buildChatWebviewHtml(): string {
               + '<button class="btn-sec" data-preview-appr="' + esc(a.id) + '">View Diff</button>'
               + '<button class="btn-danger" data-deny="' + esc(a.id) + '">Deny</button>'
               + '</div>'
-            : '<div class="muted">Waiting for <strong>' + esc(a.targetName) + '</strong> to approve on their VS Code...</div>')
+            : '<div class="row-between" style="margin-top:6px;">'
+              + '<span class="muted">Waiting for <strong>' + esc(a.targetName) + '</strong> to approve on their VS Code...</span>'
+              + (isAmAdmin() || a.triggeredByUserId === state.myUserId
+                ? '<button class="btn-danger" data-cancel-appr="' + esc(a.id) + '" style="padding:3px 9px;font-size:0.84em;">' + ico('stop', 10) + ' Cancel / Force Stop</button>'
+                : '')
+              + '</div>')
           + '</div>';
       }
 
@@ -2855,17 +2860,33 @@ export function buildChatWebviewHtml(): string {
       const bundle = state.bundle;
       const st = (bundle && bundle.status) || { state: 'idle', detail: '' };
       const typingNames = Object.values(typingPeers).map((t) => t.name);
+      const hasPendingApprovals = Boolean(bundle && Array.isArray(bundle.approvals) && bundle.approvals.some((a) => a.status === 'pending'));
+      const hasActiveTasks = Boolean((st.state !== 'idle' && st.detail) || Object.keys(liveStreams).length > 0 || hasPendingApprovals);
       const statusMsg = typingNames.length
         ? typingNames.join(', ') + (typingNames.length === 1 ? ' is typing...' : ' are typing...')
-        : (st.state !== 'idle' && st.detail ? st.detail : '');
-      return statusMsg
-        ? '<div class="status-line"><span><span class="pulse-dot"></span> ' + esc(statusMsg) + '</span></div>'
-        : '';
+        : (st.state !== 'idle' && st.detail ? st.detail : (hasPendingApprovals ? 'Pending permission request waiting...' : ''));
+      if (!statusMsg && !hasActiveTasks) return '';
+      return '<div class="status-line" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">'
+        + '<span><span class="pulse-dot"></span> ' + esc(statusMsg || 'AI task running...') + '</span>'
+        + (hasActiveTasks
+          ? '<button class="stop-stream-btn" id="btnForceStopAll" data-tip="Force-stop all ongoing AI tasks &amp; cancel stuck approvals (/stop)">' + ico('stop', 10) + ' Force Stop</button>'
+          : '')
+        + '</div>';
     }
 
     function updateStatusLineOnly() {
       const host = document.getElementById('statusLineHost');
-      if (host) host.innerHTML = renderStatusLineHtml();
+      if (host) {
+        host.innerHTML = renderStatusLineHtml();
+        const btn = document.getElementById('btnForceStopAll');
+        if (btn) {
+          btn.addEventListener('click', () => {
+            liveStreams = {};
+            vscode.postMessage({ type: 'forceStopAll' });
+            render();
+          });
+        }
+      }
     }
 
     function updateLiveStreamOnly() {
@@ -3214,6 +3235,7 @@ export function buildChatWebviewHtml(): string {
     }
 
     const SLASH_COMMANDS = [
+      { mention: '/stop', label: 'Force-stop all ongoing AI tasks & stuck approvals', provider: 'command' },
       { mention: '/diff', label: 'Insert current unstaged Git diff into chat', provider: 'command' },
       { mention: '/git', label: 'Insert current Git branch & status into chat', provider: 'command' },
       { mention: '/files', label: 'Open Shared Project Files drawer', provider: 'command' },
@@ -3332,6 +3354,7 @@ export function buildChatWebviewHtml(): string {
 
     function runSlashCommand(cmd) {
       const clean = cmd.toLowerCase().trim();
+      if (clean === '/stop') { liveStreams = {}; vscode.postMessage({ type: 'forceStopAll' }); render(); return true; }
       if (clean === '/diff') { vscode.postMessage({ type: 'insertGitSnippet', mode: 'diff' }); return true; }
       if (clean === '/git') { vscode.postMessage({ type: 'insertGitSnippet', mode: 'status' }); return true; }
       if (clean === '/files') { drawer = 'files'; vscode.postMessage({ type: 'refreshFiles' }); render(); return true; }
@@ -3740,6 +3763,21 @@ export function buildChatWebviewHtml(): string {
       document.querySelectorAll('[data-stop-stream]').forEach((btn) => {
         btn.addEventListener('click', () => {
           vscode.postMessage({ type: 'stopAiStream', streamId: btn.getAttribute('data-stop-stream') });
+        });
+      });
+
+      const btnForceStopAll = document.getElementById('btnForceStopAll');
+      if (btnForceStopAll) {
+        btnForceStopAll.addEventListener('click', () => {
+          liveStreams = {};
+          vscode.postMessage({ type: 'forceStopAll' });
+          render();
+        });
+      }
+
+      document.querySelectorAll('[data-cancel-appr]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'cancelApproval', approvalId: btn.getAttribute('data-cancel-appr') });
         });
       });
 

@@ -1938,6 +1938,35 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           } else if (streamId) {
             await federation.cancelStream(roomKey, streamId);
           }
+        } else if (msg.type === 'forceStopAll' && roomKey) {
+          let localStopped = 0;
+          for (const [sid, ctrl] of [...localStreamControllers.entries()]) {
+            try {
+              ctrl.abort();
+            } catch {
+              // ignore
+            }
+            localStreamControllers.delete(sid);
+            localStopped += 1;
+          }
+          const remoteRes = await federation.forceStopRoom(roomKey).catch(() => ({
+            stoppedStreams: 0,
+            cancelledApprovals: 0,
+          }));
+          const totalStopped = localStopped + remoteRes.stoppedStreams;
+          const totalAppr = remoteRes.cancelledApprovals;
+          surface.webview.postMessage({
+            type: 'toast',
+            message:
+              totalStopped || totalAppr
+                ? `Force-stopped ${totalStopped} AI task${totalStopped === 1 ? '' : 's'} and cancelled ${totalAppr} pending approval${totalAppr === 1 ? '' : 's'}.`
+                : 'No active tasks or pending approvals to stop.',
+          });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'cancelApproval' && roomKey) {
+          await federation.cancelApproval(roomKey, String(msg.approvalId || ''));
+          surface.webview.postMessage({ type: 'toast', message: 'Cancelled pending permission request.' });
+          await broadcastAllSurfaces(false);
           surface.webview.postMessage({ type: 'toast', message: 'Stopping AI generation...' });
         } else if (msg.type === 'clearSoloChat' && roomKey) {
           store.clearSoloMessages(roomKey);

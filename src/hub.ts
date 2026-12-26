@@ -1447,6 +1447,86 @@ export class CyberproofHostHub extends EventEmitter {
     return true;
   }
 
+  cancelApprovalAsActor(roomId: string, actorUserId: string, approvalId: string): RoomApproval | null {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) return null;
+    const list = this.opts.store.listApprovals(roomId);
+    const target = list.find((a) => a.id === approvalId);
+    if (!target || target.status !== 'pending') return null;
+    const isAdminOrHost =
+      actorUserId === room.hostUserId || (room.adminUserIds || []).includes(actorUserId);
+    const isInvolved =
+      actorUserId === target.targetUserId || actorUserId === target.triggeredByUserId;
+    if (!isAdminOrHost && !isInvolved) {
+      throw new Error('Only the Host, an Admin, or the requester can cancel this approval.');
+    }
+    const updated = this.opts.store.decideApproval(roomId, approvalId, 'denied', 'Cancelled / Force-stopped.');
+    if (!updated) return null;
+    this.broadcastToChannel(roomId, updated.channelId || 'general', {
+      type: 'approval_updated',
+      approval: updated,
+    });
+    const waiter = this.pendingApprovals.get(approvalId);
+    if (waiter && waiter.roomId === roomId) {
+      this.pendingApprovals.delete(approvalId);
+      waiter.resolve({ decision: 'denied', output: 'Cancelled / Force-stopped by user.' });
+    }
+    return updated;
+  }
+
+  forceStopRoomProcesses(
+    roomId: string,
+    actorName = 'User',
+  ): { stoppedStreams: number; cancelledApprovals: number } {
+    let stoppedStreams = 0;
+    for (const [sid, entry] of [...this.activeStreamControllers.entries()]) {
+      if (entry.roomId !== roomId) continue;
+      try {
+        entry.controller.abort();
+      } catch {
+        // ignore
+      }
+      this.activeStreamControllers.delete(sid);
+      stoppedStreams += 1;
+      this.broadcastToChannel(roomId, entry.channelId, {
+        type: 'message_stream',
+        roomId,
+        channelId: entry.channelId,
+        streamId: sid,
+        senderName: entry.senderName,
+        text: '',
+        done: true,
+      });
+    }
+
+    let cancelledApprovals = 0;
+    const pendingList = this.opts.store.listApprovals(roomId).filter((a) => a.status === 'pending');
+    for (const a of pendingList) {
+      const updated = this.opts.store.decideApproval(roomId, a.id, 'denied', `Force-stopped by ${actorName}.`);
+      if (updated) {
+        cancelledApprovals += 1;
+        this.broadcastToChannel(roomId, updated.channelId || 'general', {
+          type: 'approval_updated',
+          approval: updated,
+        });
+      }
+      const waiter = this.pendingApprovals.get(a.id);
+      if (waiter && waiter.roomId === roomId) {
+        this.pendingApprovals.delete(a.id);
+        waiter.resolve({ decision: 'denied', output: `Force-stopped by ${actorName}.` });
+      }
+    }
+
+    const activeMap = this.activeAiRuns.get(roomId);
+    if (activeMap) {
+      stoppedStreams = Math.max(stoppedStreams, activeMap.size);
+      activeMap.clear();
+    }
+    this.setRoomStatus(roomId, 'idle', '');
+    this.emit('changed', roomId, { type: 'force_stopped', stoppedStreams, cancelledApprovals });
+    return { stoppedStreams, cancelledApprovals };
+  }
+
   private matchMentionedModel(models: AiModelDescriptor[], text: string): AiModelDescriptor | null {
     if (!models.length) return null;
     const lower = text.toLowerCase();
@@ -1548,7 +1628,12 @@ export class CyberproofHostHub extends EventEmitter {
       const token = String(raw || '').trim().toLowerCase().replace(/^@/, '');
       if (!token) continue;
       if (token === 'all' || token === '*') {
-        for (const m of room.members) resolved.add(m);
+        // Never block on disconnected/offline peers — only target Host + currently online teammates
+        const onlineSet = new Set(this.getOnlineUserIdsForRoom(roomId));
+        resolved.add(room.hostUserId);
+        for (const m of room.members) {
+          if (onlineSet.has(m)) resolved.add(m);
+        }
       } else if (token === 'host') {
         resolved.add(room.hostUserId);
       } else if (token === 'self') {
@@ -2288,6 +2373,25 @@ export class CyberproofHostHub extends EventEmitter {
       const streamId = decodeURIComponent(sub.slice('streams/'.length, -'/cancel'.length));
       const cancelled = this.cancelStream(roomId, streamId);
       sendJson(res, 200, { cancelled });
+      return;
+    }
+
+    if (method === 'POST' && sub === 'force-stop') {
+      const actor = this.opts.store.getUser(claims.userId);
+      const resStop = this.forceStopRoomProcesses(roomId, actor?.name || 'Member');
+      sendJson(res, 200, resStop);
+      return;
+    }
+
+    const cancelApprMatch = sub.match(/^approvals\/([^/]+)\/cancel$/);
+    if (method === 'POST' && cancelApprMatch) {
+      const apprId = decodeURIComponent(cancelApprMatch[1]);
+      try {
+        const approval = this.cancelApprovalAsActor(roomId, claims.userId, apprId);
+        sendJson(res, 200, { approval });
+      } catch (err) {
+        sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
       return;
     }
 

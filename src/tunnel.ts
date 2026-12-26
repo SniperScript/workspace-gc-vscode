@@ -1,18 +1,48 @@
 import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import type { TunnelProviderName, TunnelStatus } from './types';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const localtunnel = require('localtunnel');
 
-function hasBinary(name: string): boolean {
+function resolveBinary(name: string): string | null {
   try {
     const cmd = process.platform === 'win32' ? 'where' : 'which';
-    execFileSync(cmd, [name], { stdio: 'ignore' });
-    return true;
+    const out = execFileSync(cmd, [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const first = out.split(/\r?\n/)[0]?.trim();
+    if (first && fs.existsSync(first)) return first;
   } catch {
-    return false;
+    // fallback to common user/system bin paths (VS Code extension host often strips ~/.local/bin from PATH)
   }
+  const home = os.homedir();
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(home, 'AppData', 'Local', 'Programs', name, `${name}.exe`),
+          path.join(home, '.local', 'bin', `${name}.exe`),
+        ]
+      : [
+          path.join(home, '.local', 'bin', name),
+          path.join(home, 'bin', name),
+          `/usr/local/bin/${name}`,
+          `/opt/homebrew/bin/${name}`,
+          `/usr/bin/${name}`,
+        ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function hasBinary(name: string): boolean {
+  return Boolean(resolveBinary(name));
 }
 
 export async function verifyTunnelHealth(baseUrl: string, retries = 3): Promise<boolean> {
@@ -24,7 +54,7 @@ export async function verifyTunnelHealth(baseUrl: string, retries = 3): Promise<
       const res = await fetch(`${clean}/api/health`, {
         headers: {
           'bypass-tunnel-reminder': 'true',
-          'User-Agent': 'workspace-gc-vscode/0.9.4',
+          'User-Agent': 'workspace-gc-vscode/0.9.5',
         },
         signal: ctrl.signal,
       });
@@ -85,7 +115,7 @@ export class TunnelController {
       if (!ok && this.state.status === 'running' && !this.restarting && this.lastPort > 0) {
         this.restarting = true;
         try {
-          await this.start(this.lastPort, this.lastOnUpdate, this.lastPreferred);
+          await this.start(this.lastPort, this.lastOnUpdate, this.lastPreferred, true);
         } finally {
           this.restarting = false;
         }
@@ -123,8 +153,10 @@ export class TunnelController {
     port: number,
     onUpdate?: (st: TunnelStatus) => void,
     preferred: TunnelProviderName = 'auto',
+    forceRestart = false,
   ): Promise<TunnelStatus> {
     if (
+      !forceRestart &&
       this.state.status === 'running' &&
       this.state.publicUrl &&
       (preferred === 'auto' || this.state.provider === preferred)
@@ -142,24 +174,27 @@ export class TunnelController {
     const emit = () => onUpdate?.(this.getState());
     const nullKnownHosts = process.platform === 'win32' ? 'NUL' : '/dev/null';
 
-    const order: Array<'localtunnel' | 'serveo' | 'localhost.run' | 'cloudflared'> =
+    // Prefer Cloudflared first in auto mode (reliable HTTPS + WebSockets, virtually zero HTTP 503s unlike localtunnel!)
+    const order: Array<'cloudflared' | 'serveo' | 'localhost.run' | 'localtunnel'> =
       preferred === 'cloudflared'
-        ? ['cloudflared', 'localtunnel', 'serveo', 'localhost.run']
+        ? ['cloudflared', 'serveo', 'localhost.run', 'localtunnel']
         : preferred === 'serveo'
-          ? ['serveo', 'localtunnel', 'localhost.run', 'cloudflared']
+          ? ['serveo', 'cloudflared', 'localhost.run', 'localtunnel']
           : preferred === 'localhost.run'
-            ? ['localhost.run', 'localtunnel', 'serveo']
+            ? ['localhost.run', 'cloudflared', 'serveo', 'localtunnel']
             : preferred === 'localtunnel'
-              ? ['localtunnel', 'serveo', 'localhost.run', 'cloudflared']
-              : ['localtunnel', 'serveo', 'localhost.run', 'cloudflared'];
+              ? ['localtunnel', 'cloudflared', 'serveo', 'localhost.run']
+              : ['cloudflared', 'serveo', 'localhost.run', 'localtunnel'];
 
     let lastError = 'Could not open public internet tunnel.';
 
     for (const provider of order) {
-      if (provider === 'serveo' && hasBinary('ssh')) {
+      const sshBin = resolveBinary('ssh');
+      const cfBin = resolveBinary('cloudflared');
+      if (provider === 'serveo' && sshBin) {
         const res = await this.spawnProvider(
           'serveo',
-          'ssh',
+          sshBin,
           [
             '-T',
             '-o',
@@ -184,10 +219,10 @@ export class TunnelController {
           return this.getState();
         }
         lastError = res.error;
-      } else if (provider === 'cloudflared' && hasBinary('cloudflared')) {
+      } else if (provider === 'cloudflared' && cfBin) {
         const res = await this.spawnProvider(
           'cloudflared',
-          'cloudflared',
+          cfBin,
           ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
           /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i,
           emit,

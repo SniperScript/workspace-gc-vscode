@@ -443,6 +443,25 @@ export class FederationManager extends EventEmitter {
     if (client) await client.cancelStream(streamId);
   }
 
+  async forceStopRoom(roomKey: string): Promise<{ stoppedStreams: number; cancelledApprovals: number }> {
+    if (roomKey.startsWith('local:')) {
+      return this.hub.forceStopRoomProcesses(roomKey.slice('local:'.length), this.getLocalUser().name);
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) return { stoppedStreams: 0, cancelledApprovals: 0 };
+    return client.forceStopRoom();
+  }
+
+  async cancelApproval(roomKey: string, approvalId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.cancelApprovalAsActor(roomKey.slice('local:'.length), this.getLocalUser().id, approvalId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.cancelApproval(approvalId);
+  }
+
   sendTyping(roomKey: string, isTyping: boolean, channelId = 'general'): void {
     if (!roomKey.startsWith('local:')) {
       this.remoteClients.get(roomKey)?.sendTyping(isTyping, channelId);

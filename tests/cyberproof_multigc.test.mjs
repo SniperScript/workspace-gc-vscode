@@ -2279,3 +2279,124 @@ test('14. v0.9.3: Mini Snowplow Truck, Reworked Geometric XC Logo & Full Cross-G
   assert.ok(logoSvg.includes('<circle'), 'Logo should include clean geometric orbital dot');
   assert.ok(logoSvg.includes('currentColor'), 'Logo must inherit VS Code Activity Bar icon color');
 });
+
+test('15. v0.9.5: Force Stop Processes, Stuck Peer Approval Cancel & Future-Tense Save-Log Guardrail', async () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const { runOpenAiCompatLoop } = require('../out/ai.js');
+
+  // 1. Webview includes Force Stop button, stuck-approval cancel button, and /stop slash command
+  const html = buildChatWebviewHtml();
+  for (const tok of ['btnForceStopAll', 'data-cancel-appr', "mention: '/stop'", 'forceStopAll']) {
+    assert.ok(html.includes(tok), `Expected "${tok}" in v0.9.5 webview HTML`);
+  }
+
+  // 2. Future-tense "Sure, I'll write general.log..." with code block triggers nudge & executes write_file!
+  let stepCount = 0;
+  const mockLocal = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      stepCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (stepCount === 1) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Sure, I\'ll write the general.log file with the latest messages. Here\'s the content:\n```code\nhello log\n```',
+                },
+              },
+            ],
+          }),
+        );
+      } else if (stepCount === 2) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '<tool_call>\n{"name": "write_file", "arguments": {"path": "general.log", "content": "saved real log"}}\n</tool_call>',
+                },
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'Saved general.log.' } }],
+          }),
+        );
+      }
+    });
+  });
+  await new Promise((r) => mockLocal.listen(0, '127.0.0.1', r));
+  const written = [];
+  try {
+    const port = mockLocal.address().port;
+    const out = await runOpenAiCompatLoop({
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: '',
+      modelId: 'local-coder',
+      systemPrompt: 'sys',
+      history: [{ role: 'user', text: '@local-coder write the general.log for me first' }],
+      hasFolder: true,
+      invokeTool: async (name, args) => {
+        written.push({ name, args });
+        return { ok: true, output: 'Wrote general.log' };
+      },
+      thoughts: [],
+      onStatus: () => {},
+    });
+    assert.equal(written.length, 1);
+    assert.equal(written[0].name, 'write_file');
+    assert.equal(written[0].args.path, 'general.log');
+    assert.equal(out.content, 'Saved general.log.');
+  } finally {
+    await new Promise((r) => mockLocal.close(r));
+  }
+
+  // 3. forceStopRoomProcesses cancels stuck pending peer approvals immediately
+  const hostDir = mkTempDir('v95-host');
+  const s = new WorkspaceGcStore(hostDir);
+  const h = new CyberproofHostHub({
+    store: s,
+    preferredPort: 0,
+    getSecrets: async () => emptySecrets(),
+    getAiConfig: () => ({
+      ollamaUrl: 'http://127.0.0.1:65530',
+      lmStudioUrl: 'http://127.0.0.1:65530/v1',
+      customOpenAiUrl: '',
+      customOpenAiModel: '',
+      googleCloudProject: '',
+    }),
+    getRequireSelfApproval: () => true,
+    isWorkspaceTrusted: () => true,
+  });
+  const fed = new FederationManager(s, h);
+  try {
+    await fed.initialize('OwnerV95');
+    const room = fed.createHostedRoom({ name: 'ForceStopGC' });
+    const fakeAppr = s.createApproval(room.id, {
+      channelId: 'general',
+      modelLabel: 'Local Coder',
+      triggeredByUserId: fed.getLocalUser().id,
+      triggeredByName: 'OwnerV95',
+      targetUserId: 'peer_offline',
+      targetName: 'sahaa',
+      toolName: 'write_file',
+      toolArgs: { path: 'general.log', content: '' },
+      previewDiff: 'write general.log',
+    });
+    assert.equal(s.listApprovals(room.id).filter((a) => a.status === 'pending').length, 1);
+    const stopRes = await fed.forceStopRoom(room.key);
+    assert.equal(stopRes.cancelledApprovals, 1);
+    assert.equal(s.listApprovals(room.id).find((a) => a.id === fakeAppr.id).status, 'denied');
+  } finally {
+    await fed.shutdown();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+  }
+});
