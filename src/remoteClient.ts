@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.9.1',
+    'User-Agent': 'workspace-gc-vscode/0.9.2',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -282,6 +282,7 @@ export class RemoteRoomClient extends EventEmitter {
     channelId = 'general',
     localSenderName = 'You',
     attachments: ChatAttachment[] = [],
+    preferredModelId?: string,
   ): Promise<ChatMessage> {
     const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const optimistic: ChatMessage = {
@@ -314,6 +315,7 @@ export class RemoteRoomClient extends EventEmitter {
           attachments,
           replyToId,
           clientMsgId,
+          preferredModelId,
         }),
       );
       return optimistic;
@@ -326,7 +328,7 @@ export class RemoteRoomClient extends EventEmitter {
       {
         method: 'POST',
         headers: buildHeaders(this.record.memberToken),
-        body: JSON.stringify({ content, attachments, replyToId, channelId, clientMsgId }),
+        body: JSON.stringify({ content, attachments, replyToId, channelId, clientMsgId, preferredModelId }),
       },
     );
     if (!resp.ok) {
@@ -1063,7 +1065,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.9.1',
+        'User-Agent': 'workspace-gc-vscode/0.9.2',
       },
     });
     this.ws = ws;

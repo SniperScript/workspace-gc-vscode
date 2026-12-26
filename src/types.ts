@@ -121,8 +121,25 @@ export interface AiModelDescriptor {
   model: string;
   label: string;
   mention: string;
+  family?: string;
+  effort?: 'low' | 'medium' | 'high' | 'xhigh';
   ready: boolean;
   note: string;
+}
+
+export interface ChannelFileFact {
+  path: string;
+  action: 'created' | 'edited' | 'deleted';
+  by: string;
+  at: string;
+}
+
+export interface RoomChannelMemory {
+  summary: string;
+  fileFacts: ChannelFileFact[];
+  agyConversationIdByModel: Record<string, string>;
+  lastSummarizedCount: number;
+  updatedAt: string;
 }
 
 export interface TokenUsageRecord {
@@ -246,6 +263,7 @@ export interface ProjectSyncManifest {
   revision: number;
   hasGitRemote: boolean;
   files: ProjectFileEntry[];
+  deletedPaths?: string[];
   generatedAt: string;
 }
 

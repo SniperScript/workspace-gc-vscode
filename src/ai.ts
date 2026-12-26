@@ -10,7 +10,9 @@ import type {
   ChatAttachment,
   ChatMessage,
   ProviderSecrets,
+  RoomChannelMemory,
   RoomStatus,
+  ToolEventRecord,
 } from './types';
 
 export interface AiRuntimeConfig {
@@ -917,6 +919,22 @@ export function extractEmbeddedToolCalls(
   return { calls, cleanedText: cleaned.trim() };
 }
 
+function buildMemorySection(memory?: RoomChannelMemory): string {
+  if (!memory) return '';
+  const parts: string[] = [];
+  if (memory.summary && memory.summary.trim()) {
+    parts.push(`## Earlier Conversation Memory\n${memory.summary.trim()}`);
+  }
+  if (Array.isArray(memory.fileFacts) && memory.fileFacts.length > 0) {
+    const facts = memory.fileFacts
+      .slice(-20)
+      .map((f) => `- \`${f.path}\` (${f.action} by ${f.by})`)
+      .join('\n');
+    parts.push(`## Verified Project Files Touched In This Chat\n${facts}`);
+  }
+  return parts.join('\n\n');
+}
+
 function buildSystemPrompt(
   roomName: string,
   folderPath: string,
@@ -925,33 +943,93 @@ function buildSystemPrompt(
   modelLabel: string,
   messages: ChatMessage[],
   catchUpMode: boolean,
+  channelMemory?: RoomChannelMemory,
 ): string {
   const folderCtx = folderPath
-    ? `Bound project folder for this Group Chat ONLY: \`${folderPath}\` (branch \`${branchName}\`). You CANNOT and MUST NOT touch files outside this folder.`
+    ? `Bound project folder for this Group Chat ONLY: \`${folderPath}\` (branch \`${branchName}\`). All edits you make in this folder are automatically synced to every teammate in the Group Chat. You CANNOT and MUST NOT touch files outside this folder.`
     : 'This Group Chat has no bound local folder (discussion & code-snippet mode).';
 
   const completed = summarizeCompletedActions(messages);
   const completedSection = completed.length
     ? `\n## Already Completed Actions (NEVER REPEAT)\n${completed.join('\n')}`
     : '';
+  const memorySection = buildMemorySection(channelMemory);
 
   const mode = catchUpMode
     ? 'You were just added to this Group Chat. Review the conversation history; if there is an unfinished request, help with it, otherwise greet the team concisely.'
-    : 'Respond ONLY to the `[LATEST MESSAGE DIRECTED TO YOU]`. Use earlier messages strictly as background context and NEVER re-run already completed tasks.';
+    : 'Respond ONLY to the `[LATEST MESSAGE DIRECTED TO YOU]`. Use earlier messages and conversation memory strictly as factual context and NEVER re-run already completed tasks.';
 
   return [
     `You are **${modelLabel}**, collaborating inside VS Code Group Chat "${roomName}".`,
     mode,
     'Rules:',
     '1. Never prefix your response with "[Model Name]:".',
-    '2. Read real files via tools before making claims about the project.',
+    '2. Read real files via tools before making claims about the project — never guess or hallucinate file contents.',
     '3. When asked to create, edit, patch, read, list, search, move, delete files, or run commands in the project folder, ALWAYS invoke the matching tool (`write_file`, `patch_file`, `read_file`, `list_files`, `delete_file`, `create_directory`, `move_file`, `run_command`).',
     '4. NEVER claim you created, edited, saved, or deleted a file unless you ACTUALLY invoked a tool in this turn and received `ok: true`. Printing code in a markdown block does NOT save it to disk.',
     '5. Always use the exact filename and path requested by the user.',
     '6. Keep responses concise, technical, and clear.',
     folderCtx,
     notes ? `Shared Room Notes:\n${notes}` : '',
+    memorySection,
     completedSection,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function buildAgyGroundedPrompt(params: {
+  roomName: string;
+  folderPath: string;
+  branchName: string;
+  notes: string;
+  modelLabel: string;
+  messages: ChatMessage[];
+  catchUpMode: boolean;
+  triggerMessageId?: string;
+  channelMemory?: RoomChannelMemory;
+}): string {
+  let relevant = params.messages.filter((m) => m.senderType !== 'system');
+  if (params.triggerMessageId) {
+    const idx = relevant.findIndex(
+      (m) => m.id === params.triggerMessageId || (m.clientMsgId && m.clientMsgId === params.triggerMessageId),
+    );
+    if (idx >= 0) relevant = relevant.slice(0, idx + 1);
+  }
+  const recent = relevant.slice(-24);
+  const transcript = recent
+    .map((m, idx) => {
+      const isLast = idx === recent.length - 1;
+      const body = m.content.length > 2400 && idx < recent.length - 4
+        ? `${m.content.slice(0, 2400)}\n... [truncated]`
+        : m.content;
+      const toolTag =
+        m.senderType === 'ai' && Array.isArray(m.toolEvents) && m.toolEvents.length > 0
+          ? ` [Verified tools: ${m.toolEvents.filter((t) => t.ok).map((t) => t.tool).join(', ')}]`
+          : '';
+      const marker = !params.catchUpMode && isLast && m.senderType === 'human' ? '[LATEST REQUEST] ' : '';
+      return `${marker}${m.senderName}${toolTag}: ${body}`;
+    })
+    .join('\n');
+
+  const latestHuman = [...recent].reverse().find((m) => m.senderType === 'human');
+  const latestClean = (latestHuman?.content || '').replace(/@[a-zA-Z0-9._-]+/g, '').trim();
+  const memorySection = buildMemorySection(params.channelMemory);
+  const completed = summarizeCompletedActions(params.messages);
+
+  return [
+    `You are **${params.modelLabel}** inside VS Code Group Chat "${params.roomName}".`,
+    params.folderPath
+      ? `Bound project folder: \`${params.folderPath}\` (branch \`${params.branchName}\`). Any file edits you make here are automatically synced to every teammate in the Group Chat.`
+      : 'No local project folder is bound (discussion mode).',
+    'Strict grounding rules: Always read existing files before editing or describing them. Never hallucinate past messages, files, or edits. Only report file changes you actually executed on disk in this turn.',
+    params.notes ? `## Shared Room Notes\n${params.notes}` : '',
+    memorySection,
+    completed.length ? `## Already Completed Actions\n${completed.join('\n')}` : '',
+    transcript ? `## Recent Group Chat History\n${transcript}` : '',
+    params.catchUpMode
+      ? 'Review the group chat above and assist with any open task concisely.'
+      : `Respond concisely to the [LATEST REQUEST]: ${latestClean || '(see latest message above)'}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1019,6 +1097,8 @@ export type ToolInvoker = (
 export interface AiRunResult {
   content: string;
   thoughts: string;
+  conversationId?: string;
+  toolEvents?: ToolEventRecord[];
   usage: {
     promptTokens: number;
     completionTokens: number;
@@ -1043,6 +1123,9 @@ export async function runRoomAi(params: {
   cfg: AiRuntimeConfig;
   catchUpMode: boolean;
   triggerMessageId?: string;
+  sessionScope?: string;
+  channelMemory?: RoomChannelMemory;
+  resumeConversationId?: string;
   allowAutoTools?: boolean;
   invokeTool: ToolInvoker;
   onStatus: (state: RoomStatus['state'], detail: string) => void;
@@ -1050,7 +1133,22 @@ export async function runRoomAi(params: {
   vsCodeLm?: VsCodeLmBridge;
   signal?: AbortSignal;
 }): Promise<AiRunResult> {
-  const { model, messages, secrets, cfg, catchUpMode, triggerMessageId, allowAutoTools, invokeTool, onStatus, onStreamDelta, signal } = params;
+  const {
+    model,
+    messages,
+    secrets,
+    cfg,
+    catchUpMode,
+    triggerMessageId,
+    sessionScope,
+    channelMemory,
+    resumeConversationId,
+    allowAutoTools,
+    invokeTool,
+    onStatus,
+    onStreamDelta,
+    signal,
+  } = params;
   const thoughts: string[] = [];
   const hasFolder = Boolean(params.folderPath);
   const systemPrompt = buildSystemPrompt(
@@ -1061,6 +1159,7 @@ export async function runRoomAi(params: {
     model.label,
     messages,
     catchUpMode,
+    channelMemory,
   );
   const history = buildTurns(messages, catchUpMode, triggerMessageId);
 
@@ -1086,27 +1185,34 @@ export async function runRoomAi(params: {
         'Antigravity CLI (`agy`) is not installed yet. Open AI drawer → "Install & Sign In Antigravity CLI" to unlock Gemini Neon, Carbon & your plan quota.',
       );
     }
-    const latest = [...messages].reverse().find((m) => m.senderType === 'human');
-    const contextSnippet = messages
-      .filter((m) => m.senderType !== 'system')
-      .slice(-8)
-      .map((m) => `${m.senderName}: ${m.content}`)
-      .join('\n');
-    const promptText = catchUpMode
-      ? `Review this group chat and assist concisely:\n\n${contextSnippet}`
-      : `${contextSnippet}\n\nRespond to the latest message directed to you concisely: ${(latest?.content || '').replace(/@[a-zA-Z0-9_-]+/g, '').trim()}`;
+    const promptText = buildAgyGroundedPrompt({
+      roomName: params.roomName,
+      folderPath: params.folderPath,
+      branchName: params.branchName,
+      notes: params.notes,
+      modelLabel: model.label,
+      messages,
+      catchUpMode,
+      triggerMessageId,
+      channelMemory,
+    });
     onStatus('thinking', `${model.label} running via Antigravity CLI...`);
     const res = await runAgyCliTurn({
       agyBin,
       modelSlug: model.model,
       cwd: params.folderPath || undefined,
       prompt: promptText,
+      sessionScope,
+      resumeConversationId,
       skipPermissions: Boolean(allowAutoTools),
       onDelta: onStreamDelta,
+      signal,
     });
     return {
       content: res.content,
       thoughts: res.thoughts,
+      conversationId: res.conversationId,
+      toolEvents: res.toolEvents,
       usage: res.usage,
     };
   }
@@ -1144,27 +1250,41 @@ export async function runRoomAi(params: {
       try {
         const agyModels = await discoverAgyCliModels(false);
         if (agyModels.some((m) => m.ready)) {
-          const latest = [...messages].reverse().find((m) => m.senderType === 'human');
-          const contextSnippet = messages
-            .filter((m) => m.senderType !== 'system')
-            .slice(-8)
-            .map((m) => `${m.senderName}: ${m.content}`)
-            .join('\n');
-          const promptText = catchUpMode
-            ? `Review this group chat and assist concisely:\n\n${contextSnippet}`
-            : `${contextSnippet}\n\nRespond to the latest message directed to you concisely: ${(latest?.content || '').replace(/@[a-zA-Z0-9_-]+/g, '').trim()}`;
+          const promptText = buildAgyGroundedPrompt({
+            roomName: params.roomName,
+            folderPath: params.folderPath,
+            branchName: params.branchName,
+            notes: params.notes,
+            modelLabel: model.label,
+            messages,
+            catchUpMode,
+            triggerMessageId,
+            channelMemory,
+          });
           onStatus('thinking', 'Google Antigravity CLI thinking...');
           const res = await runAgyCliTurn({
             agyBin,
             modelSlug: model.model && !model.model.includes('/') ? model.model : undefined,
             cwd: params.folderPath || undefined,
             prompt: promptText,
+            sessionScope,
+            resumeConversationId,
             skipPermissions: Boolean(allowAutoTools),
             onDelta: onStreamDelta,
+            signal,
           });
-          return { content: res.content, thoughts: res.thoughts, usage: res.usage };
+          return {
+            content: res.content,
+            thoughts: res.thoughts,
+            conversationId: res.conversationId,
+            toolEvents: res.toolEvents,
+            usage: res.usage,
+          };
         }
       } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err;
+        }
         thoughts.push(`Antigravity CLI unavailable (${err instanceof Error ? err.message : String(err)}); falling back to Gemini API`);
       }
     }

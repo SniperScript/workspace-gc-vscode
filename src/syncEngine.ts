@@ -221,21 +221,50 @@ export function writeJailedSyncPayloads(
   return { written, deleted };
 }
 
+export function diffProjectManifests(
+  before: ProjectSyncManifest | null,
+  after: ProjectSyncManifest | null,
+): { added: string[]; modified: string[]; deleted: string[] } {
+  const beforeMap = new Map<string, string>();
+  const afterMap = new Map<string, string>();
+  for (const f of before?.files || []) {
+    if (f.type === 'file') beforeMap.set(f.path, f.sha256 || `${f.size}:${f.mtimeMs}`);
+  }
+  for (const f of after?.files || []) {
+    if (f.type === 'file') afterMap.set(f.path, f.sha256 || `${f.size}:${f.mtimeMs}`);
+  }
+  const added: string[] = [];
+  const modified: string[] = [];
+  const deleted: string[] = [];
+  for (const [p, hash] of afterMap.entries()) {
+    if (!beforeMap.has(p)) added.push(p);
+    else if (beforeMap.get(p) !== hash) modified.push(p);
+  }
+  for (const p of beforeMap.keys()) {
+    if (!afterMap.has(p)) deleted.push(p);
+  }
+  return { added, modified, deleted };
+}
+
 export function computePathsToPull(
   remoteManifest: ProjectSyncManifest,
   localFolderPath: string,
-): { pathsToPull: string[]; dirsToEnsure: string[] } {
+  previousSyncedPaths?: Set<string>,
+): { pathsToPull: string[]; dirsToEnsure: string[]; pathsToDelete: string[] } {
   const pathsToPull: string[] = [];
   const dirsToEnsure: string[] = [];
-  if (!localFolderPath) return { pathsToPull, dirsToEnsure };
+  const pathsToDelete: string[] = [];
+  if (!localFolderPath) return { pathsToPull, dirsToEnsure, pathsToDelete };
 
   fs.mkdirSync(localFolderPath, { recursive: true });
 
+  const remoteFileSet = new Set<string>();
   for (const entry of remoteManifest.files) {
     if (entry.type === 'dir') {
       dirsToEnsure.push(entry.path);
       continue;
     }
+    remoteFileSet.add(entry.path);
     try {
       const localPath = resolveJailedPath(localFolderPath, entry.path);
       if (!fs.existsSync(localPath)) {
@@ -250,13 +279,33 @@ export function computePathsToPull(
       // skip invalid path
     }
   }
-  return { pathsToPull, dirsToEnsure };
+
+  const candidateDeletes = new Set<string>(remoteManifest.deletedPaths || []);
+  if (previousSyncedPaths) {
+    for (const prevPath of previousSyncedPaths) {
+      if (!remoteFileSet.has(prevPath)) candidateDeletes.add(prevPath);
+    }
+  }
+  for (const rel of candidateDeletes) {
+    if (remoteFileSet.has(rel) || isSensitiveFilePath(rel)) continue;
+    try {
+      const localPath = resolveJailedPath(localFolderPath, rel);
+      if (fs.existsSync(localPath) && fs.statSync(localPath).isFile()) {
+        pathsToDelete.push(rel);
+      }
+    } catch {
+      // skip invalid path
+    }
+  }
+
+  return { pathsToPull, dirsToEnsure, pathsToDelete };
 }
 
 export function collectLocalPayloadsForPush(
   localFolderPath: string,
   remoteManifest: ProjectSyncManifest | null,
   specificRelPaths?: string[],
+  deletedRelPaths?: string[],
 ): SyncFilePayload[] {
   if (!localFolderPath || !fs.existsSync(localFolderPath)) return [];
 
@@ -272,9 +321,11 @@ export function collectLocalPayloadsForPush(
         .map((f) => f.path);
 
   const out: SyncFilePayload[] = [];
-  for (const rel of targets.slice(0, 120)) {
+  const seen = new Set<string>();
+  for (const rel of targets.slice(0, 400)) {
     const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!cleanRel || isSensitiveFilePath(cleanRel)) continue;
+    if (!cleanRel || seen.has(cleanRel) || isSensitiveFilePath(cleanRel)) continue;
+    seen.add(cleanRel);
     try {
       const full = resolveJailedPath(localFolderPath, cleanRel);
       if (!fs.existsSync(full)) {
@@ -292,6 +343,14 @@ export function collectLocalPayloadsForPush(
       // skip invalid file
     }
   }
+
+  for (const delRel of deletedRelPaths || []) {
+    const cleanRel = delRel.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || seen.has(cleanRel) || isSensitiveFilePath(cleanRel)) continue;
+    seen.add(cleanRel);
+    out.push({ path: cleanRel, content: '', encoding: 'utf8', deleted: true });
+  }
+
   return out;
 }
 

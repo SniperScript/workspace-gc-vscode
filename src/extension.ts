@@ -32,6 +32,7 @@ import { isSensitiveFilePath, resolveJailedPath } from './security';
 import { WorkspaceGcStore } from './store';
 import {
   buildProjectManifest,
+  diffProjectManifests,
   ensureDefaultProjectFolder,
   runGitAutoSync,
   writeJailedSyncPayloads,
@@ -288,8 +289,191 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   interface BoundWebviewSurface {
     webview: vscode.Webview;
     pinnedRoomKey?: string;
+    isVisible?: () => boolean;
   }
   const surfaces = new Set<BoundWebviewSurface>();
+
+  // --- Unread Message Notification System ---
+  interface UnreadNotificationEntry {
+    roomKey: string;
+    roomName: string;
+    channelId: string;
+    senderName: string;
+    preview: string;
+    createdAt: string;
+  }
+  const unreadByRoomChannel = new Map<string, Map<string, number>>();
+  const recentUnreadItems: UnreadNotificationEntry[] = [];
+  const notifiedMsgIds = new Set<string>();
+  const lastPopupAtByRoom = new Map<string, number>();
+  let primaryWebviewView: vscode.WebviewView | null = null;
+
+  const unreadStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
+  unreadStatusBar.command = 'workspaceGc.openNextUnread';
+  context.subscriptions.push(unreadStatusBar);
+
+  const getTotalUnread = (): number => {
+    let total = 0;
+    for (const chMap of unreadByRoomChannel.values()) {
+      for (const n of chMap.values()) total += n;
+    }
+    return total;
+  };
+
+  const getUnreadCountsRecord = (): Record<string, Record<string, number>> => {
+    const out: Record<string, Record<string, number>> = {};
+    for (const [rk, chMap] of unreadByRoomChannel.entries()) {
+      const inner: Record<string, number> = {};
+      for (const [cid, count] of chMap.entries()) {
+        if (count > 0) inner[cid] = count;
+      }
+      if (Object.keys(inner).length > 0) out[rk] = inner;
+    }
+    return out;
+  };
+
+  const syncUnreadIndicators = () => {
+    const total = getTotalUnread();
+    const byRoom = new Map<string, number>();
+    for (const [rk, chMap] of unreadByRoomChannel.entries()) {
+      let sum = 0;
+      for (const n of chMap.values()) sum += n;
+      if (sum > 0) byRoom.set(rk, sum);
+    }
+    treeProvider.setUnreadCounts(byRoom);
+
+    if (primaryWebviewView) {
+      primaryWebviewView.badge =
+        total > 0
+          ? { value: total, tooltip: `${total} unread Group Chat message${total === 1 ? '' : 's'}` }
+          : undefined;
+    }
+
+    if (total > 0) {
+      unreadStatusBar.text = `$(bell-dot) XC: ${total} unread`;
+      unreadStatusBar.tooltip = `${total} unread Workspace (XC) message${total === 1 ? '' : 's'} — click to open`;
+      unreadStatusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      unreadStatusBar.show();
+    } else {
+      unreadStatusBar.hide();
+    }
+  };
+
+  const markChannelRead = (roomKey: string, channelId: string) => {
+    if (!roomKey) return;
+    const chId = channelId || 'general';
+    const chMap = unreadByRoomChannel.get(roomKey);
+    if (chMap && chMap.has(chId)) {
+      chMap.delete(chId);
+      if (chMap.size === 0) unreadByRoomChannel.delete(roomKey);
+    }
+    for (let i = recentUnreadItems.length - 1; i >= 0; i -= 1) {
+      if (recentUnreadItems[i].roomKey === roomKey && recentUnreadItems[i].channelId === chId) {
+        recentUnreadItems.splice(i, 1);
+      }
+    }
+    syncUnreadIndicators();
+  };
+
+  const markAllRead = () => {
+    unreadByRoomChannel.clear();
+    recentUnreadItems.length = 0;
+    syncUnreadIndicators();
+  };
+
+  const isUserViewingChannel = (roomKey: string, channelId: string): boolean => {
+    for (const s of surfaces) {
+      const visible = s.isVisible ? s.isVisible() : false;
+      if (!visible) continue;
+      const targetKey = s.pinnedRoomKey || activeRoomKey;
+      if (targetKey === roomKey && getActiveChannel(roomKey) === channelId) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const handleIncomingUnreadMessage = (roomKey: string, rawMsg: Record<string, unknown>) => {
+    const msgId = String(rawMsg.id || '');
+    if (!msgId || notifiedMsgIds.has(msgId)) return;
+    notifiedMsgIds.add(msgId);
+    if (notifiedMsgIds.size > 2000) {
+      const first = notifiedMsgIds.values().next().value;
+      if (first) notifiedMsgIds.delete(first);
+    }
+
+    const senderType = String(rawMsg.senderType || '');
+    if (senderType === 'system') return;
+
+    const myUid = federation.getMyUserIdForRoom(roomKey);
+    const senderId = String(rawMsg.senderId || '');
+    if (senderType === 'human' && senderId && senderId === myUid) return;
+
+    const channelId = String(rawMsg.channelId || 'general');
+    if (isUserViewingChannel(roomKey, channelId)) return;
+
+    let chMap = unreadByRoomChannel.get(roomKey);
+    if (!chMap) {
+      chMap = new Map<string, number>();
+      unreadByRoomChannel.set(roomKey, chMap);
+    }
+    chMap.set(channelId, (chMap.get(channelId) || 0) + 1);
+
+    const roomObj = federation.listAllRooms().find((r) => r.key === roomKey);
+    const roomName = roomObj?.name || 'Group Chat';
+    const senderName = String(rawMsg.senderName || 'Teammate');
+    const content = String(rawMsg.content || '').replace(/\s+/g, ' ').trim();
+    const preview = content.length > 90 ? `${content.slice(0, 90)}...` : content || '(attachment)';
+
+    recentUnreadItems.unshift({
+      roomKey,
+      roomName,
+      channelId,
+      senderName,
+      preview,
+      createdAt: String(rawMsg.createdAt || new Date().toISOString()),
+    });
+    if (recentUnreadItems.length > 30) recentUnreadItems.length = 30;
+
+    syncUnreadIndicators();
+
+    const notifMode = vscode.workspace
+      .getConfiguration('workspaceGc')
+      .get<string>('notifications', 'all');
+    if (notifMode === 'off') return;
+
+    const myName = federation.getLocalUser().name || '';
+    const isMentioned =
+      Boolean(myName) &&
+      new RegExp(`@${myName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(content);
+    if (notifMode === 'mentions' && !isMentioned) return;
+
+    const now = Date.now();
+    const lastPop = lastPopupAtByRoom.get(roomKey) || 0;
+    if (now - lastPop < 4500) return;
+    lastPopupAtByRoom.set(roomKey, now);
+
+    const chTag = channelId === 'general' ? '' : ` / #${channelId}`;
+    vscode.window
+      .showInformationMessage(
+        `[#${roomName}${chTag}] ${senderName}: ${preview}`,
+        'Open Chat',
+        'Mute Notifications',
+      )
+      .then(async (choice) => {
+        if (choice === 'Open Chat') {
+          activeRoomKey = roomKey;
+          activeChannelByRoom.set(roomKey, channelId);
+          markChannelRead(roomKey, channelId);
+          await broadcastAllSurfaces(false);
+          await vscode.commands.executeCommand('workspaceGc.chatView.focus');
+        } else if (choice === 'Mute Notifications') {
+          await vscode.workspace
+            .getConfiguration('workspaceGc')
+            .update('notifications', 'off', vscode.ConfigurationTarget.Global);
+        }
+      });
+  };
 
   let activeRoomKey = federation.listAllRooms()[0]?.key || '';
   const activeChannelByRoom = new Map<string, string>();
@@ -852,6 +1036,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     try {
       let lastEmit = 0;
       if (isSharedRemote) emitStream('Thinking...', false);
+
+      // Pre-sync remote mirror BEFORE AI runs so it always edits the latest version of all existing files!
+      if (isRemoteRoom && localFolder) {
+        suppressWatchUntil.set(roomKey, Date.now() + 2500);
+        await federation.syncPullRemoteRoom(roomKey).catch(() => {});
+        suppressWatchUntil.set(roomKey, Date.now() + 1200);
+      }
+
+      const scopeKey = channelId === 'solo' ? `solo:${roomKey}` : `${roomKey}:${channelId}`;
+      const channelMemory = store.refreshChannelMemoryFromMessages(scopeKey, history);
+      const resumeConversationId = store.getAgyConversationId(scopeKey, picked.id);
+      const beforeManifest =
+        localFolder && fs.existsSync(localFolder)
+          ? buildProjectManifest(localFolder, roomKey, bundle?.room.filesRevision || 1)
+          : null;
+
       const aiRes = await runRoomAi({
         model: picked,
         roomName: channelId === 'solo' ? `${roomName} (Private Solo)` : roomName,
@@ -863,6 +1063,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         cfg: aiCfg,
         catchUpMode: false,
         triggerMessageId,
+        sessionScope: scopeKey,
+        channelMemory,
+        resumeConversationId,
         allowAutoTools: localFullPerms,
         signal: localAbort.signal,
         vsCodeLm: vsCodeLmBridge,
@@ -963,9 +1166,46 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
       emitStream(aiRes.content, true);
 
-      // Final safety push if CLI tools (like `agy` @neon/@carbon) edited files directly on disk!
-      if (isRemoteRoom && (picked.provider === 'agy-cli' || picked.provider === 'antigravity')) {
-        await federation.syncPushRemoteRoom(roomKey).catch(() => {});
+      if (aiRes.conversationId) {
+        store.setAgyConversationId(scopeKey, picked.id, aiRes.conversationId);
+      }
+      if (Array.isArray(aiRes.toolEvents) && aiRes.toolEvents.length > 0) {
+        for (const ev of aiRes.toolEvents) {
+          toolEvents.push(ev);
+        }
+      }
+
+      // Diff disk changes made by AI (including agy-cli direct disk edits & deletions) and propagate to ALL users!
+      if (localFolder && fs.existsSync(localFolder)) {
+        const afterManifest = buildProjectManifest(localFolder, roomKey, bundle?.room.filesRevision || 1);
+        const diff = diffProjectManifests(beforeManifest, afterManifest);
+        const changed = [...diff.added, ...diff.modified];
+        for (const p of diff.added) {
+          store.recordFileFact(scopeKey, { path: p, action: 'created', by: picked.label });
+          if (!toolEvents.some((e) => e.preview?.includes(p))) {
+            toolEvents.push({ tool: 'write_file', ok: true, preview: `Created ${p} (synced to team)`, targetName: me.name });
+          }
+        }
+        for (const p of diff.modified) {
+          store.recordFileFact(scopeKey, { path: p, action: 'edited', by: picked.label });
+          if (!toolEvents.some((e) => e.preview?.includes(p))) {
+            toolEvents.push({ tool: 'patch_file', ok: true, preview: `Edited ${p} (synced to team)`, targetName: me.name });
+          }
+        }
+        for (const p of diff.deleted) {
+          store.recordFileFact(scopeKey, { path: p, action: 'deleted', by: picked.label });
+          if (!toolEvents.some((e) => e.preview?.includes(p))) {
+            toolEvents.push({ tool: 'delete_file', ok: true, preview: `Deleted ${p} (synced to team)`, targetName: me.name });
+          }
+        }
+        if (changed.length > 0 || diff.deleted.length > 0) {
+          if (roomKey.startsWith('local:')) {
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), changed, diff.deleted);
+          } else {
+            await federation.syncPushRemoteRoom(roomKey, changed, undefined, diff.deleted).catch(() => {});
+          }
+          refreshManifestAndSync(roomKey, false).catch(() => {});
+        }
       }
 
       if (aiRes.usage && aiRes.usage.totalTokens > 0) {
@@ -1075,6 +1315,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         bundle,
         ...(models ? { models } : {}),
         tunnel: hub.getTunnelState(),
+        unreadCounts: getUnreadCountsRecord(),
+        totalUnread: getTotalUnread(),
+        recentUnread: recentUnreadItems.slice(0, 15),
         sendWithEnter: vscode.workspace
           .getConfiguration('workspaceGc')
           .get<boolean>('sendWithEnter', true),
@@ -1184,6 +1427,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }, 700),
       );
       return;
+    }
+    if (ev && ev.type === 'message_created' && ev.message && typeof ev.message === 'object') {
+      handleIncomingUnreadMessage(roomKey, ev.message as Record<string, unknown>);
     }
     broadcastAllSurfaces(false).catch(() => {});
   });
@@ -1709,10 +1955,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         } else if (msg.type === 'selectRoom') {
           if (surface.pinnedRoomKey) surface.pinnedRoomKey = msg.roomKey;
           else activeRoomKey = msg.roomKey;
+          if (typeof msg.channelId === 'string' && msg.channelId) {
+            activeChannelByRoom.set(msg.roomKey, msg.channelId);
+          }
+          markChannelRead(msg.roomKey, getActiveChannel(msg.roomKey));
           await broadcastAllSurfaces(false);
           refreshManifestAndSync(msg.roomKey, true).catch(() => {});
         } else if (msg.type === 'selectChannel' && roomKey) {
-          activeChannelByRoom.set(roomKey, String(msg.channelId || 'general'));
+          const nextCh = String(msg.channelId || 'general');
+          activeChannelByRoom.set(roomKey, nextCh);
+          markChannelRead(roomKey, nextCh);
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'markAllRead') {
+          markAllRead();
           await broadcastAllSurfaces(false);
         } else if (msg.type === 'createChannel' && roomKey) {
           await federation.createSubgroupChannel(
@@ -1811,9 +2066,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 }
               }
             }
-            const sentMsg = await federation.sendMessage(roomKey, msg.content, msg.replyToId || null, chId, attachments);
+            const sentMsg = await federation.sendMessage(
+              roomKey,
+              msg.content,
+              msg.replyToId || null,
+              chId,
+              attachments,
+              preferredModelId,
+            );
             await broadcastAllSurfaces(false);
-            // If this is a remote GC and the user mentioned one of THEIR own AI models (@neon, @helium-high, @claude-opus, etc.), run it locally and stream + post live to everyone!
+            // If this is a remote GC and the user mentioned or picked one of THEIR own AI models (@neon, @helium-high, @claude-opus, etc.), run it locally and stream + post live to everyone!
             if (!roomKey.startsWith('local:') && (preferredModelId || /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(String(msg.content || '')))) {
               runLocalUserAi(roomKey, chId, String(msg.content || ''), surface, sentMsg.id, preferredModelId).catch(() => {});
             }
@@ -2161,12 +2423,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       {
         resolveWebviewView(webviewView) {
           if (primaryViewSurface) surfaces.delete(primaryViewSurface);
-          const surface: BoundWebviewSurface = { webview: webviewView.webview };
+          primaryWebviewView = webviewView;
+          const surface: BoundWebviewSurface = {
+            webview: webviewView.webview,
+            isVisible: () => webviewView.visible,
+          };
           primaryViewSurface = surface;
           attachWebviewHandlers(surface);
+          syncUnreadIndicators();
+          webviewView.onDidChangeVisibility(() => {
+            if (webviewView.visible && activeRoomKey) {
+              markChannelRead(activeRoomKey, getActiveChannel(activeRoomKey));
+              broadcastAllSurfaces(false).catch(() => {});
+            }
+          });
           webviewView.onDidDispose(() => {
             surfaces.delete(surface);
             if (primaryViewSurface === surface) primaryViewSurface = null;
+            if (primaryWebviewView === webviewView) primaryWebviewView = null;
           });
         },
       },
@@ -2177,8 +2451,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // --- Commands ---
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('workspaceGc.openNextUnread', async () => {
+      const next = recentUnreadItems[0];
+      if (next) {
+        activeRoomKey = next.roomKey;
+        activeChannelByRoom.set(next.roomKey, next.channelId);
+        markChannelRead(next.roomKey, next.channelId);
+      } else {
+        for (const [rk, chMap] of unreadByRoomChannel.entries()) {
+          const firstCh = chMap.keys().next().value;
+          if (firstCh) {
+            activeRoomKey = rk;
+            activeChannelByRoom.set(rk, firstCh);
+            markChannelRead(rk, firstCh);
+            break;
+          }
+        }
+      }
+      await broadcastAllSurfaces(false);
+      await vscode.commands.executeCommand('workspaceGc.chatView.focus');
+    }),
+
     vscode.commands.registerCommand('workspaceGc.selectRoom', async (roomKey: string) => {
       activeRoomKey = roomKey;
+      markChannelRead(roomKey, getActiveChannel(roomKey));
       await broadcastAllSurfaces(false);
       await vscode.commands.executeCommand('workspaceGc.chatView.focus');
     }),
@@ -2332,8 +2628,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.ViewColumn.Beside,
         { enableScripts: true, retainContextWhenHidden: true },
       );
-      const surface: BoundWebviewSurface = { webview: panel.webview, pinnedRoomKey: target.key };
+      const surface: BoundWebviewSurface = {
+        webview: panel.webview,
+        pinnedRoomKey: target.key,
+        isVisible: () => panel.visible,
+      };
       attachWebviewHandlers(surface);
+      panel.onDidChangeViewState(() => {
+        if (panel.visible) {
+          markChannelRead(target.key, getActiveChannel(target.key));
+          broadcastAllSurfaces(false).catch(() => {});
+        }
+      });
       panel.onDidDispose(() => surfaces.delete(surface));
     }),
 

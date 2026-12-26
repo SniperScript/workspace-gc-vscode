@@ -22,6 +22,7 @@ import {
 } from './security';
 import {
   buildProjectManifest,
+  diffProjectManifests,
   readJailedFileForSync,
   writeJailedSyncPayloads,
 } from './syncEngine';
@@ -397,6 +398,7 @@ export class CyberproofHostHub extends EventEmitter {
                       chId,
                       typeof msg.clientMsgId === 'string' ? msg.clientMsgId : undefined,
                       attachments,
+                      typeof msg.preferredModelId === 'string' ? msg.preferredModelId : undefined,
                     ).catch((err) => {
                       ws.send(
                         JSON.stringify({
@@ -1077,13 +1079,14 @@ export class CyberproofHostHub extends EventEmitter {
     return ok;
   }
 
-  notifyHostedFilesChanged(roomId: string, changedPaths: string[] = []): number {
+  notifyHostedFilesChanged(roomId: string, changedPaths: string[] = [], deletedPaths: string[] = []): number {
     const rev = this.opts.store.bumpFilesRevision(roomId);
     this.broadcastToRoom(roomId, {
       type: 'files_changed',
       roomId,
       revision: rev,
       changedPaths,
+      deletedPaths,
     });
     const summary = this.getHostedRoomSummary(roomId);
     if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
@@ -1299,6 +1302,7 @@ export class CyberproofHostHub extends EventEmitter {
     channelId = 'general',
     clientMsgId?: string,
     attachments: ChatAttachment[] = [],
+    preferredModelId?: string,
   ) {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) throw new Error('Group Chat not found.');
@@ -1330,6 +1334,17 @@ export class CyberproofHostHub extends EventEmitter {
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
 
     let matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
+    if (!matchedAi && preferredModelId) {
+      matchedAi = room.aiModels.find((m) => m.id === preferredModelId) || null;
+      if (!matchedAi) {
+        const hostLocals = await this.getHostSharedLocalModels().catch(() => []);
+        const localPick = hostLocals.find((m) => m.id === preferredModelId) || null;
+        if (localPick) {
+          matchedAi = localPick;
+          this.opts.store.addAiModelToRoom(roomId, localPick);
+        }
+      }
+    }
     const wantsBaseAiAlias = /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local-coder|local|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(cleanText);
     const wantsBaseAutoReply =
       !matchedAi &&
@@ -1720,7 +1735,19 @@ export class CyberproofHostHub extends EventEmitter {
         );
         if (res.ok) anyOk = true;
         if (res.ok && !READ_ONLY_TOOLS.has(toolName)) {
-          this.notifyHostedFilesChanged(roomId, res.filePath ? [res.filePath] : []);
+          const isDel = toolName === 'delete_file';
+          this.notifyHostedFilesChanged(
+            roomId,
+            !isDel && res.filePath ? [res.filePath] : [],
+            isDel && res.filePath ? [res.filePath] : [],
+          );
+          if (res.filePath) {
+            this.opts.store.recordFileFact(`${roomId}:${channelId}`, {
+              path: res.filePath,
+              action: isDel ? 'deleted' : toolName === 'write_file' ? 'created' : 'edited',
+              by: model.label,
+            });
+          }
         }
         let artifactId: string | null = null;
         if (res.diff || toolName === 'run_command') {
@@ -1763,6 +1790,15 @@ export class CyberproofHostHub extends EventEmitter {
     const allowAutoTools =
       (isLocalGpuModel && room.autoApproveLocalAi !== false && Boolean(this.opts.getLocalAiFullPerms?.())) ||
       !this.opts.getRequireSelfApproval();
+    const scopeKey = `${roomId}:${channelId}`;
+    const channelMemory = this.opts.store.refreshChannelMemoryFromMessages(scopeKey, allMessages);
+    const resumeConversationId = this.opts.store.getAgyConversationId(scopeKey, model.id);
+    const isCliDiskAgent = model.provider === 'agy-cli' || model.provider === 'antigravity';
+    const beforeManifest =
+      isCliDiskAgent && room.folderPath
+        ? buildProjectManifest(room.folderPath, roomId, room.filesRevision || 1)
+        : null;
+
     let aiRes;
     try {
       aiRes = await runRoomAi({
@@ -1776,6 +1812,9 @@ export class CyberproofHostHub extends EventEmitter {
         cfg: this.opts.getAiConfig(),
         catchUpMode,
         triggerMessageId,
+        sessionScope: scopeKey,
+        channelMemory,
+        resumeConversationId,
         allowAutoTools,
         signal: controller.signal,
         invokeTool,
@@ -1831,9 +1870,34 @@ export class CyberproofHostHub extends EventEmitter {
       text: aiRes.content,
       done: true,
     });
-    // Ensure teammates immediately pull files created/edited by Host's agy-cli / antigravity (@neon/@carbon)
-    if (model.provider === 'agy-cli' || model.provider === 'antigravity') {
-      this.notifyHostedFilesChanged(roomId);
+    if (aiRes.conversationId) {
+      this.opts.store.setAgyConversationId(scopeKey, model.id, aiRes.conversationId);
+    }
+    if (Array.isArray(aiRes.toolEvents) && aiRes.toolEvents.length > 0) {
+      for (const ev of aiRes.toolEvents) {
+        toolEvents.push(ev);
+      }
+    }
+    // Diff disk changes made directly by agy-cli / antigravity and sync ALL creates/edits/deletes to every teammate!
+    if (isCliDiskAgent && room.folderPath) {
+      const afterManifest = buildProjectManifest(room.folderPath, roomId, room.filesRevision || 1);
+      const diff = diffProjectManifests(beforeManifest, afterManifest);
+      const changed = [...diff.added, ...diff.modified];
+      for (const p of diff.added) {
+        this.opts.store.recordFileFact(scopeKey, { path: p, action: 'created', by: model.label });
+        toolEvents.push({ tool: 'write_file', ok: true, preview: `Created ${p} (synced to team)`, targetName: hostUser.name });
+      }
+      for (const p of diff.modified) {
+        this.opts.store.recordFileFact(scopeKey, { path: p, action: 'edited', by: model.label });
+        toolEvents.push({ tool: 'patch_file', ok: true, preview: `Edited ${p} (synced to team)`, targetName: hostUser.name });
+      }
+      for (const p of diff.deleted) {
+        this.opts.store.recordFileFact(scopeKey, { path: p, action: 'deleted', by: model.label });
+        toolEvents.push({ tool: 'delete_file', ok: true, preview: `Deleted ${p} (synced to team)`, targetName: hostUser.name });
+      }
+      if (changed.length > 0 || diff.deleted.length > 0) {
+        this.notifyHostedFilesChanged(roomId, changed, diff.deleted);
+      }
     }
 
     if (aiRes.usage && aiRes.usage.totalTokens > 0) {
@@ -2054,6 +2118,7 @@ export class CyberproofHostHub extends EventEmitter {
         channelId,
         typeof body.clientMsgId === 'string' ? body.clientMsgId : undefined,
         sanitizeAttachments(body.attachments),
+        typeof body.preferredModelId === 'string' ? body.preferredModelId : undefined,
       );
       sendJson(res, 200, out);
       return;

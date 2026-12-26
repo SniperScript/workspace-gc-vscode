@@ -371,24 +371,61 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
   const status = await probeAgyStatus(force);
   if (!status.installed || !status.authenticated) {
     const note = !status.installed
-      ? 'Sign in with Google Antigravity CLI to unlock Neon, Carbon & synced plan quota'
-      : 'Click Sign In with Google (Antigravity) to activate Neon, Carbon & live quota';
+      ? 'Sign in with Google Antigravity CLI to unlock Neon, Carbon, Helium, Hydrogen & synced plan quota'
+      : 'Click Sign In with Google (Antigravity) to activate all Antigravity models & live quota';
     const placeholders: AiModelDescriptor[] = [
       {
-        id: 'agy-cli:gemini-4-neon-high',
+        id: 'agy-cli:gemini-4-neon-medium',
         provider: 'agy-cli',
-        model: 'gemini-4-neon-high',
-        label: 'Gemini Neon (Antigravity)',
+        model: 'gemini-4-neon-medium',
+        label: 'Gemini Neon (Medium) (AGY)',
         mention: '@neon',
+        family: 'Gemini Neon',
+        effort: 'medium',
         ready: false,
         note,
       },
       {
-        id: 'agy-cli:gemini-4-carbon-high',
+        id: 'agy-cli:gemini-4-neon-high',
         provider: 'agy-cli',
-        model: 'gemini-4-carbon-high',
-        label: 'Gemini Carbon (Antigravity)',
+        model: 'gemini-4-neon-high',
+        label: 'Gemini Neon (High) (AGY)',
+        mention: '@neon-high',
+        family: 'Gemini Neon',
+        effort: 'high',
+        ready: false,
+        note,
+      },
+      {
+        id: 'agy-cli:gemini-4-carbon-medium',
+        provider: 'agy-cli',
+        model: 'gemini-4-carbon-medium',
+        label: 'Gemini Carbon (Medium) (AGY)',
         mention: '@carbon',
+        family: 'Gemini Carbon',
+        effort: 'medium',
+        ready: false,
+        note,
+      },
+      {
+        id: 'agy-cli:gemini-helium-medium',
+        provider: 'agy-cli',
+        model: 'gemini-helium-medium',
+        label: 'Gemini Helium (Medium) (AGY)',
+        mention: '@helium',
+        family: 'Gemini Helium',
+        effort: 'medium',
+        ready: false,
+        note,
+      },
+      {
+        id: 'agy-cli:gemini-hydrogen-medium',
+        provider: 'agy-cli',
+        model: 'gemini-hydrogen-medium',
+        label: 'Gemini Hydrogen (Medium) (AGY)',
+        mention: '@hydrogen',
+        family: 'Gemini Hydrogen',
+        effort: 'medium',
         ready: false,
         note,
       },
@@ -396,8 +433,9 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
         id: 'agy-cli:gemini-pro-orchestrator-neon',
         provider: 'agy-cli',
         model: 'gemini-pro-orchestrator-neon',
-        label: 'Orchestrator (Neon)',
+        label: 'Orchestrator (Neon) (AGY)',
         mention: '@agy-orchestrator',
+        family: 'Orchestrator',
         ready: false,
         note,
       },
@@ -420,6 +458,28 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
       }
     }
   }
+
+  const detectAgyEffort = (slug: string, name: string): AiModelDescriptor['effort'] => {
+    const s = slug.toLowerCase();
+    const n = name.toLowerCase();
+    if (s.endsWith('-xhigh') || /\(xhigh\)|\(extra high\)/i.test(n)) return 'xhigh';
+    if (s.endsWith('-high') || /\(high\)/i.test(n)) return 'high';
+    if (s.endsWith('-medium') || /\(medium\)/i.test(n)) return 'medium';
+    if (s.endsWith('-low') || /\(low\)/i.test(n)) return 'low';
+    return undefined;
+  };
+
+  const detectAgyFamily = (slug: string, name: string): string => {
+    const s = slug.toLowerCase();
+    if (/orchestrator/i.test(s)) return 'Orchestrator';
+    if (/neon/i.test(s)) return 'Gemini Neon';
+    if (/carbon/i.test(s)) return 'Gemini Carbon';
+    if (/helium/i.test(s)) return 'Gemini Helium';
+    if (/hydrogen/i.test(s)) return 'Gemini Hydrogen';
+    if (/claude-opus/i.test(s)) return 'Claude Opus';
+    if (/claude-sonnet/i.test(s)) return 'Claude Sonnet';
+    return name.replace(/\s*\((Low|Medium|High|XHigh|Extra High|Neon|Carbon)\)\s*$/i, '').trim() || slug;
+  };
 
   const buildAgyMention = (slug: string): string => {
     const s = slug.toLowerCase();
@@ -472,23 +532,47 @@ export async function discoverAgyCliModels(force = false): Promise<AiModelDescri
         model: item.slug,
         label: `${item.name} (AGY)`,
         mention: buildAgyMention(item.slug),
+        family: detectAgyFamily(item.slug, item.name),
+        effort: detectAgyEffort(item.slug, item.name),
         ready: true,
         note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
       });
     }
   } else {
-    for (const fb of [
-      { slug: 'gemini-4-neon-medium', name: 'Gemini Neon (Medium)', mention: '@neon' },
-      { slug: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)', mention: '@carbon' },
-      { slug: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', mention: '@helium' },
-      { slug: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', mention: '@agy-orchestrator' },
-    ]) {
+    const fullFallbackCatalog: Array<{
+      slug: string;
+      name: string;
+      mention: string;
+      family: string;
+      effort?: AiModelDescriptor['effort'];
+    }> = [
+      { slug: 'gemini-4-neon-low', name: 'Gemini Neon (Low)', mention: '@neon-low', family: 'Gemini Neon', effort: 'low' },
+      { slug: 'gemini-4-neon-medium', name: 'Gemini Neon (Medium)', mention: '@neon', family: 'Gemini Neon', effort: 'medium' },
+      { slug: 'gemini-4-neon-high', name: 'Gemini Neon (High)', mention: '@neon-high', family: 'Gemini Neon', effort: 'high' },
+      { slug: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)', mention: '@neon-xhigh', family: 'Gemini Neon', effort: 'xhigh' },
+      { slug: 'gemini-4-carbon-low', name: 'Gemini Carbon (Low)', mention: '@carbon-low', family: 'Gemini Carbon', effort: 'low' },
+      { slug: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)', mention: '@carbon', family: 'Gemini Carbon', effort: 'medium' },
+      { slug: 'gemini-4-carbon-high', name: 'Gemini Carbon (High)', mention: '@carbon-high', family: 'Gemini Carbon', effort: 'high' },
+      { slug: 'gemini-helium-low', name: 'Gemini Helium (Low)', mention: '@helium-low', family: 'Gemini Helium', effort: 'low' },
+      { slug: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', mention: '@helium', family: 'Gemini Helium', effort: 'medium' },
+      { slug: 'gemini-helium-high', name: 'Gemini Helium (High)', mention: '@helium-high', family: 'Gemini Helium', effort: 'high' },
+      { slug: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)', mention: '@helium-xhigh', family: 'Gemini Helium', effort: 'xhigh' },
+      { slug: 'gemini-hydrogen-low', name: 'Gemini Hydrogen (Low)', mention: '@hydrogen-low', family: 'Gemini Hydrogen', effort: 'low' },
+      { slug: 'gemini-hydrogen-medium', name: 'Gemini Hydrogen (Medium)', mention: '@hydrogen', family: 'Gemini Hydrogen', effort: 'medium' },
+      { slug: 'gemini-hydrogen-high', name: 'Gemini Hydrogen (High)', mention: '@hydrogen-high', family: 'Gemini Hydrogen', effort: 'high' },
+      { slug: 'gemini-hydrogen-xhigh', name: 'Gemini Hydrogen (XHigh)', mention: '@hydrogen-xhigh', family: 'Gemini Hydrogen', effort: 'xhigh' },
+      { slug: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', mention: '@agy-orchestrator', family: 'Orchestrator' },
+      { slug: 'gemini-pro-orchestrator-carbon', name: 'Orchestrator (Carbon)', mention: '@agy-orchestrator-carbon', family: 'Orchestrator' },
+    ];
+    for (const fb of fullFallbackCatalog) {
       out.push({
         id: `agy-cli:${fb.slug}`,
         provider: 'agy-cli',
         model: fb.slug,
         label: `${fb.name} (AGY)`,
         mention: fb.mention,
+        family: fb.family,
+        effort: fb.effort,
         ready: true,
         note: 'Google Antigravity Subscription (Synced across App, Web & VS Code)',
       });
@@ -517,11 +601,13 @@ export interface AgyRunResult {
 
 interface ActiveTurn {
   streamedText: string;
+  rawFallbackLines: string[];
   thoughts: string[];
   toolEvents: ToolEventRecord[];
   onDelta?: (delta: string, fullText: string) => void;
   turnTimer?: NodeJS.Timeout | null;
   resetTurnTimer?: () => void;
+  abortCleanup?: () => void;
   resolve: (res: AgyRunResult) => void;
   reject: (err: Error) => void;
 }
@@ -542,7 +628,10 @@ class WarmAgySession {
     private readonly cwd: string,
     private readonly skipPermissions: boolean,
     private readonly onClose: () => void,
-  ) {}
+    initialConversationId = '',
+  ) {
+    this.conversationId = initialConversationId;
+  }
 
   private touchIdle(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
@@ -553,11 +642,13 @@ class WarmAgySession {
     if (this.child && !this.dead) return;
     const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
     if (this.modelSlug) args.push('--model', this.modelSlug);
+    if (this.conversationId) args.push('--conversation', this.conversationId);
     if (this.skipPermissions) args.push('--dangerously-skip-permissions');
 
     const child = spawn(this.agyBin, args, {
       cwd: this.cwd && fs.existsSync(this.cwd) ? this.cwd : process.cwd(),
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     this.child = child;
     this.dead = false;
@@ -577,6 +668,7 @@ class WarmAgySession {
 
     child.stderr?.on('data', (chunk: Buffer) => {
       this.stderrBuf += String(chunk);
+      this.activeTurn?.resetTurnTimer?.();
     });
 
     const failTurn = (reason: string) => {
@@ -584,6 +676,8 @@ class WarmAgySession {
       if (this.activeTurn) {
         const t = this.activeTurn;
         this.activeTurn = null;
+        if (t.turnTimer) clearTimeout(t.turnTimer);
+        t.abortCleanup?.();
         t.reject(new Error(reason));
       }
       this.onClose();
@@ -614,9 +708,15 @@ class WarmAgySession {
         if (typeof su.conversation_id === 'string' && !this.conversationId) {
           this.conversationId = su.conversation_id;
         }
-        if (su.step_type === 'agent_response' && typeof su.text_delta === 'string' && su.text_delta) {
-          turn.streamedText += su.text_delta;
-          turn.onDelta?.(su.text_delta, turn.streamedText);
+        const deltaStr =
+          typeof su.text_delta === 'string' && su.text_delta
+            ? su.text_delta
+            : su.step_type === 'agent_response' && typeof su.text === 'string' && su.text && !turn.streamedText.endsWith(su.text)
+              ? su.text
+              : '';
+        if (su.step_type === 'agent_response' && deltaStr) {
+          turn.streamedText += deltaStr;
+          turn.onDelta?.(deltaStr, turn.streamedText);
         } else if (su.step_type === 'tool' && su.state === 'DONE') {
           const info = (su.tool_info && typeof su.tool_info === 'object' ? su.tool_info : {}) as Record<string, unknown>;
           const ok = !info.error;
@@ -629,7 +729,12 @@ class WarmAgySession {
         const res = obj.result as Record<string, unknown>;
         if (typeof res.conversation_id === 'string') this.conversationId = res.conversation_id;
         const status = String(res.status || '');
-        const finalResp = typeof res.response === 'string' ? res.response : '';
+        const finalResp =
+          typeof res.response === 'string'
+            ? res.response
+            : typeof res.text === 'string'
+              ? res.text
+              : '';
         const errText = typeof res.error === 'string' ? res.error : '';
         let promptTokens = 0;
         let completionTokens = 0;
@@ -646,14 +751,20 @@ class WarmAgySession {
           clearTimeout(turn.turnTimer);
           turn.turnTimer = null;
         }
+        turn.abortCleanup?.();
         this.activeTurn = null;
         this.touchIdle();
         if (status && status !== 'SUCCESS') {
           turn.reject(new Error(errText || `Antigravity CLI returned ${status}`));
           return;
         }
+        const resolvedText = (finalResp || turn.streamedText || turn.rawFallbackLines.join('\n')).trim();
+        if (!resolvedText && turn.toolEvents.length === 0) {
+          turn.reject(new Error('Antigravity CLI returned an empty response. Retrying...'));
+          return;
+        }
         turn.resolve({
-          content: (finalResp || turn.streamedText).trim() || 'Done.',
+          content: resolvedText || 'Completed requested actions.',
           thoughts: turn.thoughts.join('\n') || `Warm Antigravity CLI session (${this.modelSlug || 'default'})`,
           conversationId: this.conversationId,
           toolEvents: turn.toolEvents,
@@ -667,12 +778,23 @@ class WarmAgySession {
         });
       }
     } catch {
-      // ignore diagnostic lines
+      if (this.activeTurn && !line.startsWith('{') && !/^\[?(?:INFO|DEBUG|WARN)/i.test(line)) {
+        this.activeTurn.rawFallbackLines.push(line);
+      }
     }
   }
 
-  sendTurn(prompt: string, onDelta?: (delta: string, fullText: string) => void): Promise<AgyRunResult> {
+  sendTurn(
+    prompt: string,
+    onDelta?: (delta: string, fullText: string) => void,
+    signal?: AbortSignal,
+  ): Promise<AgyRunResult> {
     const run = async (): Promise<AgyRunResult> => {
+      if (signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
       this.ensureSpawned();
       if (!this.child?.stdin?.writable) {
         throw new Error('Warm agy session stdin unavailable');
@@ -681,6 +803,7 @@ class WarmAgySession {
       return new Promise<AgyRunResult>((resolve, reject) => {
         const turn: ActiveTurn = {
           streamedText: '',
+          rawFallbackLines: [],
           thoughts: [],
           toolEvents: [],
           onDelta,
@@ -693,11 +816,26 @@ class WarmAgySession {
           turn.turnTimer = setTimeout(() => {
             if (this.activeTurn === turn) {
               this.activeTurn = null;
+              turn.abortCleanup?.();
               this.dispose();
               reject(new Error('Antigravity CLI turn timed out after 180s of inactivity.'));
             }
           }, 180_000);
         };
+        const onAbort = () => {
+          if (this.activeTurn === turn) {
+            if (turn.turnTimer) clearTimeout(turn.turnTimer);
+            this.activeTurn = null;
+            this.dispose();
+            const err = new Error('Stopped by user');
+            err.name = 'AbortError';
+            reject(err);
+          }
+        };
+        if (signal) {
+          signal.addEventListener('abort', onAbort, { once: true });
+          turn.abortCleanup = () => signal.removeEventListener('abort', onAbort);
+        }
         turn.resetTurnTimer = resetTurnTimer;
         resetTurnTimer();
         this.activeTurn = turn;
@@ -705,6 +843,7 @@ class WarmAgySession {
         this.child!.stdin!.write(payload, 'utf8', (err) => {
           if (err && this.activeTurn === turn) {
             if (turn.turnTimer) clearTimeout(turn.turnTimer);
+            turn.abortCleanup?.();
             this.activeTurn = null;
             turn.reject(err);
           }
@@ -753,8 +892,19 @@ async function runAgyOneShot(opts: {
   resumeConversationId?: string;
   skipPermissions?: boolean;
   onDelta?: (delta: string, fullText: string) => void;
+  signal?: AbortSignal;
+  useStdinStream?: boolean;
 }): Promise<AgyRunResult> {
-  const args = ['-p', opts.prompt, '--output-format', 'stream-json'];
+  if (opts.signal?.aborted) {
+    const err = new Error('Stopped by user');
+    err.name = 'AbortError';
+    throw err;
+  }
+  const useStdin = opts.useStdinStream !== false;
+  const safeCliPrompt = opts.prompt.length > 14_000 ? opts.prompt.slice(-14_000) : opts.prompt;
+  const args = useStdin
+    ? ['--input-format', 'stream-json', '--output-format', 'stream-json']
+    : ['-p', safeCliPrompt, '--output-format', 'stream-json'];
   if (opts.modelSlug) args.push('--model', opts.modelSlug);
   if (opts.resumeConversationId) args.push('--conversation', opts.resumeConversationId);
   if (opts.skipPermissions) args.push('--dangerously-skip-permissions');
@@ -762,12 +912,15 @@ async function runAgyOneShot(opts: {
   return new Promise<AgyRunResult>((resolve, reject) => {
     const child = spawn(opts.agyBin, args, {
       cwd: opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : process.cwd(),
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
 
+    let settled = false;
     let stdoutBuf = '';
     let stderrBuf = '';
     let streamedText = '';
+    const rawFallbackLines: string[] = [];
     let finalResponse = '';
     let conversationId = opts.resumeConversationId || '';
     let finalError = '';
@@ -778,10 +931,58 @@ async function runAgyOneShot(opts: {
     let completionTokens = 0;
     let thinkingTokens = 0;
     let totalTokens = 0;
+    let inactivityTimer: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      }
+      if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
+    };
+
+    const doneResolve = (val: AgyRunResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const doneReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const resetTimer = () => {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        try { child.kill(); } catch { /* ignore */ }
+        doneReject(new Error('Antigravity CLI timed out after 180s of inactivity.'));
+      }, 180_000);
+    };
+
+    const onAbort = () => {
+      try { child.kill(); } catch { /* ignore */ }
+      const err = new Error('Stopped by user');
+      err.name = 'AbortError';
+      doneReject(err);
+    };
+    if (opts.signal) opts.signal.addEventListener('abort', onAbort, { once: true });
+    resetTimer();
+
+    if (useStdin && child.stdin?.writable) {
+      const payload = JSON.stringify({ event: 'user', message: { content: opts.prompt } }) + '\n';
+      child.stdin.write(payload, 'utf8', () => {
+        try { child.stdin?.end(); } catch { /* ignore */ }
+      });
+    }
 
     const processLine = (rawLine: string) => {
       const line = rawLine.trim();
       if (!line) return;
+      resetTimer();
       try {
         const obj = JSON.parse(line) as Record<string, unknown>;
         if (obj.event === 'init' && typeof obj.conversation_id === 'string') {
@@ -791,9 +992,15 @@ async function runAgyOneShot(opts: {
           if (typeof su.conversation_id === 'string' && !conversationId) {
             conversationId = su.conversation_id;
           }
-          if (su.step_type === 'agent_response' && typeof su.text_delta === 'string' && su.text_delta) {
-            streamedText += su.text_delta;
-            opts.onDelta?.(su.text_delta, streamedText);
+          const deltaStr =
+            typeof su.text_delta === 'string' && su.text_delta
+              ? su.text_delta
+              : su.step_type === 'agent_response' && typeof su.text === 'string' && su.text && !streamedText.endsWith(su.text)
+                ? su.text
+                : '';
+          if (su.step_type === 'agent_response' && deltaStr) {
+            streamedText += deltaStr;
+            opts.onDelta?.(deltaStr, streamedText);
           } else if (su.step_type === 'tool' && su.state === 'DONE') {
             const info = (su.tool_info && typeof su.tool_info === 'object'
               ? su.tool_info
@@ -809,6 +1016,7 @@ async function runAgyOneShot(opts: {
           if (typeof res.conversation_id === 'string') conversationId = res.conversation_id;
           if (typeof res.status === 'string') finalStatus = res.status;
           if (typeof res.response === 'string') finalResponse = res.response;
+          else if (typeof res.text === 'string') finalResponse = res.text;
           if (typeof res.error === 'string') finalError = res.error;
           if (res.usage && typeof res.usage === 'object') {
             const u = res.usage as Record<string, unknown>;
@@ -819,11 +1027,13 @@ async function runAgyOneShot(opts: {
           }
         }
       } catch {
-        // ignore non-JSON diagnostic lines
+        if (!line.startsWith('{') && !/^\[?(?:INFO|DEBUG|WARN)/i.test(line)) {
+          rawFallbackLines.push(line);
+        }
       }
     };
 
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
       stdoutBuf += String(chunk);
       let nl = stdoutBuf.indexOf('\n');
       while (nl >= 0) {
@@ -834,27 +1044,32 @@ async function runAgyOneShot(opts: {
       }
     });
 
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       stderrBuf += String(chunk);
+      resetTimer();
     });
 
     child.on('error', (err) => {
-      reject(new Error(`Failed to launch agy CLI: ${err.message}`));
+      doneReject(new Error(`Failed to launch agy CLI: ${err.message}`));
     });
 
     child.on('close', (code) => {
       if (stdoutBuf.trim()) processLine(stdoutBuf);
       if (finalStatus && finalStatus !== 'SUCCESS') {
-        reject(new Error(finalError || `Antigravity CLI exited with status ${finalStatus}`));
+        doneReject(new Error(finalError || `Antigravity CLI exited with status ${finalStatus}`));
         return;
       }
-      if (code !== 0 && !finalResponse && !streamedText) {
-        reject(new Error(finalError || stderrBuf.trim() || `Antigravity CLI exited (${code})`));
+      const content = (finalResponse || streamedText || rawFallbackLines.join('\n')).trim();
+      if (code !== 0 && !content) {
+        doneReject(new Error(finalError || stderrBuf.trim() || `Antigravity CLI exited (${code})`));
         return;
       }
-      const content = (finalResponse || streamedText).trim() || 'Done.';
-      resolve({
-        content,
+      if (!content && toolEvents.length === 0) {
+        doneReject(new Error(finalError || stderrBuf.trim() || 'Antigravity CLI returned an empty reply.'));
+        return;
+      }
+      doneResolve({
+        content: content || 'Completed requested actions.',
         thoughts: thoughts.join('\n') || `Executed via Antigravity CLI (${opts.modelSlug || 'default'})`,
         conversationId,
         toolEvents,
@@ -875,26 +1090,47 @@ export async function runAgyCliTurn(opts: {
   modelSlug?: string;
   cwd?: string;
   prompt: string;
+  sessionScope?: string;
   resumeConversationId?: string;
   skipPermissions?: boolean;
   onDelta?: (delta: string, fullText: string) => void;
+  signal?: AbortSignal;
 }): Promise<AgyRunResult> {
   const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : process.cwd();
-  const key = `${opts.modelSlug || 'default'}|${cwd}|${opts.skipPermissions ? '1' : '0'}`;
+  const scope = opts.sessionScope || 'default';
+  const key = `${scope}|${opts.modelSlug || 'default'}|${cwd}|${opts.skipPermissions ? '1' : '0'}`;
 
   let session = warmSessions.get(key);
   if (!session) {
-    session = new WarmAgySession(opts.agyBin, opts.modelSlug || '', cwd, Boolean(opts.skipPermissions), () => {
-      if (warmSessions.get(key) === session) warmSessions.delete(key);
-    });
+    session = new WarmAgySession(
+      opts.agyBin,
+      opts.modelSlug || '',
+      cwd,
+      Boolean(opts.skipPermissions),
+      () => {
+        if (warmSessions.get(key) === session) warmSessions.delete(key);
+      },
+      opts.resumeConversationId || '',
+    );
     warmSessions.set(key, session);
   }
 
   try {
-    return await session.sendTurn(opts.prompt, opts.onDelta);
-  } catch {
+    return await session.sendTurn(opts.prompt, opts.onDelta, opts.signal);
+  } catch (err) {
     session.dispose();
     warmSessions.delete(key);
-    return runAgyOneShot(opts);
+    if (opts.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      throw err;
+    }
+    try {
+      return await runAgyOneShot({ ...opts, cwd, useStdinStream: true });
+    } catch (err2) {
+      if (opts.signal?.aborted || (err2 instanceof Error && err2.name === 'AbortError')) {
+        throw err2;
+      }
+      // Final compatibility fallback for older agy versions without --input-format stream-json
+      return runAgyOneShot({ ...opts, cwd, useStdinStream: false });
+    }
   }
 }

@@ -13,11 +13,17 @@ export class RoomsTreeProvider implements vscode.TreeDataProvider<TreeElement> {
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
   private activeRoomKey = '';
+  private unreadByRoom = new Map<string, number>();
 
   constructor(private readonly federation: FederationManager) {}
 
   setActiveRoomKey(key: string): void {
     this.activeRoomKey = key;
+    this.refresh();
+  }
+
+  setUnreadCounts(counts: Map<string, number>): void {
+    this.unreadByRoom = new Map(counts);
     this.refresh();
   }
 
@@ -54,7 +60,9 @@ export class RoomsTreeProvider implements vscode.TreeDataProvider<TreeElement> {
       );
       const folderLabel = room.folderPath ? path.basename(room.folderPath) : '';
       const onlineCount = Math.max(room.kind === 'hosted' ? 1 : 0, room.onlineUserIds.length);
+      const unread = this.unreadByRoom.get(room.key) || 0;
       const parts = [
+        unread > 0 ? `${unread} unread` : '',
         room.kind === 'hosted' ? 'Host' : room.connected ? `Joined` : 'Offline',
         `${onlineCount} online`,
         folderLabel ? folderLabel : '',
@@ -63,8 +71,12 @@ export class RoomsTreeProvider implements vscode.TreeDataProvider<TreeElement> {
       item.description = parts.join(' · ');
       item.contextValue = room.kind === 'hosted' ? 'room-hosted' : 'room-remote';
       item.iconPath = new vscode.ThemeIcon(
-        isActive ? 'comment-discussion' : 'comment',
-        isActive ? new vscode.ThemeColor('textLink.foreground') : undefined,
+        unread > 0 ? 'bell-dot' : isActive ? 'comment-discussion' : 'comment',
+        unread > 0
+          ? new vscode.ThemeColor('notificationsInfoIcon.foreground')
+          : isActive
+            ? new vscode.ThemeColor('textLink.foreground')
+            : undefined,
       );
       item.tooltip = new vscode.MarkdownString(
         [

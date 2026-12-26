@@ -8,6 +8,7 @@ import {
 } from './security';
 import type {
   AiModelDescriptor,
+  ChannelFileFact,
   ChatMessage,
   ChatPoll,
   JoinedRemoteRoomRecord,
@@ -15,6 +16,7 @@ import type {
   RoomApproval,
   RoomArtifact,
   RoomChannel,
+  RoomChannelMemory,
   RoomSummary,
   ScheduledPrompt,
   TokenUsageRecord,
@@ -79,6 +81,7 @@ interface PersistedState {
   artifacts: Record<string, RoomArtifact[]>;
   nameRequests: Record<string, NameChangeRequest[]>;
   schedules: Record<string, ScheduledPrompt[]>;
+  channelMemories: Record<string, RoomChannelMemory>;
   tokenUsage: TokenUsageRecord[];
 }
 
@@ -116,6 +119,7 @@ export class WorkspaceGcStore {
       artifacts: {},
       nameRequests: {},
       schedules: {},
+      channelMemories: {},
       tokenUsage: [],
     };
   }
@@ -138,6 +142,7 @@ export class WorkspaceGcStore {
         soloMessages: parsed.soloMessages || {},
         nameRequests: parsed.nameRequests || {},
         schedules: parsed.schedules || {},
+        channelMemories: parsed.channelMemories || {},
         tokenUsage: Array.isArray(parsed.tokenUsage) ? parsed.tokenUsage : [],
       };
       // Backfill channels, adminUserIds, nameLockedUserIds & channelId on migrated rooms/messages
@@ -435,6 +440,11 @@ export class WorkspaceGcStore {
     delete this.data.artifacts[roomId];
     delete this.data.nameRequests[roomId];
     delete this.data.schedules[roomId];
+    for (const key of Object.keys(this.data.channelMemories)) {
+      if (key.startsWith(`${roomId}:`) || key.startsWith(`local:${roomId}:`)) {
+        delete this.data.channelMemories[key];
+      }
+    }
     this.save();
     return true;
   }
@@ -1123,7 +1133,93 @@ export class WorkspaceGcStore {
 
   clearSoloMessages(roomKey: string): void {
     this.data.soloMessages[roomKey] = [];
+    delete this.data.channelMemories[`solo:${roomKey}`];
     this.save();
+  }
+
+  // --- Persistent Channel Chat Memory (Anti-Hallucination & Session Resumption) ---
+
+  getChannelMemory(scopeKey: string): RoomChannelMemory {
+    const existing = this.data.channelMemories[scopeKey];
+    if (existing) {
+      return {
+        summary: existing.summary || '',
+        fileFacts: Array.isArray(existing.fileFacts) ? [...existing.fileFacts] : [],
+        agyConversationIdByModel: existing.agyConversationIdByModel ? { ...existing.agyConversationIdByModel } : {},
+        lastSummarizedCount: Number(existing.lastSummarizedCount || 0),
+        updatedAt: existing.updatedAt || '',
+      };
+    }
+    return {
+      summary: '',
+      fileFacts: [],
+      agyConversationIdByModel: {},
+      lastSummarizedCount: 0,
+      updatedAt: '',
+    };
+  }
+
+  recordFileFact(scopeKey: string, fact: Omit<ChannelFileFact, 'at'> & { at?: string }): void {
+    const cur = this.getChannelMemory(scopeKey);
+    const cleanPath = String(fact.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanPath) return;
+    const nextFact: ChannelFileFact = {
+      path: cleanPath,
+      action: fact.action,
+      by: String(fact.by || 'AI').slice(0, 60),
+      at: fact.at || new Date().toISOString(),
+    };
+    const filtered = cur.fileFacts.filter((f) => f.path !== cleanPath);
+    filtered.push(nextFact);
+    cur.fileFacts = filtered.slice(-40);
+    cur.updatedAt = new Date().toISOString();
+    this.data.channelMemories[scopeKey] = cur;
+    this.save();
+  }
+
+  setAgyConversationId(scopeKey: string, modelKey: string, conversationId: string): void {
+    if (!scopeKey || !modelKey || !conversationId) return;
+    const cur = this.getChannelMemory(scopeKey);
+    if (cur.agyConversationIdByModel[modelKey] === conversationId) return;
+    cur.agyConversationIdByModel[modelKey] = conversationId;
+    cur.updatedAt = new Date().toISOString();
+    this.data.channelMemories[scopeKey] = cur;
+    this.save();
+  }
+
+  getAgyConversationId(scopeKey: string, modelKey: string): string {
+    const cur = this.data.channelMemories[scopeKey];
+    return cur?.agyConversationIdByModel?.[modelKey] || '';
+  }
+
+  /**
+   * Maintains a deterministic rolling factual memory digest for messages older than the
+   * active 24-message window so models remember earlier decisions & never hallucinate.
+   */
+  refreshChannelMemoryFromMessages(scopeKey: string, messages: ChatMessage[], keepRecent = 24): RoomChannelMemory {
+    const nonSys = messages.filter((m) => m.senderType !== 'system');
+    const cur = this.getChannelMemory(scopeKey);
+    const olderCount = Math.max(0, nonSys.length - keepRecent);
+    if (olderCount <= 0 || olderCount <= cur.lastSummarizedCount) {
+      return cur;
+    }
+    const older = nonSys.slice(0, olderCount);
+    const lines: string[] = [];
+    for (const m of older.slice(-40)) {
+      const text = String(m.content || '').replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      const snippet = text.length > 160 ? `${text.slice(0, 160)}...` : text;
+      const tools = Array.isArray(m.toolEvents) && m.toolEvents.length > 0
+        ? ` [tools: ${m.toolEvents.filter((t) => t.ok).map((t) => t.tool).slice(0, 4).join(', ')}]`
+        : '';
+      lines.push(`- ${m.senderName}: ${snippet}${tools}`);
+    }
+    cur.summary = lines.slice(-24).join('\n').slice(0, 4000);
+    cur.lastSummarizedCount = olderCount;
+    cur.updatedAt = new Date().toISOString();
+    this.data.channelMemories[scopeKey] = cur;
+    this.save();
+    return cur;
   }
 
   votePoll(roomId: string, messageId: string, optionId: string, userId: string): ChatMessage | null {

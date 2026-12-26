@@ -37,6 +37,7 @@ import type {
  */
 export class FederationManager extends EventEmitter {
   private readonly remoteClients = new Map<string, RemoteRoomClient>();
+  private readonly lastSyncedPathsByRoom = new Map<string, Set<string>>();
 
   constructor(
     public readonly store: WorkspaceGcStore,
@@ -255,6 +256,7 @@ export class FederationManager extends EventEmitter {
     replyToId: string | null = null,
     channelId = 'general',
     attachments: ChatAttachment[] = [],
+    preferredModelId?: string,
   ): Promise<ChatMessage> {
     if (roomKey.startsWith('local:')) {
       const roomId = roomKey.slice('local:'.length);
@@ -266,12 +268,20 @@ export class FederationManager extends EventEmitter {
         channelId,
         undefined,
         attachments,
+        preferredModelId,
       );
       return res.message;
     }
     const client = this.remoteClients.get(roomKey);
     if (!client) throw new Error('Not connected to remote Group Chat.');
-    return client.sendMessage(content, replyToId, channelId, this.getLocalUser().name, attachments);
+    return client.sendMessage(
+      content,
+      replyToId,
+      channelId,
+      this.getLocalUser().name,
+      attachments,
+      preferredModelId,
+    );
   }
 
   async createSubgroupChannel(
@@ -735,13 +745,14 @@ export class FederationManager extends EventEmitter {
     roomKey: string,
     overrideLocalFolder?: string,
     preloadedManifest?: ProjectSyncManifest,
-  ): Promise<{ localMirrorPath: string; pulledCount: number; totalFiles: number; revision: number }> {
+  ): Promise<{ localMirrorPath: string; pulledCount: number; deletedCount: number; totalFiles: number; revision: number }> {
     if (roomKey.startsWith('local:')) {
       const manifest = preloadedManifest || (await this.fetchProjectManifest(roomKey));
       const room = this.store.getHostedRoom(roomKey.slice('local:'.length));
       return {
         localMirrorPath: room?.folderPath || '',
         pulledCount: 0,
+        deletedCount: 0,
         totalFiles: manifest.files.filter((f) => f.type === 'file').length,
         revision: manifest.revision,
       };
@@ -758,7 +769,8 @@ export class FederationManager extends EventEmitter {
     fs.mkdirSync(localDir, { recursive: true });
 
     const manifest = preloadedManifest || (await client.fetchFilesManifest());
-    const { pathsToPull, dirsToEnsure } = computePathsToPull(manifest, localDir);
+    const prevKnown = this.lastSyncedPathsByRoom.get(roomKey);
+    const { pathsToPull, dirsToEnsure, pathsToDelete } = computePathsToPull(manifest, localDir, prevKnown);
     for (const d of dirsToEnsure) {
       try {
         fs.mkdirSync(path.join(localDir, d), { recursive: true });
@@ -794,9 +806,24 @@ export class FederationManager extends EventEmitter {
       pulledCount += res.written.length;
     }
 
+    let deletedCount = 0;
+    if (pathsToDelete.length > 0) {
+      const delRes = writeJailedSyncPayloads(
+        localDir,
+        pathsToDelete.map((p) => ({ path: p, content: '', encoding: 'utf8', deleted: true })),
+      );
+      deletedCount = delRes.deleted.length;
+    }
+
+    this.lastSyncedPathsByRoom.set(
+      roomKey,
+      new Set(manifest.files.filter((f) => f.type === 'file').map((f) => f.path)),
+    );
+
     return {
       localMirrorPath: localDir,
       pulledCount,
+      deletedCount,
       totalFiles: manifest.files.filter((f) => f.type === 'file').length,
       revision: manifest.revision,
     };
@@ -806,10 +833,19 @@ export class FederationManager extends EventEmitter {
     roomKey: string,
     specificRelPaths?: string[],
     overrideLocalFolder?: string,
+    deletedRelPaths?: string[],
   ): Promise<{ pushedCount: number; deletedCount: number; revision: number }> {
     if (roomKey.startsWith('local:')) {
-      const rev = this.hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), specificRelPaths || []);
-      return { pushedCount: specificRelPaths?.length || 0, deletedCount: 0, revision: rev };
+      const rev = this.hub.notifyHostedFilesChanged(
+        roomKey.slice('local:'.length),
+        specificRelPaths || [],
+        deletedRelPaths || [],
+      );
+      return {
+        pushedCount: specificRelPaths?.length || 0,
+        deletedCount: deletedRelPaths?.length || 0,
+        revision: rev,
+      };
     }
     const client = this.remoteClients.get(roomKey);
     const rec = this.store.getJoinedRemoteRoom(roomKey);
@@ -819,16 +855,37 @@ export class FederationManager extends EventEmitter {
       return { pushedCount: 0, deletedCount: 0, revision: 0 };
     }
     const manifest = await client.fetchFilesManifest().catch(() => null);
-    const payloads = collectLocalPayloadsForPush(localDir, manifest, specificRelPaths);
+    const payloads = collectLocalPayloadsForPush(localDir, manifest, specificRelPaths, deletedRelPaths);
     if (payloads.length === 0) {
       return { pushedCount: 0, deletedCount: 0, revision: manifest?.revision || 0 };
     }
-    const res = await client.pushSyncBatch(payloads);
-    return {
-      pushedCount: res.written.length,
-      deletedCount: res.deleted.length,
-      revision: res.revision,
-    };
+
+    // Chunk push batches by count & byte size so large multi-file AI edits never hit 5MB limit
+    const chunks: SyncFilePayload[][] = [];
+    let cur: SyncFilePayload[] = [];
+    let curBytes = 0;
+    for (const p of payloads) {
+      const sz = Buffer.byteLength(p.content || '', 'utf8');
+      if (cur.length >= 35 || (cur.length > 0 && curBytes + sz > 1_800_000)) {
+        chunks.push(cur);
+        cur = [];
+        curBytes = 0;
+      }
+      cur.push(p);
+      curBytes += sz;
+    }
+    if (cur.length > 0) chunks.push(cur);
+
+    let pushedCount = 0;
+    let deletedCount = 0;
+    let revision = manifest?.revision || 0;
+    for (const chunk of chunks) {
+      const res = await client.pushSyncBatch(chunk);
+      pushedCount += res.written.length;
+      deletedCount += res.deleted.length;
+      revision = res.revision;
+    }
+    return { pushedCount, deletedCount, revision };
   }
 
   async fetchHostSharedLocalModels(roomKey: string): Promise<AiModelDescriptor[]> {

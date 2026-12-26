@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -1932,7 +1933,7 @@ test('11. v0.8.0: Enter Autocomplete Selection, Antigravity Model+Usage Dropdown
 
   // 4. Zero raw emoji glyphs anywhere in src/*.ts AND in generated webview HTML
   const emojiRe = /[\p{Extended_Pictographic}\u2600-\u27BF]/gu;
-  const srcDir = path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '..', 'src');
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
   const srcHits = [];
   for (const f of fs.readdirSync(srcDir).filter((x) => x.endsWith('.ts'))) {
     const content = fs.readFileSync(path.join(srcDir, f), 'utf8');
@@ -2019,5 +2020,156 @@ test('12. v0.9.0: No Popover Blink (Zero backdrop-filter), Composer Snow Drift, 
     await host.fed.shutdown();
     fs.rmSync(hostDir, { recursive: true, force: true });
     fs.rmSync(f1Dir, { recursive: true, force: true });
+  }
+});
+
+test('13. v0.9.2: Persistent Chat Memory, Multi-User File Edit & Delete Sync, Preferred Model Routing & Inline Effort Picker', async () => {
+  const { buildAgyGroundedPrompt } = require('../out/ai.js');
+  const { buildProjectManifest, diffProjectManifests } = require('../out/syncEngine.js');
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+
+  // 1. Persistent channel memory survives store reload & grounds Antigravity prompts
+  const memDir = mkTempDir('v92-mem');
+  try {
+    const s1 = new WorkspaceGcStore(memDir);
+    const msgs = [];
+    for (let i = 1; i <= 30; i += 1) {
+      msgs.push({
+        id: `m_${i}`,
+        roomId: 'r1',
+        channelId: 'general',
+        senderType: i % 2 === 0 ? 'ai' : 'human',
+        senderId: i % 2 === 0 ? 'agy' : 'u1',
+        senderName: i % 2 === 0 ? 'Gemini Neon' : 'Alice',
+        content: `Turn ${i}: decided to use port 8088 for backend service.`,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    const mem = s1.refreshChannelMemoryFromMessages('r1:general', msgs, 24);
+    assert.ok(mem.summary.includes('port 8088'), 'Older messages must be rolled into persistent summary');
+    s1.recordFileFact('r1:general', { path: 'src/server.ts', action: 'edited', by: 'Gemini Neon' });
+    s1.setAgyConversationId('r1:general', 'agy-cli:gemini-4-neon-high', 'conv_abc_123');
+
+    // Reload store from disk and verify memory persisted
+    const s2 = new WorkspaceGcStore(memDir);
+    const reloaded = s2.getChannelMemory('r1:general');
+    assert.ok(reloaded.summary.includes('port 8088'));
+    assert.equal(reloaded.fileFacts.some((f) => f.path === 'src/server.ts' && f.action === 'edited'), true);
+    assert.equal(s2.getAgyConversationId('r1:general', 'agy-cli:gemini-4-neon-high'), 'conv_abc_123');
+
+    const grounded = buildAgyGroundedPrompt({
+      roomName: 'CoreApp',
+      folderPath: memDir,
+      branchName: 'main',
+      notes: 'Use strict TypeScript.',
+      modelLabel: 'Gemini Neon (High)',
+      messages: msgs,
+      catchUpMode: false,
+      channelMemory: reloaded,
+    });
+    assert.ok(grounded.includes('Earlier Conversation Memory'));
+    assert.ok(grounded.includes('src/server.ts'));
+    assert.ok(grounded.includes('Use strict TypeScript.'));
+  } finally {
+    fs.rmSync(memDir, { recursive: true, force: true });
+  }
+
+  // 2. Multi-user file diffing & full create/edit/delete sync across Host <-> Peer 1 <-> Peer 2
+  const hostStoreDir = mkTempDir('v92-hstore');
+  const p1StoreDir = mkTempDir('v92-p1store');
+  const p2StoreDir = mkTempDir('v92-p2store');
+  const hostProj = mkTempDir('v92-hproj');
+  const p1Mirror = mkTempDir('v92-p1mir');
+  const p2Mirror = mkTempDir('v92-p2mir');
+
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiUrl: '',
+    customOpenAiModel: '',
+    googleCloudProject: '',
+  });
+  const mkNode = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => false,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+  const host = mkNode(hostStoreDir);
+  const p1 = mkNode(p1StoreDir);
+  const p2 = mkNode(p2StoreDir);
+
+  try {
+    fs.writeFileSync(path.join(hostProj, 'app.ts'), 'export const v = 1;\n');
+    fs.writeFileSync(path.join(hostProj, 'obsolete.ts'), 'export const old = true;\n');
+
+    await host.fed.initialize('HostV92');
+    await p1.fed.initialize('PeerOne');
+    await p2.fed.initialize('PeerTwo');
+    const room = host.fed.createHostedRoom({ name: 'SyncAllV92', folderPath: hostProj });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const j1 = await p1.fed.joinRemoteRoomByToken(invite, 'PeerOne');
+    const j2 = await p2.fed.joinRemoteRoomByToken(invite, 'PeerTwo');
+    p1.store.setRemoteRoomLocalFolder(j1.key, p1Mirror);
+    p2.store.setRemoteRoomLocalFolder(j2.key, p2Mirror);
+
+    // Initial pull for both peers
+    await p1.fed.syncPullRemoteRoom(j1.key);
+    await p2.fed.syncPullRemoteRoom(j2.key);
+    assert.equal(fs.readFileSync(path.join(p1Mirror, 'app.ts'), 'utf8'), 'export const v = 1;\n');
+    assert.equal(fs.existsSync(path.join(p2Mirror, 'obsolete.ts')), true);
+
+    // PeerOne edits app.ts, creates new.ts, and deletes obsolete.ts -> diff + push -> Host & PeerTwo both get ALL changes!
+    const before = buildProjectManifest(p1Mirror, j1.key, 1);
+    fs.writeFileSync(path.join(p1Mirror, 'app.ts'), 'export const v = 2;\n');
+    fs.writeFileSync(path.join(p1Mirror, 'new.ts'), 'export const added = true;\n');
+    fs.unlinkSync(path.join(p1Mirror, 'obsolete.ts'));
+    const after = buildProjectManifest(p1Mirror, j1.key, 1);
+    const diff = diffProjectManifests(before, after);
+    assert.deepEqual(diff.added, ['new.ts']);
+    assert.deepEqual(diff.modified, ['app.ts']);
+    assert.deepEqual(diff.deleted, ['obsolete.ts']);
+
+    const pushRes = await p1.fed.syncPushRemoteRoom(j1.key, [...diff.added, ...diff.modified], undefined, diff.deleted);
+    assert.equal(pushRes.pushedCount, 2);
+    assert.equal(pushRes.deletedCount, 1);
+    assert.equal(fs.readFileSync(path.join(hostProj, 'app.ts'), 'utf8'), 'export const v = 2;\n');
+    assert.equal(fs.existsSync(path.join(hostProj, 'new.ts')), true);
+    assert.equal(fs.existsSync(path.join(hostProj, 'obsolete.ts')), false);
+
+    // PeerTwo pulls and gets updated app.ts, new.ts, AND deletion of obsolete.ts!
+    const p2Pull = await p2.fed.syncPullRemoteRoom(j2.key);
+    assert.equal(p2Pull.pulledCount, 2);
+    assert.equal(p2Pull.deletedCount, 1);
+    assert.equal(fs.readFileSync(path.join(p2Mirror, 'app.ts'), 'utf8'), 'export const v = 2;\n');
+    assert.equal(fs.existsSync(path.join(p2Mirror, 'new.ts')), true);
+    assert.equal(fs.existsSync(path.join(p2Mirror, 'obsolete.ts')), false);
+
+    // 3. Webview HTML includes inline effort picker, grouped messages, zero backdrop-filter, valid JS
+    const html = buildChatWebviewHtml();
+    assert.ok(html.includes('btnEffortPicker'));
+    assert.ok(html.includes('effort-picker-btn'));
+    assert.ok(html.includes('msg-row.grouped'));
+    assert.ok(html.includes('btnNotifications'));
+    assert.ok(html.includes('btnMarkAllRead'));
+    assert.equal(html.includes('backdrop-filter'), false);
+    const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
+  } finally {
+    await p2.fed.shutdown();
+    await p1.fed.shutdown();
+    await host.fed.shutdown();
+    fs.rmSync(hostStoreDir, { recursive: true, force: true });
+    fs.rmSync(p1StoreDir, { recursive: true, force: true });
+    fs.rmSync(p2StoreDir, { recursive: true, force: true });
+    fs.rmSync(hostProj, { recursive: true, force: true });
+    fs.rmSync(p1Mirror, { recursive: true, force: true });
+    fs.rmSync(p2Mirror, { recursive: true, force: true });
   }
 });

@@ -84,10 +84,10 @@ export function buildChatWebviewHtml(): string {
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      min-height: 46px;
+      min-height: 48px;
       padding: 6px 12px;
       border-bottom: 1px solid var(--gc-border);
-      background: color-mix(in srgb, var(--gc-card) 65%, var(--gc-bg));
+      background: color-mix(in srgb, var(--gc-card) 78%, var(--gc-bg));
       flex-shrink: 0;
       user-select: none;
     }
@@ -453,6 +453,13 @@ export function buildChatWebviewHtml(): string {
       gap: 8px;
       max-width: 100%;
     }
+    .msg-row.grouped {
+      margin-top: -5px;
+    }
+    .msg-row.grouped .avatar-spacer {
+      width: 28px;
+      flex-shrink: 0;
+    }
     .msg-row.me { justify-content: flex-end; }
     .msg-row.system { justify-content: center; }
 
@@ -507,9 +514,11 @@ export function buildChatWebviewHtml(): string {
       border-radius: 16px 16px 5px 16px;
     }
     .msg-row.ai .bubble {
-      background: color-mix(in srgb, var(--gc-surface) 88%, var(--gc-card));
-      border-color: color-mix(in srgb, var(--gc-link) 32%, var(--gc-border));
-      border-radius: 16px 16px 16px 6px;
+      background: color-mix(in srgb, var(--gc-surface) 92%, var(--gc-card));
+      border-color: color-mix(in srgb, var(--gc-link) 34%, var(--gc-border));
+      border-left: 2.5px solid color-mix(in srgb, var(--gc-link) 72%, var(--gc-accent));
+      border-radius: 14px 16px 16px 6px;
+      padding: 9px 13px;
     }
     .msg-row.ai.err .bubble {
       background: color-mix(in srgb, var(--gc-deleted) 10%, var(--gc-surface));
@@ -920,14 +929,14 @@ export function buildChatWebviewHtml(): string {
     }
     .composer {
       border: 1px solid var(--gc-border);
-      border-radius: var(--gc-radius-lg);
-      background: var(--gc-input-bg);
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+      border-radius: 18px;
+      background: color-mix(in srgb, var(--gc-input-bg) 96%, var(--gc-card));
+      box-shadow: 0 6px 22px rgba(0, 0, 0, 0.22);
       transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
     .composer:focus-within {
       border-color: var(--gc-link);
-      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--gc-link) 55%, transparent), 0 8px 26px rgba(0, 0, 0, 0.28);
     }
     .composer.dragover {
       border-color: var(--gc-added);
@@ -1346,6 +1355,26 @@ export function buildChatWebviewHtml(): string {
       background: var(--gc-hover);
       border-color: var(--gc-link);
     }
+    .effort-picker-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: color-mix(in srgb, var(--gc-accent) 14%, transparent);
+      border: 1px solid color-mix(in srgb, var(--gc-accent) 40%, var(--gc-border));
+      border-radius: var(--gc-radius-pill);
+      padding: 3px 8px;
+      font-size: 0.77em;
+      font-weight: 600;
+      color: var(--gc-link);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .effort-picker-btn:hover, .effort-picker-btn.active {
+      background: color-mix(in srgb, var(--gc-accent) 24%, transparent);
+      border-color: var(--gc-link);
+      color: var(--gc-fg);
+    }
     .model-picker-name {
       overflow: hidden;
       text-overflow: ellipsis;
@@ -1523,6 +1552,9 @@ export function buildChatWebviewHtml(): string {
       bundle: null,
       models: [],
       tunnel: { status: 'stopped', publicUrl: '', provider: '', verified: false, error: '' },
+      unreadCounts: {},
+      totalUnread: 0,
+      recentUnread: [],
       sendWithEnter: true,
       hasGeminiKey: false,
       googleEmail: '',
@@ -1557,6 +1589,7 @@ export function buildChatWebviewHtml(): string {
     const savedUiState = (typeof vscode.getState === 'function' && vscode.getState()) || {};
     let snowEnabled = savedUiState.snowEnabled !== undefined ? Boolean(savedUiState.snowEnabled) : true;
     let modelPopOpen = false;
+    let effortPopOpen = false;
     let usageFlyoutOpen = false;
     let openTierFamily = '';
     let modelPopAnim = false;
@@ -1564,14 +1597,16 @@ export function buildChatWebviewHtml(): string {
     let tierPopAnim = false;
     let lastModelFetchMs = 0;
     let lastAgySig = '';
-    let selectedModelIdByRoom = {};
+    let selectedModelIdByRoom = savedUiState.selectedModelIdByRoom && typeof savedUiState.selectedModelIdByRoom === 'object'
+      ? { ...savedUiState.selectedModelIdByRoom }
+      : {};
     let soloModelIdByRoom = savedUiState.soloModelIdByRoom && typeof savedUiState.soloModelIdByRoom === 'object'
       ? { ...savedUiState.soloModelIdByRoom }
       : {};
 
     function persistUiState() {
       if (typeof vscode.setState === 'function') {
-        vscode.setState({ snowEnabled, soloModelIdByRoom });
+        vscode.setState({ snowEnabled, selectedModelIdByRoom, soloModelIdByRoom });
       }
     }
 
@@ -1623,6 +1658,7 @@ export function buildChatWebviewHtml(): string {
       logout: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M6 2.6H3a1 1 0 0 0-1 1v8.8a1 1 0 0 0 1 1h3M10.2 5l3.2 3-3.2 3M6.2 8h7"/>',
       home: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2 7.6L8 2.4l6 5.2M3.6 6.4v6.8h8.8V6.4"/>',
       rocket: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M9.6 2.2c2.2 0 3.9 1.6 4.1 3.8-.5 2.4-2.2 4.6-4.7 6L6 9c1.4-2.5 3.6-4.2 6-4.7zM6 9L3.6 12.4M6.8 12.2l1.4-1.4M3.6 8.2l1.4-1.4"/>',
+      bell: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M8 2a3.8 3.8 0 0 0-3.8 3.8v2.4L3 10.6h10l-1.2-2.4V5.8A3.8 3.8 0 0 0 8 2zM6.6 12.6a1.5 1.5 0 0 0 2.8 0"/>',
       dot: '<circle cx="8" cy="8" r="3.2" fill="currentColor"/>',
     };
 
@@ -2079,6 +2115,31 @@ export function buildChatWebviewHtml(): string {
       const room = state.bundle ? state.bundle.room : null;
       const isHosted = room && room.kind === 'hosted';
       const amAdmin = isAmAdmin();
+
+      if (drawer === 'notifications') {
+        const items = Array.isArray(state.recentUnread) ? state.recentUnread : [];
+        const total = Number(state.totalUnread || 0);
+        return '<div class="' + dCls + '">'
+          + '<div class="drawer-head">'
+          + '<span>' + ico('bell', 15) + ' Unread Notifications' + (total > 0 ? ' (' + total + ')' : '') + '</span>'
+          + '<div style="display:flex;align-items:center;gap:6px;">'
+          + (total > 0 ? '<button class="btn-sec" id="btnMarkAllRead" style="padding:3px 10px;font-size:0.84em;">Mark all read</button>' : '')
+          + '<button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button>'
+          + '</div></div>'
+          + (items.length
+            ? items.map((it) =>
+                '<div class="card-row" style="cursor:pointer;" data-jump-unread-room="' + esc(it.roomKey) + '" data-jump-unread-ch="' + esc(it.channelId || 'general') + '">'
+                + '<div style="min-width:0;flex:1;">'
+                + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">'
+                + '<strong style="color:var(--gc-link);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">#' + esc(it.roomName) + (it.channelId && it.channelId !== 'general' ? ' / #' + esc(it.channelId) : '') + '</strong>'
+                + '<span class="muted" style="flex-shrink:0;">' + fmtTime(it.createdAt) + '</span>'
+                + '</div>'
+                + '<div style="font-size:0.9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>' + esc(it.senderName) + ':</strong> ' + esc(it.preview) + '</div>'
+                + '</div></div>'
+              ).join('')
+            : '<div class="muted" style="padding:14px 4px;text-align:center;">You&#39;re all caught up — no unread messages!</div>')
+          + '</div>';
+      }
 
       if (drawer === 'create') {
         return '<div class="' + dCls + '">'
@@ -2595,9 +2656,11 @@ export function buildChatWebviewHtml(): string {
       }
 
       let lastHumanPrompt = '';
+      let prevRenderedMsg = null;
       for (const m of messages) {
         if (m.senderType === 'human' && m.content) lastHumanPrompt = m.content;
         if (m.senderType === 'system') {
+          prevRenderedMsg = null;
           const isErrSys = /\\berror\\b|\\(50[0234]\\)|\\(429\\)|\\(400\\)|UNAVAILABLE/i.test(String(m.content || ''));
           if (isErrSys) {
             const isCloudBusy = /gemini|503|429|UNAVAILABLE|demand/i.test(String(m.content || ''));
@@ -2625,7 +2688,17 @@ export function buildChatWebviewHtml(): string {
         }
         const isMe = m.senderType === 'human' && m.senderId === state.myUserId;
         const isAi = m.senderType === 'ai';
-        const rowCls = isMe ? 'me' : (isAi ? (m.isError ? 'ai err' : 'ai') : 'other');
+        const isGrouped = Boolean(
+          prevRenderedMsg &&
+          !isAi &&
+          prevRenderedMsg.senderType === 'human' &&
+          prevRenderedMsg.senderId === m.senderId &&
+          !m.replyToId &&
+          !m.poll &&
+          (Date.parse(m.createdAt) - Date.parse(prevRenderedMsg.createdAt) < 180_000),
+        );
+        prevRenderedMsg = m;
+        const rowCls = (isMe ? 'me' : (isAi ? (m.isError ? 'ai err' : 'ai') : 'other')) + (isGrouped ? ' grouped' : '');
         const quoted = m.replyToId ? byId.get(m.replyToId) : null;
         const isSenderOwner = m.senderId === bundle.room.hostUserId;
         const isSenderAdmin = m.senderId && admins.includes(m.senderId);
@@ -2669,23 +2742,27 @@ export function buildChatWebviewHtml(): string {
         const senderProf = !isAi && !isMe ? getMemberProfile(m.senderId, m.senderName) : null;
         html += '<div class="msg-row ' + rowCls + '">'
           + (!isMe
-            ? (isAi
-              ? '<div class="avatar" style="background:color-mix(in srgb, var(--gc-accent) 26%, var(--gc-card))">' + ico('sparkle', 14, 'color:var(--gc-link)') + '</div>'
-              : renderUserAvatar(senderProf, m.senderName))
+            ? (isGrouped
+              ? '<div class="avatar-spacer"></div>'
+              : (isAi
+                ? '<div class="avatar" style="background:color-mix(in srgb, var(--gc-accent) 26%, var(--gc-card))">' + ico('sparkle', 14, 'color:var(--gc-link)') + '</div>'
+                : renderUserAvatar(senderProf, m.senderName)))
             : '')
           + '<div class="msg-col">'
           + '<div class="bubble">'
-          + '<div class="msg-sender">'
-          + '<span class="msg-sender-left">'
-          + (!isMe
-            ? '<span style="color:' + (isAi ? 'var(--gc-link)' : avatarColor(m.senderName)) + '">' + esc(m.senderName) + '</span>'
-              + (isSenderOwner ? '<span class="badge owner">Owner</span>' : isSenderAdmin ? '<span class="badge admin">Admin</span>' : '')
-              + (isAi && m.billedToUserName ? '<span class="muted" style="font-weight:400;">' + esc(m.billedToUserName) + (m.tokenUsage && m.tokenUsage.totalTokens ? ' · ' + m.tokenUsage.totalTokens.toLocaleString() + ' tok' : '') + '</span>' : '')
-            : '<span style="color:var(--gc-link)">You</span>')
-          + (m.pinned ? '<span style="color:var(--gc-link);">' + ico('pin', 12) + '</span>' : '')
-          + '</span>'
-          + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + ico('check', 12) + '</span>' : '') + '</span>'
-          + '</div>'
+          + (!isGrouped
+            ? '<div class="msg-sender">'
+              + '<span class="msg-sender-left">'
+              + (!isMe
+                ? '<span style="color:' + (isAi ? 'var(--gc-link)' : avatarColor(m.senderName)) + '">' + esc(m.senderName) + '</span>'
+                  + (isSenderOwner ? '<span class="badge owner">Owner</span>' : isSenderAdmin ? '<span class="badge admin">Admin</span>' : '')
+                  + (isAi && m.billedToUserName ? '<span class="muted" style="font-weight:400;">' + esc(m.billedToUserName) + (m.tokenUsage && m.tokenUsage.totalTokens ? ' · ' + m.tokenUsage.totalTokens.toLocaleString() + ' tok' : '') + '</span>' : '')
+                : '<span style="color:var(--gc-link)">You</span>')
+              + (m.pinned ? '<span style="color:var(--gc-link);">' + ico('pin', 12) + '</span>' : '')
+              + '</span>'
+              + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + ico('check', 12) + '</span>' : '') + '</span>'
+              + '</div>'
+            : '')
           + (quoted ? '<div class="reply-quote"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
           + (m.poll ? pollHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>')
           + imgsHtml
@@ -2803,12 +2880,20 @@ export function buildChatWebviewHtml(): string {
       let html = '';
 
       // Top Header
+      const totalUnread = Number(state.totalUnread || 0);
+      const getRoomUnreadTotal = (rk) => {
+        const chMap = (state.unreadCounts && state.unreadCounts[rk]) || {};
+        return Object.values(chMap).reduce((acc, n) => acc + (Number(n) || 0), 0);
+      };
       html += '<div class="topbar">'
         + '<div class="top-left">'
         + '<div class="xc-badge" data-tip="Workspace (XC)">XC</div>'
         + (state.rooms.length
           ? '<select id="roomSelect" class="room-select">'
-            + state.rooms.map((r) => '<option value="' + esc(r.key) + '"' + (r.key === state.activeRoomKey ? ' selected' : '') + '>#' + esc(r.name) + (r.kind === 'remote' ? ' (remote)' : '') + '</option>').join('')
+            + state.rooms.map((r) => {
+                const ru = getRoomUnreadTotal(r.key);
+                return '<option value="' + esc(r.key) + '"' + (r.key === state.activeRoomKey ? ' selected' : '') + '>#' + esc(r.name) + (r.kind === 'remote' ? ' (remote)' : '') + (ru > 0 ? ' (' + ru + ' unread)' : '') + '</option>';
+              }).join('')
             + '</select>'
           : '<span style="font-weight:700;">Workspace (XC)</span>')
         + (room
@@ -2819,6 +2904,7 @@ export function buildChatWebviewHtml(): string {
           : '')
         + '</div>'
         + '<div class="icon-row">'
+        + '<button class="tbtn ' + (drawer === 'notifications' ? 'active' : '') + '" id="btnNotifications" data-drawer="notifications" data-tip="' + (totalUnread > 0 ? totalUnread + ' unread message(s)' : 'Unread notifications') + '">' + ico('bell', 14, totalUnread > 0 ? 'color:var(--gc-warn)' : '') + (totalUnread > 0 ? '<span class="unread-dot" style="margin-left:2px;">' + totalUnread + '</span>' : '') + '</button>'
         + '<button class="tbtn ' + (snowEnabled ? 'active' : '') + '" id="btnToggleSnow" data-tip="' + (snowEnabled ? 'Disable ambient snow' : 'Enable Antigravity snow') + '">' + ico('snowflake', 14) + '</button>'
         + (room ? '<button class="tbtn ' + (searchOpen ? 'active' : '') + '" id="btnToggleSearch" data-tip="Search messages in this channel (Ctrl+F)">' + ico('search', 14) + '</button>' : '')
         + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">' + ico('folder', 14) + ' Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
@@ -2842,8 +2928,10 @@ export function buildChatWebviewHtml(): string {
             const isActive = state.activeChannelId === c.id;
             const isSub = c.kind === 'subgroup';
             const canManage = isSub && (amAdmin || c.createdByUserId === state.myUserId);
+            const extUnread = Number((state.unreadCounts && state.unreadCounts[state.activeRoomKey] && state.unreadCounts[state.activeRoomKey][c.id]) || 0);
+            const chUnread = Math.max(extUnread, Number(unreadByChannel[c.id] || 0));
             return '<span class="chan-tab-wrap">'
-              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" data-tip="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + (!isActive && unreadByChannel[c.id] ? '<span class="unread-dot">' + unreadByChannel[c.id] + '</span>' : '') + '</button>'
+              + '<button class="chan-tab ' + (isActive ? 'active' : '') + '" data-chan="' + esc(c.id) + '" data-tip="' + esc(c.description || '#' + c.name) + '">#' + esc(c.name) + (!isActive && chUnread ? '<span class="unread-dot">' + chUnread + '</span>' : '') + '</button>'
               + (isActive && canManage ? '<button class="chan-mini-act" data-edit-chan="' + esc(c.id) + '" data-tip="Manage sub-group members &amp; settings">' + ico('settings', 12) + '</button>' : '')
               + (isActive && canManage ? '<button class="chan-mini-act del" data-delete-chan="' + esc(c.id) + '" data-delete-chan-name="' + esc(c.name) + '" data-tip="Remove sub-group">' + ico('close', 11) + '</button>' : '')
               + (isActive && isSub && !canManage ? '<button class="chan-mini-act del" data-leave-chan="' + esc(c.id) + '" data-tip="Exit sub-group">' + ico('logout', 12) + '</button>' : '')
@@ -2900,9 +2988,32 @@ export function buildChatWebviewHtml(): string {
         const activeModel = getSelectedModelObj();
         const activeDisp = activeModel ? splitModelDisplay(activeModel) : { name: 'Select Model', tier: '' };
         const activeUsage = activeModel ? getModelUsageHint(activeModel) : { text: '', pct: null, warn: false };
+        const activeFamilyForEffort = activeModel
+          ? families.find((f) => f.variants.some((v) => v.model.id === activeModel.id))
+          : null;
+        const hasInlineEffort = Boolean(activeFamilyForEffort && activeFamilyForEffort.variants.length > 1);
 
         let modelPopoverHtml = '';
-        if (modelPopOpen) {
+        if (effortPopOpen && activeFamilyForEffort && activeFamilyForEffort.variants.length > 1) {
+          modelPopoverHtml = '<div class="agy-popover-wrap" id="modelPopoverWrap">'
+            + '<div class="agy-tier-pop' + (tierPopAnim ? ' pop-open-anim' : '') + '">'
+            + '<div class="agy-pop-head"><span>' + esc(activeFamilyForEffort.name) + ' · Effort Level</span></div>'
+            + '<div class="agy-pop-list">'
+            + activeFamilyForEffort.variants.map((v) => {
+                const isSel = activeModel && activeModel.id === v.model.id;
+                const sub = tierSubtitle(v.tier);
+                return '<button class="agy-pop-row ' + (isSel ? 'selected' : '') + '" data-pick-model-id="' + esc(v.model.id) + '" data-pick-model-mention="' + esc(v.model.mention) + '">'
+                  + '<span class="agy-pop-row-left" style="flex-direction:column;align-items:flex-start;gap:1px;">'
+                  + '<span class="agy-pop-title">' + esc(v.tier) + '</span>'
+                  + '<span class="muted" style="font-size:0.78em;">' + esc(sub || v.model.mention) + '</span>'
+                  + '</span>'
+                  + '<span class="agy-pop-row-right">'
+                  + '<span class="muted" style="font-size:0.78em;">' + esc(v.model.mention) + '</span>'
+                  + (isSel ? ico('check', 13, 'color:var(--gc-fg)') : '')
+                  + '</span></button>';
+              }).join('')
+            + '</div></div></div>';
+        } else if (modelPopOpen) {
           const agy = state.agyStatus || {};
           const lAi = state.localAiStatus || {};
           const groups = agy.groups || [];
@@ -3019,17 +3130,23 @@ export function buildChatWebviewHtml(): string {
                 + '<button class="attach-rm" data-rm-att="' + esc(att.id) + '">×</button></div>'
               ).join('') + '</div>'
             : '')
-          + '<textarea id="msgInput" rows="1" placeholder="' + (state.activeChannelId === 'solo' ? 'Ask ' + esc(activeDisp.name) + ' privately, or paste screenshot (Ctrl+V)...' : 'Message #' + esc(state.activeChannelId) + ', @mention AI, or / for commands...') + '">' + esc(draftText) + '</textarea>'
+          + '<textarea id="msgInput" rows="1" placeholder="' + (state.activeChannelId === 'solo' ? 'Ask ' + esc(activeDisp.name) + (activeDisp.tier ? ' (' + esc(activeDisp.tier) + ')' : '') + ' privately, or paste screenshot (Ctrl+V)...' : (activeModel ? 'Ask ' + esc(activeDisp.name) + (activeDisp.tier ? ' (' + esc(activeDisp.tier) + ')' : '') + ' in #' + esc(state.activeChannelId) + '...' : 'Message #' + esc(state.activeChannelId) + ', @mention AI, or / for commands...')) + '">' + esc(draftText) + '</textarea>'
           + '<div class="composer-bar">'
           + '<div class="composer-tools">'
-          + '<button class="model-picker-btn ' + (modelPopOpen ? 'active' : '') + '" id="btnModelPicker" data-tip="Pick AI model, effort tier &amp; live usage (Alt+M)">'
+          + '<button class="model-picker-btn ' + (modelPopOpen ? 'active' : '') + '" id="btnModelPicker" data-tip="Pick AI model &amp; live usage (Alt+M)">'
           + (activeModel ? modelIcon(activeModel, 13) : ico('sparkle', 13, 'color:var(--gc-muted)'))
-          + '<span class="model-picker-name">' + esc(activeDisp.name) + (activeDisp.tier ? ' <span class="muted">' + esc(activeDisp.tier) + '</span>' : '') + '</span>'
+          + '<span class="model-picker-name">' + esc(activeDisp.name) + (!hasInlineEffort && activeDisp.tier ? ' <span class="muted">' + esc(activeDisp.tier) + '</span>' : '') + '</span>'
           + (activeUsage.text ? '<span style="font-size:0.88em;' + (activeUsage.warn ? 'color:var(--gc-warn);font-weight:600;' : 'color:var(--gc-muted);') + '">' + esc(activeUsage.text) + '</span>' : '')
           + ico('chevronDown', 12)
           + '</button>'
+          + (hasInlineEffort
+            ? '<button class="effort-picker-btn ' + (effortPopOpen ? 'active' : '') + '" id="btnEffortPicker" data-tip="Change effort level (' + esc(activeDisp.tier || 'Medium') + ')">'
+              + '<span>' + esc(activeDisp.tier || 'Medium') + '</span>'
+              + ico('chevronDown', 11)
+              + '</button>'
+            : '')
           + (activeModel && state.activeChannelId !== 'solo'
-            ? '<button class="model-clear-btn" id="btnClearModelInline" data-tip="Clear selected model (human chat)">' + ico('close', 11) + '</button>'
+            ? '<button class="model-clear-btn" id="btnClearModelInline" data-tip="Clear selected model (switch to human chat)">' + ico('close', 11) + '</button>'
             : '')
           + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">' + ico('image', 12) + ' Image</button>'
           + '<button class="pill-mini" id="btnAddSel" data-tip="Insert code: editor selection, file, or blank block">' + ico('code', 12) + ' Code</button>'
@@ -3199,13 +3316,10 @@ export function buildChatWebviewHtml(): string {
       const rId = replyTo ? replyTo.id : null;
       replyTo = null;
       modelPopOpen = false;
+      effortPopOpen = false;
       usageFlyoutOpen = false;
       openTierFamily = '';
       const selModel = getSelectedModelObj();
-      if (state.activeChannelId !== 'solo' && state.activeRoomKey && selectedModelIdByRoom[state.activeRoomKey]) {
-        selectedModelIdByRoom[state.activeRoomKey] = '';
-        persistUiState();
-      }
       if (input) { input.value = ''; input.style.height = 'auto'; }
       vscode.postMessage({
         type: 'sendMessage',
@@ -3242,6 +3356,29 @@ export function buildChatWebviewHtml(): string {
         btn.addEventListener('click', () => { drawer = null; render(); });
       });
 
+      const btnMarkAllRead = document.getElementById('btnMarkAllRead');
+      if (btnMarkAllRead) {
+        btnMarkAllRead.addEventListener('click', () => {
+          unreadByChannel = {};
+          vscode.postMessage({ type: 'markAllRead' });
+          drawer = null;
+          render();
+        });
+      }
+
+      document.querySelectorAll('[data-jump-unread-room]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const rk = el.getAttribute('data-jump-unread-room') || '';
+          const ch = el.getAttribute('data-jump-unread-ch') || 'general';
+          if (!rk) return;
+          drawer = null;
+          state.activeChannelId = ch;
+          delete unreadByChannel[ch];
+          vscode.postMessage({ type: 'selectRoom', roomKey: rk, channelId: ch });
+          render();
+        });
+      });
+
       document.querySelectorAll('[data-chan]').forEach((btn) => {
         btn.addEventListener('click', () => {
           const ch = btn.getAttribute('data-chan');
@@ -3267,6 +3404,7 @@ export function buildChatWebviewHtml(): string {
       if (btnModelPicker) {
         btnModelPicker.addEventListener('click', (e) => {
           e.stopPropagation();
+          effortPopOpen = false;
           modelPopOpen = !modelPopOpen;
           if (modelPopOpen) {
             modelPopAnim = true;
@@ -3293,6 +3431,20 @@ export function buildChatWebviewHtml(): string {
         });
       }
 
+      const btnEffortPicker = document.getElementById('btnEffortPicker');
+      if (btnEffortPicker) {
+        btnEffortPicker.addEventListener('click', (e) => {
+          e.stopPropagation();
+          modelPopOpen = false;
+          usageFlyoutOpen = false;
+          openTierFamily = '';
+          effortPopOpen = !effortPopOpen;
+          tierPopAnim = effortPopOpen;
+          render();
+          tierPopAnim = false;
+        });
+      }
+
       const modelPopoverWrap = document.getElementById('modelPopoverWrap');
       if (modelPopoverWrap) {
         modelPopoverWrap.addEventListener('click', (e) => e.stopPropagation());
@@ -3304,6 +3456,7 @@ export function buildChatWebviewHtml(): string {
           persistUiState();
         }
         modelPopOpen = false;
+        effortPopOpen = false;
         usageFlyoutOpen = false;
         openTierFamily = '';
         if (state.activeChannelId !== 'solo') {
@@ -3344,6 +3497,7 @@ export function buildChatWebviewHtml(): string {
             persistUiState();
           }
           modelPopOpen = false;
+          effortPopOpen = false;
           usageFlyoutOpen = false;
           openTierFamily = '';
           // In shared group channels, automatically insert/replace the leading @mention
@@ -4305,11 +4459,17 @@ export function buildChatWebviewHtml(): string {
     })();
 
     document.addEventListener('click', (e) => {
-      if (!modelPopOpen) return;
-      const inPop = e.target && e.target.closest && (e.target.closest('#modelPopoverWrap') || e.target.closest('#btnModelPicker'));
+      if (!modelPopOpen && !effortPopOpen) return;
+      const inPop = e.target && e.target.closest && (
+        e.target.closest('#modelPopoverWrap') ||
+        e.target.closest('#btnModelPicker') ||
+        e.target.closest('#btnEffortPicker')
+      );
       if (!inPop) {
         modelPopOpen = false;
+        effortPopOpen = false;
         usageFlyoutOpen = false;
+        openTierFamily = '';
         render();
       }
     });
@@ -4323,6 +4483,7 @@ export function buildChatWebviewHtml(): string {
         if (inp) inp.focus();
       } else if (e.altKey && e.key.toLowerCase() === 'm') {
         e.preventDefault();
+        effortPopOpen = false;
         modelPopOpen = !modelPopOpen;
         if (modelPopOpen) {
           modelPopAnim = true;
@@ -4336,9 +4497,11 @@ export function buildChatWebviewHtml(): string {
         }
         render();
         modelPopAnim = false;
-      } else if (e.key === 'Escape' && modelPopOpen) {
+      } else if (e.key === 'Escape' && (modelPopOpen || effortPopOpen)) {
         modelPopOpen = false;
+        effortPopOpen = false;
         usageFlyoutOpen = false;
+        openTierFamily = '';
         render();
       } else if (e.key === 'Escape' && searchOpen) {
         searchOpen = false;

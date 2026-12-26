@@ -30,5 +30,5 @@ npm install
 npm run typecheck
 npm test
 npm run package
-code --install-extension workspace-gc-0.1.0.vsix --force
+code --install-extension workspace-gc-0.9.2.vsix --force
 ```

@@ -2,7 +2,7 @@
   "name": "workspace-gc",
   "displayName": "Workspace (XC) — Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — shared Local GPU AI, live file explorer, offline auto push/pull sync, concurrent multi-user rooms, WhatsApp admin, polls & Antigravity quota.",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -281,6 +281,16 @@
           "type": "number",
           "default": 250000,
           "description": "Personal token budget used to display your % usage progress bar inside Group Chat."
+        },
+        "workspaceGc.notifications": {
+          "type": "string",
+          "enum": [
+            "all",
+            "mentions",
+            "off"
+          ],
+          "default": "all",
+          "description": "Desktop popup notifications for unread Group Chat messages (all messages, only @mentions, or off). Badge & status bar unread counters remain active."
         }
       }
     }
@@ -289,7 +299,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.1.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.2.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",
