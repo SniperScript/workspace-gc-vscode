@@ -174,6 +174,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       vscode.workspace.getConfiguration('workspaceGc').get<boolean>('requireHostApprovalForSelf', true),
     getLocalAiFullPerms: () =>
       vscode.workspace.getConfiguration('workspaceGc').get<boolean>('localAiFullPerms', true),
+    getDefaultFolderPath: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '',
+    getPermanentTunnelUrl: () =>
+      vscode.workspace.getConfiguration('workspaceGc').get<string>('permanentTunnelUrl', '').trim(),
     isWorkspaceTrusted: () => vscode.workspace.isTrusted,
     vsCodeLm: vsCodeLmBridge,
     onApprovalRequested: async (approval: RoomApproval, roomName: string) => {
@@ -2624,6 +2627,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand('workspaceGc.createRoom', async () => {
+      await vscode.commands.executeCommand('workspaceGc.chatView.focus');
+      if (surfaces.size > 0) {
+        for (const s of surfaces) {
+          if (!s.pinnedRoomKey) s.webview.postMessage({ type: 'openDrawer', drawer: 'create' });
+        }
+        return;
+      }
       const name = await vscode.window.showInputBox({
         title: 'New Group Chat',
         prompt: 'Enter a name for this Group Chat (each GC is completely isolated)',
@@ -2671,11 +2681,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
 
     vscode.commands.registerCommand('workspaceGc.joinRoom', async () => {
-      const clip = await vscode.env.clipboard.readText();
+      const clip = (await vscode.env.clipboard.readText()).trim();
+      const prefillToken = clip.startsWith('wsvs1:') ? clip : '';
+      await vscode.commands.executeCommand('workspaceGc.chatView.focus');
+      if (surfaces.size > 0) {
+        for (const s of surfaces) {
+          if (!s.pinnedRoomKey) {
+            s.webview.postMessage({ type: 'openDrawer', drawer: 'join', clipboardToken: prefillToken });
+          }
+        }
+        return;
+      }
       const token = await vscode.window.showInputBox({
         title: "Join Friend's Group Chat",
         prompt: 'Paste the wsvs1:... Secure Invite Token from your friend',
-        value: clip.trim().startsWith('wsvs1:') ? clip.trim() : '',
+        value: prefillToken,
         placeHolder: 'wsvs1:...',
       });
       if (!token?.trim()) return;

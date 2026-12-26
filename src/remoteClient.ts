@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.9.6',
+    'User-Agent': 'workspace-gc-vscode/0.9.7',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -1111,7 +1111,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.9.6',
+        'User-Agent': 'workspace-gc-vscode/0.9.7',
       },
     });
     this.ws = ws;
@@ -1156,6 +1156,11 @@ export class RemoteRoomClient extends EventEmitter {
             hostUrl: this.record.hostUrl,
             connected: this.connected,
           };
+        } else if (ev.type === 'host_url_updated' && typeof ev.hostUrl === 'string' && /^https?:\/\//i.test(ev.hostUrl)) {
+          this.record.hostUrl = ev.hostUrl.replace(/\/+$/, '');
+          if (this.cachedBundle) {
+            this.cachedBundle.room.hostUrl = this.record.hostUrl;
+          }
         } else if (ev.type === 'presence' && this.cachedBundle) {
           this.cachedBundle.room.onlineUserIds = ev.onlineUserIds || [];
         } else if (ev.type === 'status' && this.cachedBundle) {

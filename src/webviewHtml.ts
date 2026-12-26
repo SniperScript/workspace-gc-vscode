@@ -1591,6 +1591,7 @@ export function buildChatWebviewHtml(): string {
     let editingChannelId = '';
     let replyTo = null;
     let draftText = '';
+    let prefillJoinToken = '';
     let fileFilterText = '';
     let pendingAttachments = [];
     /** Supports multiple concurrent AI streams simultaneously (zero blocking!) */
@@ -2267,7 +2268,7 @@ export function buildChatWebviewHtml(): string {
         return '<div class="' + dCls + '">'
           + '<div class="drawer-head"><span>' + ico('link', 15) + ' Join Friend&#39;s Group Chat</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
           + '<div class="drawer-desc">Paste the encrypted <code>wsvs1:...</code> invite token from your friend and choose your display name. <strong>Note:</strong> Your display name is locked after joining — only a Group Admin can change it later.</div>'
-          + '<input id="joinTokenInput" class="field mono" placeholder="Paste wsvs1:... invite token" />'
+          + '<input id="joinTokenInput" class="field mono" value="' + esc(prefillJoinToken) + '" placeholder="Paste wsvs1:... invite token" />'
           + '<div class="row"><input id="joinNameInput" class="field" value="' + esc(state.localUser.name) + '" placeholder="Your Display Name (locked after joining)" /></div>'
           + '<div class="row"><button class="btn-primary" id="doJoinRoom">Join Group Chat</button></div>'
           + '</div>';
@@ -2961,8 +2962,6 @@ export function buildChatWebviewHtml(): string {
         + '<span>' + esc(quotaBadge.text) + '</span></button>'
         + (room ? '<button class="tbtn ' + (drawer === 'invite' ? 'active' : '') + '" data-drawer="invite">Invite</button>' : '')
         + '<button class="tbtn ' + (drawer === 'models' ? 'active' : '') + '" data-drawer="models">AI</button>'
-        + '<button class="tbtn ' + (drawer === 'create' ? 'active' : '') + '" data-drawer="create">+ New</button>'
-        + '<button class="tbtn ' + (drawer === 'join' ? 'active' : '') + '" data-drawer="join">Join</button>'
         + '</div></div>';
 
       // Channel Tabs Bar (WhatsApp Communities style with quick sub-group manage/remove!)
@@ -4505,6 +4504,19 @@ export function buildChatWebviewHtml(): string {
         if (inp2) {
           inp2.focus();
           try { inp2.setSelectionRange(inp2.value.length, inp2.value.length); } catch {}
+        }
+      } else if (msg.type === 'openDrawer' && msg.drawer) {
+        drawer = drawer === msg.drawer ? null : msg.drawer;
+        if (msg.drawer === 'join' && typeof msg.clipboardToken === 'string') {
+          prefillJoinToken = msg.clipboardToken;
+        }
+        render();
+        if (drawer === 'create') {
+          const el = document.getElementById('newRoomName');
+          if (el) el.focus();
+        } else if (drawer === 'join') {
+          const el = document.getElementById(prefillJoinToken ? 'joinNameInput' : 'joinTokenInput');
+          if (el) el.focus();
         }
       } else if (msg.type === 'toast') {
         showToast(msg.message);

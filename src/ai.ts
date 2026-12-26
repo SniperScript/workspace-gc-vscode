@@ -1046,6 +1046,33 @@ export function buildCrossGroupSoloContext(params: {
   return sections.join('\n\n');
 }
 
+function listWorkspaceFilesCompact(folderPath: string, limit = 40): string[] {
+  if (!folderPath) return [];
+  const out: string[] = [];
+  const skip = new Set(['.git', 'node_modules', 'dist', 'out', '.next', '__pycache__', '.venv', 'venv']);
+  const walk = (dir: string, relPrefix: string, depth: number) => {
+    if (out.length >= limit || depth > 2) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (out.length >= limit) break;
+      if (skip.has(ent.name) || ent.name.startsWith('.env')) continue;
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        walk(path.join(dir, ent.name), rel, depth + 1);
+      } else if (ent.isFile()) {
+        out.push(rel);
+      }
+    }
+  };
+  walk(folderPath, '', 0);
+  return out;
+}
+
 function buildSystemPrompt(
   roomName: string,
   folderPath: string,
@@ -1056,8 +1083,12 @@ function buildSystemPrompt(
   catchUpMode: boolean,
   channelMemory?: RoomChannelMemory,
 ): string {
+  const folderFiles = folderPath ? listWorkspaceFilesCompact(folderPath, 40) : [];
+  const filesSection = folderPath
+    ? `\n## Actual Files Currently In Project Folder\n${folderFiles.length ? folderFiles.map((f) => `- ${f}`).join('\n') : '(folder is currently empty)'}`
+    : '';
   const folderCtx = folderPath
-    ? `Bound project folder for this Group Chat ONLY: \`${folderPath}\` (branch \`${branchName}\`). All edits you make in this folder are automatically synced to every teammate in the Group Chat. You CANNOT and MUST NOT touch files outside this folder.`
+    ? `Bound project folder for this Group Chat ONLY: \`${folderPath}\` (branch \`${branchName}\`). All edits you make in this folder are automatically synced to every teammate in the Group Chat. You CANNOT and MUST NOT touch files outside this folder.${filesSection}`
     : 'This Group Chat has no bound local folder (discussion & code-snippet mode).';
 
   const completed = summarizeCompletedActions(messages);
@@ -1452,12 +1483,13 @@ export async function runRoomAi(params: {
 
   if (model.provider === 'local-openai') {
     const [baseUrl, actualModel] = model.model.split('|');
+    const localHistory = history.length > 12 ? history.slice(-12) : history;
     return runOpenAiCompatLoop({
       baseUrl,
       apiKey: secrets.customOpenAiKey || '',
       modelId: actualModel,
       systemPrompt,
-      history,
+      history: localHistory,
       hasFolder,
       invokeTool,
       thoughts,
@@ -1987,6 +2019,15 @@ export async function runOpenAiCompatLoop(opts: {
   const tools = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))
     : undefined;
+  const lastUserText = [...opts.history].reverse().find((h) => h.role === 'user')?.text || '';
+  const userAskedWriteAction =
+    /\b(write|save|create|make|clear|empty|update|edit|patch|delete|remove|append|rename|move|fix|implement|add|log)\b/i.test(lastUserText) &&
+    (/\.[a-z0-9]{1,6}\b/i.test(lastUserText) || /\b(file|log|script|code|folder|directory|function|class|component|bug)\b/i.test(lastUserText));
+  const userAskedReadAction =
+    /\b(read|show|check|inspect|list|view|open|search|find|what'?s in|contents? of|tell me what)\b/i.test(lastUserText) &&
+    (/\.[a-z0-9]{1,6}\b/i.test(lastUserText) || /\b(file|log|folder|directory|project|repo|codebase|code)\b/i.test(lastUserText));
+  const userAskedToolAction = Boolean(opts.hasFolder && (userAskedWriteAction || userAskedReadAction));
+
   let promptTokens = 0;
   let completionTokens = 0;
   let totalTokens = 0;
@@ -1995,20 +2036,23 @@ export async function runOpenAiCompatLoop(opts: {
 
   for (let step = 0; step < 8; step += 1) {
     opts.onStatus('thinking', `${opts.modelId} streaming (step ${step + 1})...`);
+    const makeBody = (msgs: Array<Record<string, unknown>>) =>
+      JSON.stringify({
+        model: opts.modelId,
+        messages: msgs,
+        temperature: 0.2,
+        max_tokens: 2048,
+        stream: Boolean(opts.onStreamDelta),
+        ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
+        ...(tools ? { tools, tool_choice: 'auto' } : {}),
+      });
     let resp = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
       },
-      body: JSON.stringify({
-        model: opts.modelId,
-        messages,
-        temperature: 0.2,
-        stream: Boolean(opts.onStreamDelta),
-        ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
-        ...(tools ? { tools, tool_choice: 'auto' } : {}),
-      }),
+      body: makeBody(messages),
       signal: opts.signal,
     });
     if (!resp.ok) {
@@ -2022,14 +2066,7 @@ export async function runOpenAiCompatLoop(opts: {
             'Content-Type': 'application/json',
             ...(opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {}),
           },
-          body: JSON.stringify({
-            model: opts.modelId,
-            messages,
-            temperature: 0.2,
-            stream: Boolean(opts.onStreamDelta),
-            ...(opts.onStreamDelta ? { stream_options: { include_usage: true } } : {}),
-            ...(tools ? { tools, tool_choice: 'auto' } : {}),
-          }),
+          body: makeBody(messages),
           signal: opts.signal,
         });
         if (!resp.ok) {
@@ -2184,29 +2221,27 @@ export async function runOpenAiCompatLoop(opts: {
     }
 
     if (calls.length === 0) {
-      // Unconditional anti-hallucination guardrail: NEVER let a model claim or promise it wrote/cleared/saved a file with 0 tool calls!
-      const lastUserText = [...opts.history].reverse().find((h) => h.role === 'user')?.text || '';
-      const userAskedFileWrite =
-        /\b(write|save|create|make|clear|empty|update|edit|patch|delete|remove|append|log)\b/i.test(lastUserText) &&
-        (/\.[a-z0-9]{1,6}\b/i.test(lastUserText) || /\b(file|log|script|code|folder|directory)\b/i.test(lastUserText));
+      // Unconditional anti-hallucination guardrail: NEVER let a model claim it read/wrote/cleared/saved a file with 0 tool calls!
       const modelClaimedOrPromised =
-        /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|cleared|updated|modified|deleted|removed|made|patched)\b/i.test(msgContent) ||
-        /\b(i'll|i will|let me|understood\.?\s+i\s+will|sure,?\s+i'll)\s+(create|write|save|clear|empty|update|edit|modify|delete|remove|patch|log)\b/i.test(msgContent) ||
+        /\b(i have|i've|successfully|just|already)\s+(created|written|wrote|saved|cleared|updated|modified|deleted|removed|made|patched|read|checked|inspected)\b/i.test(msgContent) ||
+        /\b(i'll|i will|let me|understood\.?\s+i\s+will|sure,?\s+i'll)\s+(create|write|save|clear|empty|update|edit|modify|delete|remove|patch|log|read|check|list)\b/i.test(msgContent) ||
         /\bcreated\s+(a\s+)?(new\s+)?[^\n]*file/i.test(msgContent) ||
         /\bthis will create\s+/i.test(msgContent) ||
-        (userAskedFileWrite && /```[\s\S]+```/.test(msgContent));
+        (userAskedWriteAction && /```[\s\S]+```/.test(msgContent)) ||
+        userAskedToolAction;
       if (opts.hasFolder && totalToolsExecuted === 0 && modelClaimedOrPromised) {
         if (nudgesUsed < 2) {
           nudgesUsed += 1;
-          opts.thoughts.push(`Verification guardrail caught unexecuted file claim/promise (nudge ${nudgesUsed}/2)`);
+          opts.thoughts.push(`Verification guardrail caught unexecuted file action (nudge ${nudgesUsed}/2)`);
           messages.push({
             role: 'user',
-            content:
-              'SYSTEM ERROR: ZERO tools were executed, so NOTHING was written, cleared, or saved on disk. Do NOT say "I will write..." or print a markdown code block. Call `write_file` NOW (omit `target_users`) using ONLY this exact XML+JSON format:\n<tool_call>\n{"name": "write_file", "arguments": {"path": "exact_filename.ext", "content": "file content here"}}\n</tool_call>',
+            content: userAskedReadAction && !userAskedWriteAction
+              ? 'SYSTEM ERROR: ZERO tools were executed, so you have NOT read any real file on disk. Do NOT guess file contents. Call `read_file` or `list_files` NOW using ONLY this exact XML+JSON format:\n<tool_call>\n{"name": "read_file", "arguments": {"path": "exact_filename.ext"}}\n</tool_call>'
+              : 'SYSTEM ERROR: ZERO tools were executed, so NOTHING was written, cleared, or saved on disk. Do NOT say "I will write..." or print a markdown code block. Call `write_file` NOW (omit `target_users`) using ONLY this exact XML+JSON format:\n<tool_call>\n{"name": "write_file", "arguments": {"path": "exact_filename.ext", "content": "file content here"}}\n</tool_call>',
           });
           continue;
         }
-        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> **Verification:** No file tool actually ran on disk — nothing was saved. Click **Save** on the code block above, or try \`@neon\`.`;
+        const warned = `${msgContent.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '').trim()}\n\n> **Verification:** No file tool actually ran on disk — nothing was read or modified. Click **Save** on a code block, or try \`@neon\`.`;
         return {
           content: warned,
           thoughts: opts.thoughts.join('\n'),

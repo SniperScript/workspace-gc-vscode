@@ -45,16 +45,16 @@ function hasBinary(name: string): boolean {
   return Boolean(resolveBinary(name));
 }
 
-export async function verifyTunnelHealth(baseUrl: string, retries = 3): Promise<boolean> {
+export async function verifyTunnelHealth(baseUrl: string, retries = 3, timeoutMs = 6500): Promise<boolean> {
   const clean = baseUrl.replace(/\/$/, '');
   for (let i = 0; i < retries; i += 1) {
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 4500);
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(`${clean}/api/health`, {
         headers: {
           'bypass-tunnel-reminder': 'true',
-          'User-Agent': 'workspace-gc-vscode/0.9.6',
+          'User-Agent': 'workspace-gc-vscode/0.9.7',
         },
         signal: ctrl.signal,
       });
@@ -76,9 +76,14 @@ export class TunnelController {
   } | null = null;
   private proc: ChildProcess | null = null;
   private watchdogTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
   private restarting = false;
+  private userStopped = true;
+  private consecutiveHealthFails = 0;
+  private reconnectAttempt = 0;
   private lastPort = 0;
   private lastPreferred: TunnelProviderName = 'auto';
+  private lastPermanentUrl = '';
   private lastOnUpdate?: (st: TunnelStatus) => void;
   private readonly preferredSubdomain: string;
   private state: TunnelStatus = {
@@ -105,22 +110,63 @@ export class TunnelController {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleAutoReconnect(reason: string): void {
+    if (this.userStopped || this.restarting || this.lastPort <= 0) return;
+    if (this.reconnectTimer) return;
+    this.reconnectAttempt += 1;
+    const delayMs = Math.min(12_000, 1800 * Math.pow(1.6, Math.min(this.reconnectAttempt - 1, 5)));
+    this.state = {
+      status: 'starting',
+      publicUrl: this.state.publicUrl,
+      provider: this.state.provider,
+      verified: false,
+      error: `${reason} — auto-reconnecting in ${Math.round(delayMs / 1000)}s...`,
+    };
+    this.lastOnUpdate?.(this.getState());
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.userStopped || this.restarting || this.lastPort <= 0) return;
+      this.restarting = true;
+      try {
+        await this.start(this.lastPort, this.lastOnUpdate, this.lastPreferred, true, this.lastPermanentUrl);
+      } finally {
+        this.restarting = false;
+      }
+    }, delayMs);
   }
 
   private armWatchdog(): void {
-    this.clearWatchdog();
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    this.consecutiveHealthFails = 0;
+    this.reconnectAttempt = 0;
+    // Fault-tolerant keepalive check every 35s; require 3 consecutive failures (~105s) before restarting so transient ISP blips NEVER drop teammates!
     this.watchdogTimer = setInterval(async () => {
-      if (this.restarting || this.state.status !== 'running' || !this.state.publicUrl) return;
-      const ok = await verifyTunnelHealth(this.state.publicUrl, 2);
-      if (!ok && this.state.status === 'running' && !this.restarting && this.lastPort > 0) {
+      if (this.userStopped || this.restarting || this.state.status !== 'running' || !this.state.publicUrl) return;
+      const ok = await verifyTunnelHealth(this.state.publicUrl, 2, 7000);
+      if (ok) {
+        this.consecutiveHealthFails = 0;
+        return;
+      }
+      this.consecutiveHealthFails += 1;
+      if (this.consecutiveHealthFails >= 3 && !this.userStopped && !this.restarting && this.lastPort > 0) {
+        this.consecutiveHealthFails = 0;
         this.restarting = true;
         try {
-          await this.start(this.lastPort, this.lastOnUpdate, this.lastPreferred, true);
+          await this.start(this.lastPort, this.lastOnUpdate, this.lastPreferred, true, this.lastPermanentUrl);
         } finally {
           this.restarting = false;
         }
       }
-    }, 25_000);
+    }, 35_000);
   }
 
   private cleanupProcess(): void {
@@ -143,6 +189,7 @@ export class TunnelController {
   }
 
   stop(): TunnelStatus {
+    this.userStopped = true;
     this.clearWatchdog();
     this.cleanupProcess();
     this.state = { status: 'stopped', publicUrl: '', provider: '', verified: false, error: '' };
@@ -154,6 +201,7 @@ export class TunnelController {
     onUpdate?: (st: TunnelStatus) => void,
     preferred: TunnelProviderName = 'auto',
     forceRestart = false,
+    permanentUrl = '',
   ): Promise<TunnelStatus> {
     if (
       !forceRestart &&
@@ -164,15 +212,36 @@ export class TunnelController {
       return this.getState();
     }
 
+    this.userStopped = false;
     this.lastPort = port;
     this.lastPreferred = preferred;
     this.lastOnUpdate = onUpdate;
+    this.lastPermanentUrl = permanentUrl.trim().replace(/\/+$/, '');
 
     this.clearWatchdog();
     this.cleanupProcess();
 
     const emit = () => onUpdate?.(this.getState());
     const nullKnownHosts = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+    // 0. If the user configured a permanent static URL (Cloudflare Named Tunnel / Tailscale Funnel / custom domain), verify & use it directly!
+    if (this.lastPermanentUrl && /^https:\/\/[a-z0-9.-]+/i.test(this.lastPermanentUrl)) {
+      this.state = { status: 'starting', publicUrl: '', provider: 'permanent', verified: false, error: '' };
+      emit();
+      const ok = await verifyTunnelHealth(this.lastPermanentUrl, 3, 6000);
+      if (ok) {
+        this.state = {
+          status: 'running',
+          publicUrl: this.lastPermanentUrl,
+          provider: 'permanent',
+          verified: true,
+          error: '',
+        };
+        emit();
+        this.armWatchdog();
+        return this.getState();
+      }
+    }
 
     // Prefer Cloudflared first in auto mode (reliable HTTPS + WebSockets, virtually zero HTTP 503s unlike localtunnel!)
     const order: Array<'cloudflared' | 'serveo' | 'localhost.run' | 'localtunnel'> =
@@ -202,13 +271,13 @@ export class TunnelController {
             '-o',
             `UserKnownHostsFile=${nullKnownHosts}`,
             '-o',
-            'ServerAliveInterval=20',
+            'ServerAliveInterval=15',
             '-o',
-            'ServerAliveCountMax=3',
+            'ServerAliveCountMax=4',
             '-o',
             'ExitOnForwardFailure=yes',
             '-R',
-            `80:127.0.0.1:${port}`,
+            `${this.preferredSubdomain}:80:127.0.0.1:${port}`,
             'serveo.net',
           ],
           /https:\/\/[a-z0-9.-]+\.serveousercontent\.com/i,
@@ -223,7 +292,7 @@ export class TunnelController {
         const res = await this.spawnProvider(
           'cloudflared',
           cfBin,
-          ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
+          ['tunnel', '--url', `http://127.0.0.1:${port}`, '--protocol', 'http2', '--no-autoupdate'],
           /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i,
           emit,
         );
@@ -247,15 +316,19 @@ export class TunnelController {
           tunnel.on('close', () => {
             if (this.ltInstance === tunnel) {
               this.ltInstance = null;
-              this.clearWatchdog();
-              this.state = {
-                status: 'stopped',
-                publicUrl: '',
-                provider: '',
-                verified: false,
-                error: '',
-              };
-              emit();
+              if (!this.userStopped) {
+                this.scheduleAutoReconnect('localtunnel disconnected');
+              } else {
+                this.clearWatchdog();
+                this.state = {
+                  status: 'stopped',
+                  publicUrl: '',
+                  provider: '',
+                  verified: false,
+                  error: '',
+                };
+                emit();
+              }
             }
           });
           tunnel.on('error', (err: unknown) => {
@@ -384,17 +457,11 @@ export class TunnelController {
       proc.on('exit', (code) => {
         clearTimeout(timer);
         if (this.proc === proc) this.proc = null;
-        if (!settled) finish({ ok: false, error: `${name} exited (${code ?? 'unknown'}).` });
-        else if (this.state.status === 'running') {
-          this.clearWatchdog();
-          this.state = {
-            status: 'stopped',
-            publicUrl: '',
-            provider: '',
-            verified: false,
-            error: '',
-          };
-          emit();
+        if (!settled) {
+          finish({ ok: false, error: `${name} exited (${code ?? 'unknown'}).` });
+        } else if (!this.userStopped && this.state.status === 'running') {
+          // Never randomly kill Go Live on transient tunnel exit — auto-reconnect cleanly!
+          this.scheduleAutoReconnect(`${name} exited (${code ?? 'signal'})`);
         }
       });
     });

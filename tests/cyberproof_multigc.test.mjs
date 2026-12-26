@@ -2272,11 +2272,11 @@ test('14. v0.9.3: Mini Snowplow Truck, Reworked Geometric XC Logo & Full Cross-G
   const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
   assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
 
-  // 3. Minimal Google-inspired geometric Activity Bar logo (no chunky rect, clean circle + spark, monochrome currentColor)
+  // 3. Impactful geometric Activity Bar logo (no chunky rect, clean monochrome currentColor paths)
   const logoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'resources', 'xc-logo.svg');
   const logoSvg = fs.readFileSync(logoPath, 'utf8');
   assert.equal(logoSvg.includes('<rect'), false, 'Logo should not use the old chunky chat-bubble box');
-  assert.ok(logoSvg.includes('<circle'), 'Logo should include clean geometric orbital dot');
+  assert.ok(logoSvg.includes('<path'), 'Logo should include crisp geometric vector paths');
   assert.ok(logoSvg.includes('currentColor'), 'Logo must inherit VS Code Activity Bar icon color');
 });
 
@@ -2533,4 +2533,96 @@ test('16. v0.9.6: Permanent Joined Groups (Offline Snapshot + .bak Crash Recover
   } finally {
     await new Promise((r) => mockGh.close(r));
   }
+});
+
+test('17. v0.9.7: Impactful Icon, Go Live HTTP/2 Auto-Reconnect, Local AI #general Forced Tool Calling & Unified +/Join Drawers', async () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const { runOpenAiCompatLoop } = require('../out/ai.js');
+
+  // 1. Deduplicated topbar (+ New and Join removed from inner topbar, while empty-state & openDrawer remain!)
+  const html = buildChatWebviewHtml();
+  assert.equal(html.includes('data-drawer="create">+ New</button>'), false, 'Duplicate inner + New button must be removed');
+  assert.equal(html.includes('data-drawer="join">Join</button>'), false, 'Duplicate inner Join button must be removed');
+  assert.ok(html.includes("msg.type === 'openDrawer'"), 'Title-bar + and Join icons must open comfortable in-chat drawers');
+  assert.ok(html.includes('prefillJoinToken'), 'Join drawer must support auto-prefilling clipboard invite token');
+  const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
+
+  // 2. Local AI #general read hallucination triggers guardrail nudge & executes read_file (with safe tool_choice=auto)!
+  let reqNum = 0;
+  const mockLocal = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      reqNum += 1;
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      assert.equal(body.tool_choice, 'auto', 'Must stay on tool_choice=auto to avoid llama-server GBNF infinite loops');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (reqNum === 1) {
+        // First try: model hallucinates file contents without calling read_file
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'I checked general.log and it looks empty.' } }],
+          }),
+        );
+      } else if (reqNum === 2) {
+        // After guardrail nudge: model emits real read_file tool call!
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '<tool_call>\n{"name": "read_file", "arguments": {"path": "general.log"}}\n</tool_call>',
+                },
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: 'general.log contains: hello world' } }],
+          }),
+        );
+      }
+    });
+  });
+  await new Promise((r) => mockLocal.listen(0, '127.0.0.1', r));
+  const invoked = [];
+  try {
+    const port = mockLocal.address().port;
+    const out = await runOpenAiCompatLoop({
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: '',
+      modelId: 'local-coder',
+      systemPrompt: 'sys',
+      history: [
+        { role: 'user', text: 'sahaa: random banter' },
+        { role: 'user', text: '@local-coder read general.log and tell me what is inside' },
+      ],
+      hasFolder: true,
+      invokeTool: async (name, args) => {
+        invoked.push({ name, args });
+        return { ok: true, output: 'hello world' };
+      },
+      thoughts: [],
+      onStatus: () => {},
+    });
+    assert.equal(invoked.length, 1);
+    assert.equal(invoked[0].name, 'read_file');
+    assert.equal(invoked[0].args.path, 'general.log');
+    assert.ok(out.content.includes('hello world'));
+  } finally {
+    await new Promise((r) => mockLocal.close(r));
+  }
+
+  // 3. Tunnel source includes --protocol http2, scheduleAutoReconnect, and 3-failure fault tolerance
+  const tunnelSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'tunnel.ts'),
+    'utf8',
+  );
+  assert.ok(tunnelSrc.includes("'--protocol', 'http2'"));
+  assert.ok(tunnelSrc.includes('scheduleAutoReconnect'));
+  assert.ok(tunnelSrc.includes('consecutiveHealthFails >= 3'));
 });

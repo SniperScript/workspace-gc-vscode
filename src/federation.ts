@@ -230,6 +230,12 @@ export class FederationManager extends EventEmitter {
       client.registerPeerShare(path.basename(shareRoot), rec.allowTeamPeerFs !== false);
     }
     client.on('event', (ev: Record<string, unknown>) => {
+      if (ev.type === 'host_url_updated' && typeof ev.hostUrl === 'string') {
+        const curRec = this.store.getJoinedRemoteRoom(rec.key);
+        if (curRec) {
+          this.store.saveJoinedRemoteRoom({ ...curRec, hostUrl: ev.hostUrl.replace(/\/+$/, '') });
+        }
+      }
       this.emit('changed', rec.key, ev);
     });
     client.on('snapshot', (bundle: RoomBundle) => {

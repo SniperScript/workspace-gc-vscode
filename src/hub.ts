@@ -1,5 +1,6 @@
 import * as crypto from 'crypto';
 import { EventEmitter } from 'events';
+import * as fs from 'fs';
 import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
@@ -139,6 +140,10 @@ export interface HostHubOptions {
   getRequireSelfApproval: () => boolean;
   /** When true, Host's local GPU models (local-openai / ollama) get full read/write/shell perms inside the room jail */
   getLocalAiFullPerms?: () => boolean;
+  /** Fallback workspace folder when a room has no bound folderPath yet (parity with Solo AI) */
+  getDefaultFolderPath?: () => string;
+  /** Optional permanent HTTPS URL (Cloudflare Named Tunnel / Tailscale Funnel / custom domain) */
+  getPermanentTunnelUrl?: () => string;
   isWorkspaceTrusted: () => boolean;
   vsCodeLm?: VsCodeLmBridge;
   onApprovalRequested?: (approval: RoomApproval, roomName: string) => void;
@@ -230,10 +235,27 @@ export class CyberproofHostHub extends EventEmitter {
   async startTunnel(
     provider: TunnelProviderName = 'auto',
   ): Promise<TunnelStatus> {
+    const permUrl = this.opts.getPermanentTunnelUrl?.() || '';
     const st = await this.tunnel.start(
       this.boundPort,
-      (s) => this.emit('tunnel_changed', s),
+      (s) => {
+        this.emit('tunnel_changed', s);
+        // Broadcast rotated public URL to all connected peers so their clients update automatically!
+        if (s.status === 'running' && s.publicUrl) {
+          for (const c of this.sockets) {
+            if (c.ws.readyState === WebSocket.OPEN) {
+              try {
+                c.ws.send(JSON.stringify({ type: 'host_url_updated', hostUrl: s.publicUrl }));
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      },
       provider,
+      false,
+      permUrl,
     );
     if (st.status === 'running') {
       this.opts.store.setTunnelAutoResume(true);
@@ -1663,6 +1685,11 @@ export class CyberproofHostHub extends EventEmitter {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) return;
 
+    const effectiveFolder =
+      room.folderPath && fs.existsSync(room.folderPath)
+        ? room.folderPath
+        : this.opts.getDefaultFolderPath?.() || room.folderPath || '';
+
     const secrets = await this.opts.getSecrets();
     const allMessages = this.opts.store
       .listMessages(roomId)
@@ -1758,8 +1785,8 @@ export class CyberproofHostHub extends EventEmitter {
 
         if (mustApprove) {
           const previewDiff =
-            isHostTarget && room.folderPath
-              ? buildToolPreview(room.folderPath, toolName, toolArgs)
+            isHostTarget && effectiveFolder
+              ? buildToolPreview(effectiveFolder, toolName, toolArgs)
               : `${toolName} on ${targetUser.name}'s machine:\n${JSON.stringify(toolArgs, null, 2)}`;
           const approval = this.opts.store.createApproval(roomId, {
             channelId,
@@ -1816,7 +1843,7 @@ export class CyberproofHostHub extends EventEmitter {
         // Execute locally on Host's bound folder (serialized per-file via fine-grained mutex!)
         const lockKey = `${roomId}:${String(toolArgs.path || toolArgs.to || toolName)}`;
         const res = await this.withFileLock(lockKey, () =>
-          executeRoomTool(room.folderPath, toolName, toolArgs),
+          executeRoomTool(effectiveFolder, toolName, toolArgs),
         );
         if (res.ok) anyOk = true;
         if (res.ok && !READ_ONLY_TOOLS.has(toolName)) {
@@ -1880,8 +1907,8 @@ export class CyberproofHostHub extends EventEmitter {
     const resumeConversationId = this.opts.store.getAgyConversationId(scopeKey, model.id);
     const isCliDiskAgent = model.provider === 'agy-cli' || model.provider === 'antigravity';
     const beforeManifest =
-      isCliDiskAgent && room.folderPath
-        ? buildProjectManifest(room.folderPath, roomId, room.filesRevision || 1)
+      isCliDiskAgent && effectiveFolder
+        ? buildProjectManifest(effectiveFolder, roomId, room.filesRevision || 1)
         : null;
 
     let aiRes;
@@ -1889,7 +1916,7 @@ export class CyberproofHostHub extends EventEmitter {
       aiRes = await runRoomAi({
         model,
         roomName: room.name,
-        folderPath: room.folderPath,
+        folderPath: effectiveFolder,
         branchName: room.branchName,
         notes: room.notes,
         messages: allMessages,
