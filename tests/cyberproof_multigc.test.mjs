@@ -2173,3 +2173,96 @@ test('13. v0.9.2: Persistent Chat Memory, Multi-User File Edit & Delete Sync, Pr
     fs.rmSync(p2Mirror, { recursive: true, force: true });
   }
 });
+
+test('14. v0.9.3: Mini Snowplow Truck, Reworked Geometric XC Logo & Full Cross-GC Solo AI Context', () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+  const { buildCrossGroupSoloContext } = require('../out/ai.js');
+
+  // 1. Cross-GC Solo AI Context includes active room (#general + sub-groups + pins + notes) AND all other GCs
+  const ctx = buildCrossGroupSoloContext({
+    activeRoomKey: 'local:r_alpha',
+    rooms: [
+      {
+        key: 'remote:r_beta',
+        name: 'BetaOps',
+        kind: 'remote',
+        projectTag: 'Infra',
+        folderPath: '/tmp/beta',
+        branchName: 'prod',
+        notes: 'Deploy only on Fridays.',
+        members: ['Pradyumna', 'Aditya'],
+        channels: ['general', 'deployments'],
+        messages: [
+          {
+            id: 'm_b1',
+            roomId: 'r_beta',
+            channelId: 'deployments',
+            senderType: 'human',
+            senderId: 'u2',
+            senderName: 'Aditya',
+            content: 'Switched Redis port to 6380 in staging.',
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+      {
+        key: 'local:r_alpha',
+        name: 'AlphaApp',
+        kind: 'hosted',
+        projectTag: 'Frontend',
+        folderPath: '/tmp/alpha',
+        branchName: 'main',
+        notes: 'Use strict TypeScript.',
+        members: ['Pradyumna', 'Riya'],
+        channels: ['general', 'backend'],
+        messages: [
+          {
+            id: 'm_a1',
+            roomId: 'r_alpha',
+            channelId: 'general',
+            senderType: 'human',
+            senderId: 'u1',
+            senderName: 'Pradyumna',
+            content: 'Auth middleware needs rate limiting.',
+            pinned: true,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: 'm_a2',
+            roomId: 'r_alpha',
+            channelId: 'backend',
+            senderType: 'ai',
+            senderId: 'ai1',
+            senderName: 'Gemini Neon',
+            content: 'Added token bucket in src/rateLimit.ts',
+            toolEvents: [{ tool: 'write_file', ok: true }],
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+
+  // Active room appears before other rooms
+  assert.ok(ctx.indexOf('[ACTIVE GC] #AlphaApp') >= 0);
+  assert.ok(ctx.indexOf('#BetaOps') > ctx.indexOf('[ACTIVE GC] #AlphaApp'));
+  assert.ok(ctx.includes('Auth middleware needs rate limiting.'));
+  assert.ok(ctx.includes('[#backend | Gemini Neon [tools: write_file]]'));
+  assert.ok(ctx.includes('Switched Redis port to 6380 in staging.'));
+  assert.ok(ctx.includes('Deploy only on Fridays.'));
+  assert.ok(ctx.includes('Use strict TypeScript.'));
+
+  // 2. Mini snowplow truck + Solo AI synced context pill + valid JS
+  const html = buildChatWebviewHtml();
+  for (const tok of ['isSnowFull', 'drawSnowplowTruck', 'updateAndDrawSpray', 'FULL_THRESHOLD', 'Full context synced across']) {
+    assert.ok(html.includes(tok), `Expected "${tok}" in v0.9.3 webview HTML`);
+  }
+  const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
+
+  // 3. Reworked geometric XC Activity Bar logo (no chunky chat-bubble rect, monochrome currentColor)
+  const logoPath = path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '..', 'resources', 'xc-logo.svg');
+  const logoSvg = fs.readFileSync(logoPath, 'utf8');
+  assert.equal(logoSvg.includes('<rect'), false, 'XC logo should not use the old chunky chat-bubble box');
+  assert.ok(logoSvg.includes('currentColor'), 'XC logo must inherit VS Code Activity Bar icon color');
+});

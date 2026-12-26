@@ -935,6 +935,117 @@ function buildMemorySection(memory?: RoomChannelMemory): string {
   return parts.join('\n\n');
 }
 
+export interface CrossGroupRoomSnapshot {
+  key: string;
+  name: string;
+  kind: 'hosted' | 'remote';
+  projectTag?: string;
+  folderPath?: string;
+  branchName?: string;
+  notes?: string;
+  members?: string[];
+  channels?: string[];
+  aiModels?: string[];
+  messages: ChatMessage[];
+}
+
+/**
+ * Builds a complete, structured cross-Group-Chat digest for Solo AI so there is
+ * zero knowledge gap across #general, all sub-groups, and every Group Chat the user belongs to.
+ */
+export function buildCrossGroupSoloContext(params: {
+  activeRoomKey: string;
+  rooms: CrossGroupRoomSnapshot[];
+  maxChars?: number;
+}): string {
+  const maxChars = params.maxChars ?? 14_000;
+  if (!params.rooms.length) return '';
+
+  // Active room first (deepest detail), then all other Group Chats
+  const ordered = [...params.rooms].sort((a, b) => {
+    if (a.key === params.activeRoomKey) return -1;
+    if (b.key === params.activeRoomKey) return 1;
+    return 0;
+  });
+
+  const sections: string[] = [
+    `## Complete Workspace Context Across All ${ordered.length} Group Chat${ordered.length === 1 ? '' : 's'} (Zero Knowledge Gap)`,
+    'You are assisting the user privately in Solo AI. Below is live context from EVERY Group Chat and channel (#general + all sub-groups) the user belongs to. Reference any room, sub-group, decision, file, or teammate accurately.',
+  ];
+  let usedChars = sections.join('\n\n').length;
+
+  for (const room of ordered) {
+    const isActive = room.key === params.activeRoomKey;
+    const msgLimit = isActive ? 36 : 18;
+    const perMsgMax = isActive ? 420 : 280;
+
+    const lines: string[] = [];
+    const headerMeta = [
+      room.kind === 'hosted' ? 'Hosted' : 'Joined',
+      room.projectTag ? `Project: ${room.projectTag}` : '',
+      room.folderPath ? `Folder: ${room.folderPath}` : '',
+      room.branchName ? `Branch: ${room.branchName}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    lines.push(`### ${isActive ? '[ACTIVE GC] ' : ''}#${room.name} (${headerMeta})`);
+
+    if (room.members && room.members.length) {
+      lines.push(`Members: ${room.members.join(', ')}`);
+    }
+    if (room.channels && room.channels.length) {
+      lines.push(`Channels: ${room.channels.map((c) => `#${c}`).join(', ')}`);
+    }
+    if (room.aiModels && room.aiModels.length) {
+      lines.push(`AI Models: ${room.aiModels.join(', ')}`);
+    }
+    if (room.notes && room.notes.trim()) {
+      lines.push(`Shared Notes: ${room.notes.trim().slice(0, 600)}`);
+    }
+
+    const nonSystem = (room.messages || []).filter((m) => m.senderType !== 'system');
+    const pinned = nonSystem.filter((m) => m.pinned).slice(-5);
+    if (pinned.length) {
+      lines.push('Pinned Messages:');
+      for (const p of pinned) {
+        const ch = p.channelId || 'general';
+        const snippet = String(p.content || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+        lines.push(`- [#${ch} | ${p.senderName}]: ${snippet}`);
+      }
+    }
+
+    const recent = nonSystem.slice(-msgLimit);
+    if (recent.length) {
+      lines.push('Recent Conversation Across All Channels:');
+      for (const m of recent) {
+        const ch = m.channelId || 'general';
+        const body = String(m.content || '').replace(/\s+/g, ' ').trim();
+        const clipped = body.length > perMsgMax ? `${body.slice(0, perMsgMax)}...` : body;
+        const tools =
+          Array.isArray(m.toolEvents) && m.toolEvents.length
+            ? ` [tools: ${m.toolEvents.map((t) => `${t.tool}${t.ok ? '' : '(failed)'}`).join(', ')}]`
+            : '';
+        lines.push(`- [#${ch} | ${m.senderName}${tools}]: ${clipped || '(attachment)'}`);
+      }
+    } else {
+      lines.push('(No messages yet in this Group Chat.)');
+    }
+
+    const block = lines.join('\n');
+    if (usedChars + block.length + 2 > maxChars) {
+      const remaining = maxChars - usedChars - 40;
+      if (remaining > 180) {
+        sections.push(`${block.slice(0, remaining)}\n... [truncated to fit context budget]`);
+      }
+      break;
+    }
+    sections.push(block);
+    usedChars += block.length + 2;
+  }
+
+  return sections.join('\n\n');
+}
+
 function buildSystemPrompt(
   roomName: string,
   folderPath: string,

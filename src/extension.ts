@@ -11,6 +11,7 @@ import {
   probeAgyStatus,
 } from './agyBridge';
 import {
+  buildCrossGroupSoloContext,
   clearModelDiscoveryCache,
   discoverModels,
   extractEmbeddedToolCalls,
@@ -18,6 +19,7 @@ import {
   runGooglePkceSignIn,
   runRoomAi,
   type AiRuntimeConfig,
+  type CrossGroupRoomSnapshot,
   type VsCodeLmBridge,
 } from './ai';
 import { executeRoomTool, READ_ONLY_TOOLS } from './executor';
@@ -717,6 +719,45 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   // Run a private Solo AI agentic loop using Host's shared Local GPU AI (100% private to this teammate!)
+  const collectAllGroupChatsSoloContext = async (activeKey: string): Promise<string> => {
+    const allRooms = federation.listAllRooms();
+    const snapshots: CrossGroupRoomSnapshot[] = [];
+    for (const summary of allRooms) {
+      try {
+        const b = await federation.getRoomBundle(summary.key, false);
+        const r = b?.room || summary;
+        snapshots.push({
+          key: r.key,
+          name: r.name,
+          kind: r.kind,
+          projectTag: r.projectTag,
+          folderPath: r.folderPath,
+          branchName: r.branchName,
+          notes: r.notes,
+          members: (r.memberProfiles || []).map((p) => p.name).filter(Boolean),
+          channels: (r.channels || []).map((c) => c.name || c.id).filter(Boolean),
+          aiModels: (r.aiModels || []).map((m) => `${m.label} (${m.mention})`),
+          messages: b?.messages || [],
+        });
+      } catch {
+        snapshots.push({
+          key: summary.key,
+          name: summary.name,
+          kind: summary.kind,
+          projectTag: summary.projectTag,
+          folderPath: summary.folderPath,
+          branchName: summary.branchName,
+          notes: summary.notes,
+          members: (summary.memberProfiles || []).map((p) => p.name).filter(Boolean),
+          channels: (summary.channels || []).map((c) => c.name || c.id).filter(Boolean),
+          aiModels: (summary.aiModels || []).map((m) => `${m.label} (${m.mention})`),
+          messages: [],
+        });
+      }
+    }
+    return buildCrossGroupSoloContext({ activeRoomKey: activeKey, rooms: snapshots });
+  };
+
   const runHostSharedLocalAiSolo = async (
     roomKey: string,
     model: AiModelDescriptor,
@@ -724,6 +765,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     localFolder: string,
     history: ReturnType<typeof store.listSoloMessages>,
     surface: BoundWebviewSurface,
+    crossGroupContext = '',
   ) => {
     const me = federation.getLocalUser();
     const localFullPerms = vscode.workspace.getConfiguration('workspaceGc').get<boolean>('localAiFullPerms', true);
@@ -739,7 +781,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       'When asked to create, edit, patch, read, list, delete files or run commands, ALWAYS invoke the matching tool (`write_file`, `patch_file`, `read_file`, `list_files`, `delete_file`, `create_directory`, `move_file`, `run_command`).',
       'NEVER claim you created, edited, saved, or deleted a file unless you ACTUALLY invoked a tool and received ok: true. Use the exact filename requested.',
       'Be concise, practical, and write clean production code.',
-    ].join('\n\n');
+      crossGroupContext,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
     const messages: Array<Record<string, unknown>> = [
       { role: 'system', content: systemPrompt },
@@ -985,10 +1030,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         ? store.listSoloMessages(roomKey)
         : (bundle?.messages || []).filter((m) => (m.channelId || 'general') === channelId);
 
+    const soloCrossGroupCtx =
+      channelId === 'solo' ? await collectAllGroupChatsSoloContext(roomKey).catch(() => '') : '';
+
     // Private Solo AI powered by Host's RTX GPU (zero latency, 100% private to this teammate!)
     if (channelId === 'solo' && useHostSharedLocal) {
       try {
-        await runHostSharedLocalAiSolo(roomKey, picked, roomName, localFolder, history, surface);
+        await runHostSharedLocalAiSolo(roomKey, picked, roomName, localFolder, history, surface, soloCrossGroupCtx);
       } catch (err) {
         store.addSoloMessage(roomKey, {
           senderType: 'system',
@@ -1052,12 +1100,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           ? buildProjectManifest(localFolder, roomKey, bundle?.room.filesRevision || 1)
           : null;
 
+      const combinedNotes =
+        channelId === 'solo' && soloCrossGroupCtx
+          ? [bundle?.room.notes || '', soloCrossGroupCtx].filter(Boolean).join('\n\n')
+          : bundle?.room.notes || '';
+
       const aiRes = await runRoomAi({
         model: picked,
         roomName: channelId === 'solo' ? `${roomName} (Private Solo)` : roomName,
         folderPath: localFolder,
         branchName: bundle?.room.branchName || 'main',
-        notes: bundle?.room.notes || '',
+        notes: combinedNotes,
         messages: history,
         secrets,
         cfg: aiCfg,

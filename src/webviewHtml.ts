@@ -2641,7 +2641,11 @@ export function buildChatWebviewHtml(): string {
 
       let html = '';
       if (isSolo) {
-        html += '<div class="msg-row system"><div class="sys-pill" style="display:inline-flex;align-items:center;gap:6px;">' + ico('lock', 13) + ' Private Solo AI Chat · Only visible on your machine · Uses your own account quota <button class="act-btn" id="btnClearSolo" data-tip="Clear private Solo AI history" style="margin-left:6px;">Clear</button></div></div>';
+        const gcCount = (state.rooms || []).length || 1;
+        html += '<div class="msg-row system"><div class="sys-pill" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center;">'
+          + ico('lock', 13)
+          + ' Private Solo AI · Full context synced across ' + gcCount + ' Group Chat' + (gcCount === 1 ? '' : 's')
+          + ' <button class="act-btn" id="btnClearSolo" data-tip="Clear private Solo AI history" style="margin-left:4px;">Clear</button></div></div>';
       }
       if (!messages.length && !pendingApprovals.length) {
         html += '<div class="empty-state">'
@@ -3387,6 +3391,8 @@ export function buildChatWebviewHtml(): string {
           drawer = null;
           vscode.postMessage({ type: 'selectChannel', channelId: ch });
           render();
+          const inp = document.getElementById('msgInput');
+          if (inp) inp.focus();
         });
       });
 
@@ -4527,6 +4533,9 @@ export function buildChatWebviewHtml(): string {
       const BINS = 140;
       let drift = new Float32Array(BINS);
       const MAX_DRIFT = 5.4;
+      const FULL_THRESHOLD = 4.45;
+      const plow = { active: false, x: -40, speed: 1.45, wheelAngle: 0, beaconPhase: 0 };
+      const spray = [];
 
       function edgeCornerTaper(t) {
         // Flat continuous snowbank across the full composer top, curving down smoothly only at the left/right rounded corners
@@ -4540,11 +4549,125 @@ export function buildChatWebviewHtml(): string {
         for (let i = 0; i < BINS; i++) {
           const t = i / (BINS - 1);
           const mounds =
-            2.5
-            + 0.75 * Math.sin(t * Math.PI * 13.0 + 0.4)
-            + 0.45 * Math.sin(t * Math.PI * 27.0 + 1.7)
-            + 0.30 * Math.cos(t * Math.PI * 43.0 + 0.9);
-          drift[i] = Math.max(1.2, Math.min(MAX_DRIFT, mounds));
+            1.65
+            + 0.65 * Math.sin(t * Math.PI * 13.0 + 0.4)
+            + 0.40 * Math.sin(t * Math.PI * 27.0 + 1.7)
+            + 0.25 * Math.cos(t * Math.PI * 43.0 + 0.9);
+          drift[i] = Math.max(0.7, Math.min(MAX_DRIFT, mounds));
+        }
+      }
+
+      function isSnowFull() {
+        let sum = 0;
+        const start = Math.floor(BINS * 0.1);
+        const end = Math.ceil(BINS * 0.9);
+        for (let i = start; i < end; i++) sum += drift[i];
+        return (sum / Math.max(1, end - start)) >= FULL_THRESHOLD;
+      }
+
+      function drawSnowplowTruck(left, span, baseY, isLight) {
+        if (!pctx || !plow.active) return;
+        const right = left + span;
+        const px = plow.x;
+        // Smooth fade-in at left edge and fade-out past right edge
+        let alpha = 1;
+        if (px < left + 10) alpha = Math.max(0, Math.min(1, (px - (left - 24)) / 34));
+        else if (px > right - 12) alpha = Math.max(0, Math.min(1, (right + 22 - px) / 34));
+        if (alpha <= 0.01) return;
+
+        pctx.save();
+        pctx.globalAlpha = alpha;
+        pctx.translate(px, baseY);
+
+        // Soft warm headlight beam onto the snow ahead
+        const beamGrad = pctx.createLinearGradient(12, -5, 34, -3);
+        beamGrad.addColorStop(0, isLight ? 'rgba(245, 180, 40, 0.34)' : 'rgba(255, 224, 130, 0.32)');
+        beamGrad.addColorStop(1, 'rgba(255, 224, 130, 0)');
+        pctx.fillStyle = beamGrad;
+        pctx.beginPath();
+        pctx.moveTo(12, -5.8);
+        pctx.lineTo(34, -9.5);
+        pctx.lineTo(34, 0.2);
+        pctx.lineTo(12, -2.5);
+        pctx.closePath();
+        pctx.fill();
+
+        // Truck bed (rear left)
+        pctx.fillStyle = isLight ? '#d97706' : '#f59e0b';
+        pctx.beginPath();
+        pctx.roundRect(-13, -7.8, 12.5, 4.8, 1.2);
+        pctx.fill();
+
+        // Cab (front center)
+        pctx.fillStyle = isLight ? '#b45309' : '#fbbf24';
+        pctx.beginPath();
+        pctx.roundRect(-1.5, -11.2, 11.2, 8.2, [2, 2.6, 1, 1]);
+        pctx.fill();
+
+        // Windshield
+        pctx.fillStyle = isLight ? '#e0f2fe' : '#1e293b';
+        pctx.beginPath();
+        pctx.roundRect(3.2, -10.1, 5.2, 4.0, [0.8, 1.6, 0.6, 0.6]);
+        pctx.fill();
+
+        // Tiny flashing amber roof beacon
+        const beaconGlow = 0.55 + 0.45 * Math.sin(plow.beaconPhase);
+        pctx.fillStyle = 'rgba(251, 146, 60, ' + beaconGlow.toFixed(2) + ')';
+        pctx.beginPath();
+        pctx.arc(3.0, -12.4, 1.5, 0, Math.PI * 2);
+        pctx.fill();
+
+        // Chassis bar
+        pctx.fillStyle = isLight ? '#334155' : '#475569';
+        pctx.fillRect(-13.5, -3.5, 24.5, 1.6);
+
+        // Curved front plow blade
+        pctx.strokeStyle = isLight ? '#475569' : '#cbd5e1';
+        pctx.lineWidth = 1.8;
+        pctx.lineCap = 'round';
+        pctx.beginPath();
+        pctx.moveTo(11.0, -2.2);
+        pctx.lineTo(13.8, -1.6);
+        pctx.stroke();
+
+        pctx.strokeStyle = isLight ? '#0284c7' : '#e2e8f0';
+        pctx.lineWidth = 2.1;
+        pctx.beginPath();
+        pctx.moveTo(13.2, -8.0);
+        pctx.quadraticCurveTo(16.6, -4.4, 14.4, -0.3);
+        pctx.stroke();
+
+        // Spinning wheels
+        for (const wx of [-8.2, 5.5]) {
+          pctx.fillStyle = isLight ? '#1e293b' : '#0f172a';
+          pctx.beginPath();
+          pctx.arc(wx, -1.8, 2.35, 0, Math.PI * 2);
+          pctx.fill();
+          pctx.fillStyle = isLight ? '#94a3b8' : '#cbd5e1';
+          pctx.beginPath();
+          pctx.arc(wx + Math.cos(plow.wheelAngle) * 0.7, -1.8 + Math.sin(plow.wheelAngle) * 0.7, 0.75, 0, Math.PI * 2);
+          pctx.fill();
+        }
+        pctx.restore();
+      }
+
+      function updateAndDrawSpray(isLight) {
+        if (!pctx || !spray.length) return;
+        const rgb = isLight ? '160, 192, 232' : '236, 246, 255';
+        for (let i = spray.length - 1; i >= 0; i--) {
+          const sp = spray[i];
+          sp.x += sp.vx;
+          sp.y += sp.vy;
+          sp.vy += 0.08;
+          sp.life -= 0.045;
+          if (sp.life <= 0) {
+            spray.splice(i, 1);
+            continue;
+          }
+          pctx.beginPath();
+          pctx.arc(sp.x, sp.y, sp.r, 0, Math.PI * 2);
+          pctx.fillStyle = 'rgba(' + rgb + ',' + (sp.life * 0.9).toFixed(2) + ')';
+          pctx.fill();
         }
       }
 
@@ -4616,54 +4739,100 @@ export function buildChatWebviewHtml(): string {
         const left = rect.left + inset;
         const span = rect.width - inset * 2;
         const baseY = rect.top + 0.6;
+        let maxSnow = 0;
+        for (let i = 0; i < BINS; i++) if (drift[i] > maxSnow) maxSnow = drift[i];
 
-        pctx.save();
-        pctx.beginPath();
-        pctx.moveTo(left, baseY + 0.5);
-        for (let i = 0; i < BINS; i++) {
-          const t = i / (BINS - 1);
-          const x = left + t * span;
-          const y = baseY - drift[i] * edgeCornerTaper(t);
-          if (i === 0) {
-            pctx.lineTo(x, y);
+        if (maxSnow > 0.08) {
+          pctx.save();
+          pctx.beginPath();
+          pctx.moveTo(left, baseY + 0.5);
+          for (let i = 0; i < BINS; i++) {
+            const t = i / (BINS - 1);
+            const x = left + t * span;
+            const y = baseY - drift[i] * edgeCornerTaper(t);
+            if (i === 0) {
+              pctx.lineTo(x, y);
+            } else {
+              const pt = (i - 1) / (BINS - 1);
+              const px = left + pt * span;
+              const py = baseY - drift[i - 1] * edgeCornerTaper(pt);
+              pctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
+            }
+          }
+          pctx.lineTo(left + span, baseY + 0.5);
+          pctx.closePath();
+
+          const grad = pctx.createLinearGradient(0, baseY - MAX_DRIFT, 0, baseY + 1);
+          if (isLight) {
+            grad.addColorStop(0, 'rgba(250, 252, 255, 0.98)');
+            grad.addColorStop(0.65, 'rgba(220, 234, 252, 0.95)');
+            grad.addColorStop(1, 'rgba(188, 210, 240, 0.88)');
           } else {
-            const pt = (i - 1) / (BINS - 1);
-            const px = left + pt * span;
-            const py = baseY - drift[i - 1] * edgeCornerTaper(pt);
-            pctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
+            grad.addColorStop(0, 'rgba(238, 246, 255, 0.97)');
+            grad.addColorStop(0.6, 'rgba(206, 224, 246, 0.94)');
+            grad.addColorStop(1, 'rgba(176, 200, 232, 0.86)');
+          }
+          pctx.fillStyle = grad;
+          pctx.fill();
+
+          // Subtle crisp frost highlight along the bumpy snow crest
+          pctx.beginPath();
+          for (let i = 0; i < BINS; i++) {
+            const t = i / (BINS - 1);
+            const x = left + t * span;
+            const y = baseY - drift[i] * edgeCornerTaper(t);
+            if (i === 0) pctx.moveTo(x, y);
+            else pctx.lineTo(x, y);
+          }
+          pctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.72)';
+          pctx.lineWidth = 0.9;
+          pctx.stroke();
+          pctx.restore();
+        }
+
+        // Update & draw mini snowplow truck when snow is full (moves left -> right, clears snow, disappears)
+        if (!plow.active && isSnowFull()) {
+          plow.active = true;
+          plow.x = left - 24;
+          plow.wheelAngle = 0;
+          plow.beaconPhase = 0;
+        }
+        if (plow.active) {
+          plow.x += plow.speed;
+          plow.wheelAngle += 0.24;
+          plow.beaconPhase += 0.22;
+          const bladeX = plow.x + 15.0;
+          const clearedU = (bladeX - left) / Math.max(1, span);
+          const clearedIdx = Math.floor(clearedU * (BINS - 1));
+          let plowedSnow = 0;
+          for (let i = 0; i <= Math.min(BINS - 1, clearedIdx); i++) {
+            if (drift[i] > 0.02) {
+              plowedSnow += drift[i];
+              drift[i] = 0;
+            }
+          }
+          // Kick up delicate powder spray while actively clearing snow
+          if (plowedSnow > 0.25 && spray.length < 36) {
+            for (let k = 0; k < 2; k++) {
+              spray.push({
+                x: bladeX + Math.random() * 3,
+                y: baseY - 2 - Math.random() * 3,
+                vx: 0.7 + Math.random() * 1.4,
+                vy: -0.9 - Math.random() * 1.3,
+                r: 0.9 + Math.random() * 1.1,
+                life: 0.75 + Math.random() * 0.25,
+              });
+            }
+          }
+          drawSnowplowTruck(left, span, baseY, isLight);
+          if (plow.x > left + span + 26) {
+            plow.active = false;
+            drift.fill(0);
           }
         }
-        pctx.lineTo(left + span, baseY + 0.5);
-        pctx.closePath();
+        updateAndDrawSpray(isLight);
 
-        const grad = pctx.createLinearGradient(0, baseY - MAX_DRIFT, 0, baseY + 1);
-        if (isLight) {
-          grad.addColorStop(0, 'rgba(250, 252, 255, 0.98)');
-          grad.addColorStop(0.65, 'rgba(220, 234, 252, 0.95)');
-          grad.addColorStop(1, 'rgba(188, 210, 240, 0.88)');
-        } else {
-          grad.addColorStop(0, 'rgba(238, 246, 255, 0.97)');
-          grad.addColorStop(0.6, 'rgba(206, 224, 246, 0.94)');
-          grad.addColorStop(1, 'rgba(176, 200, 232, 0.86)');
-        }
-        pctx.fillStyle = grad;
-        pctx.fill();
-
-        // Subtle crisp frost highlight along the bumpy snow crest
-        pctx.beginPath();
-        for (let i = 0; i < BINS; i++) {
-          const t = i / (BINS - 1);
-          const x = left + t * span;
-          const y = baseY - drift[i] * edgeCornerTaper(t);
-          if (i === 0) pctx.moveTo(x, y);
-          else pctx.lineTo(x, y);
-        }
-        pctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.72)';
-        pctx.lineWidth = 0.9;
-        pctx.stroke();
-        pctx.restore();
-
-        // Keep open Model/Usage popover crisp and unoccluded by the snowbank
+        // Keep open Model/Usage popover crisp and unoccluded by the snowbank & plow
         if (modelPopOpen) {
           const mp = document.getElementById('modelPopoverWrap');
           if (mp) {
@@ -4720,6 +4889,8 @@ export function buildChatWebviewHtml(): string {
           ctx.clearRect(0, 0, w, h);
           if (pctx) pctx.clearRect(0, 0, w, h);
           drift = new Float32Array(BINS);
+          plow.active = false;
+          spray.length = 0;
         }
       };
 
