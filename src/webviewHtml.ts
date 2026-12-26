@@ -413,6 +413,11 @@ export function buildChatWebviewHtml(): string {
       font-size: 0.84em;
       background: color-mix(in srgb, var(--gc-accent) 10%, var(--gc-bg));
       flex-shrink: 0;
+      cursor: pointer;
+      transition: background 0.14s ease;
+    }
+    .pins-bar:hover {
+      background: color-mix(in srgb, var(--gc-accent) 18%, var(--gc-bg));
     }
 
     /* WhatsApp-Style Chat Stream */
@@ -663,6 +668,25 @@ export function buildChatWebviewHtml(): string {
       font-size: 0.82em;
       color: var(--gc-muted);
       margin-bottom: 6px;
+      cursor: pointer;
+      transition: background 0.14s ease, transform 0.12s ease;
+    }
+    .reply-quote:hover {
+      background: color-mix(in srgb, var(--gc-accent) 14%, var(--gc-bg));
+    }
+    .msg-row.msg-jump-highlight .bubble {
+      animation: jumpPulse 1.25s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    @keyframes jumpPulse {
+      0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--gc-link) 60%, transparent); }
+      28% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--gc-link) 45%, transparent); }
+      100% { box-shadow: 0 0 0 0 transparent; }
+    }
+    .pill-mini:active, .rx-chip:active, .model-picker-btn:active, .effort-picker-btn:active {
+      transform: scale(0.96);
+    }
+    .btn-primary:active, .btn-sec:active, .tbtn:active {
+      transform: scale(0.97);
     }
 
     .msg-body { line-height: 1.5; }
@@ -2744,7 +2768,7 @@ export function buildChatWebviewHtml(): string {
           : '';
 
         const senderProf = !isAi && !isMe ? getMemberProfile(m.senderId, m.senderName) : null;
-        html += '<div class="msg-row ' + rowCls + '">'
+        html += '<div class="msg-row ' + rowCls + '" data-msg-id="' + esc(m.id) + '">'
           + (!isMe
             ? (isGrouped
               ? '<div class="avatar-spacer"></div>'
@@ -2767,7 +2791,7 @@ export function buildChatWebviewHtml(): string {
               + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + ico('check', 12) + '</span>' : '') + '</span>'
               + '</div>'
             : '')
-          + (quoted ? '<div class="reply-quote"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
+          + (quoted ? '<div class="reply-quote" data-jump-msg="' + esc(quoted.id) + '" data-tip="Jump to original message"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
           + (m.poll ? pollHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>')
           + imgsHtml
           + toolsHtml
@@ -2960,10 +2984,10 @@ export function buildChatWebviewHtml(): string {
       // Active Dropdown Drawer
       html += renderDrawer();
 
-      // Pinned Message Banner
+      // Pinned Message Banner (click to jump smoothly to pinned message)
       if (pinnedMsgs.length) {
         const lastPin = pinnedMsgs[pinnedMsgs.length - 1];
-        html += '<div class="pins-bar" style="display:flex;align-items:center;gap:6px;">' + ico('pin', 12, 'color:var(--gc-link)') + ' <strong>' + esc(lastPin.senderName) + ':</strong> ' + esc(lastPin.content.slice(0, 100)) + '</div>';
+        html += '<div class="pins-bar" data-jump-msg="' + esc(lastPin.id) + '" data-tip="Click to jump to pinned message" style="display:flex;align-items:center;gap:6px;">' + ico('pin', 12, 'color:var(--gc-link)') + ' <strong>' + esc(lastPin.senderName) + ':</strong> ' + esc(lastPin.content.slice(0, 100)) + '</div>';
       }
 
       // Chat Stream
@@ -3190,6 +3214,8 @@ export function buildChatWebviewHtml(): string {
     }
 
     const SLASH_COMMANDS = [
+      { mention: '/diff', label: 'Insert current unstaged Git diff into chat', provider: 'command' },
+      { mention: '/git', label: 'Insert current Git branch & status into chat', provider: 'command' },
       { mention: '/files', label: 'Open Shared Project Files drawer', provider: 'command' },
       { mention: '/invite', label: 'Copy Invite / Go Live tunnel', provider: 'command' },
       { mention: '/poll', label: 'Create a WhatsApp-style group poll', provider: 'command' },
@@ -3234,9 +3260,26 @@ export function buildChatWebviewHtml(): string {
       const query = match[1].toLowerCase();
       acTriggerStart = pos - query.length - 1;
       const models = getReadyModelsForDropdown();
-      acItems = models.filter((m) =>
+      const room = state.bundle && state.bundle.room;
+      const onlineIds = new Set((room && room.onlineUserIds) || []);
+      const teammates = state.activeChannelId !== 'solo' && room && Array.isArray(room.memberProfiles)
+        ? room.memberProfiles
+            .filter((p) => p && p.id !== state.myUserId && p.name)
+            .map((p) => ({
+              mention: '@' + String(p.name).trim().replace(/\\s+/g, ''),
+              label: p.name + (onlineIds.has(p.id) ? ' (Online)' : ''),
+              provider: 'teammate',
+              isTeammate: true,
+              online: onlineIds.has(p.id),
+            }))
+        : [];
+      const matchingTeammates = teammates.filter((t) =>
+        t.mention.toLowerCase().includes(query) || t.label.toLowerCase().includes(query)
+      );
+      const matchingModels = models.filter((m) =>
         m.mention.toLowerCase().includes(query) || m.label.toLowerCase().includes(query)
-      ).slice(0, 8);
+      );
+      acItems = [...matchingTeammates.slice(0, 4), ...matchingModels].slice(0, 8);
       if (!acItems.length) {
         box.innerHTML = '';
         return;
@@ -3244,7 +3287,9 @@ export function buildChatWebviewHtml(): string {
       acIdx = Math.max(0, Math.min(acIdx, acItems.length - 1));
       box.innerHTML = '<div class="ac-menu">' + acItems.map((m, i) =>
         '<div class="ac-item ' + (i === acIdx ? 'active' : '') + '" data-ac-pick="' + i + '">'
-        + '<span style="display:inline-flex;align-items:center;gap:6px;">' + modelIcon(m, 13) + '<strong>' + esc(m.mention) + '</strong> · ' + esc(m.label) + '</span>'
+        + '<span style="display:inline-flex;align-items:center;gap:6px;">'
+        + (m.isTeammate ? '<span class="dot ' + (m.online ? '' : 'off') + '"></span>' : modelIcon(m, 13))
+        + '<strong>' + esc(m.mention) + '</strong> · ' + esc(m.label) + '</span>'
         + '<span class="muted">' + esc(m.provider) + '</span></div>'
       ).join('') + '</div>';
       box.querySelectorAll('[data-ac-pick]').forEach((el) => {
@@ -3287,6 +3332,8 @@ export function buildChatWebviewHtml(): string {
 
     function runSlashCommand(cmd) {
       const clean = cmd.toLowerCase().trim();
+      if (clean === '/diff') { vscode.postMessage({ type: 'insertGitSnippet', mode: 'diff' }); return true; }
+      if (clean === '/git') { vscode.postMessage({ type: 'insertGitSnippet', mode: 'status' }); return true; }
       if (clean === '/files') { drawer = 'files'; vscode.postMessage({ type: 'refreshFiles' }); render(); return true; }
       if (clean === '/invite') { drawer = 'invite'; render(); return true; }
       if (clean === '/poll') { drawer = 'poll'; render(); return true; }
@@ -3299,7 +3346,7 @@ export function buildChatWebviewHtml(): string {
         return true;
       }
       if (clean === '/help') {
-        showToast('Commands: /files /invite /poll /schedule /notes /solo /clear · Alt+M models · Ctrl+F search');
+        showToast('Commands: /diff /git /files /invite /poll /schedule /notes /solo /clear · Alt+M models · Ctrl+F search');
         return true;
       }
       return false;
@@ -3469,6 +3516,7 @@ export function buildChatWebviewHtml(): string {
           const inp = document.getElementById('msgInput');
           const cur = inp ? inp.value : draftText;
           draftText = cur.replace(/^@[a-zA-Z0-9._-]+\\s*/, '');
+          if (inp) inp.value = draftText;
         }
         render();
       };
@@ -3506,11 +3554,12 @@ export function buildChatWebviewHtml(): string {
           effortPopOpen = false;
           usageFlyoutOpen = false;
           openTierFamily = '';
-          // In shared group channels, automatically insert/replace the leading @mention
-          if (state.activeChannelId !== 'solo' && mention) {
+          // Automatically insert/replace the leading @mention in the chatbox to save time!
+          if (mention) {
             const inp = document.getElementById('msgInput');
             const cur = inp ? inp.value : draftText;
             draftText = mention + ' ' + cur.replace(/^@[a-zA-Z0-9._-]+\\s*/, '');
+            if (inp) inp.value = draftText;
           }
           render();
           const inp2 = document.getElementById('msgInput');
@@ -3518,6 +3567,23 @@ export function buildChatWebviewHtml(): string {
             inp2.focus();
             try { inp2.setSelectionRange(inp2.value.length, inp2.value.length); } catch {}
           }
+        });
+      });
+
+      document.querySelectorAll('[data-jump-msg]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const targetId = el.getAttribute('data-jump-msg');
+          if (!targetId) return;
+          const row = document.querySelector('[data-msg-id="' + targetId.replace(/"/g, '\\"') + '"]');
+          if (!row) {
+            showToast('Original message is outside the current view.');
+            return;
+          }
+          row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          row.classList.remove('msg-jump-highlight');
+          void row.offsetWidth;
+          row.classList.add('msg-jump-highlight');
+          setTimeout(() => row.classList.remove('msg-jump-highlight'), 1300);
         });
       });
 
@@ -4393,8 +4459,16 @@ export function buildChatWebviewHtml(): string {
           updateStatusLineOnly();
         }
       } else if (msg.type === 'appendDraft') {
-        draftText = (draftText ? draftText + '\\n' : '') + String(msg.text || '');
+        const inp = document.getElementById('msgInput');
+        const cur = inp ? inp.value : draftText;
+        draftText = (cur ? cur + '\\n' : '') + String(msg.text || '');
+        if (inp) inp.value = draftText;
         render();
+        const inp2 = document.getElementById('msgInput');
+        if (inp2) {
+          inp2.focus();
+          try { inp2.setSelectionRange(inp2.value.length, inp2.value.length); } catch {}
+        }
       } else if (msg.type === 'toast') {
         showToast(msg.message);
       }
@@ -4534,7 +4608,7 @@ export function buildChatWebviewHtml(): string {
       let drift = new Float32Array(BINS);
       const MAX_DRIFT = 5.4;
       const FULL_THRESHOLD = 4.45;
-      const plow = { active: false, x: -40, speed: 1.45, wheelAngle: 0, beaconPhase: 0 };
+      const plow = { active: false, x: -40, baseSpeed: 0.58, wheelAngle: 0, beaconPhase: 0 };
       const spray = [];
 
       function edgeCornerTaper(t) {
@@ -4569,83 +4643,131 @@ export function buildChatWebviewHtml(): string {
         if (!pctx || !plow.active) return;
         const right = left + span;
         const px = plow.x;
-        // Smooth fade-in at left edge and fade-out past right edge
+        // Smooth ease-in at left edge and ease-out past right edge
         let alpha = 1;
-        if (px < left + 10) alpha = Math.max(0, Math.min(1, (px - (left - 24)) / 34));
-        else if (px > right - 12) alpha = Math.max(0, Math.min(1, (right + 22 - px) / 34));
+        if (px < left + 18) alpha = Math.max(0, Math.min(1, (px - (left - 28)) / 46));
+        else if (px > right - 16) alpha = Math.max(0, Math.min(1, (right + 28 - px) / 44));
         if (alpha <= 0.01) return;
+
+        // Subtle suspension micro-bob for lifelike smooth cruising
+        const bob = Math.sin(plow.wheelAngle * 1.6) * 0.24;
 
         pctx.save();
         pctx.globalAlpha = alpha;
         pctx.translate(px, baseY);
 
-        // Soft warm headlight beam onto the snow ahead
-        const beamGrad = pctx.createLinearGradient(12, -5, 34, -3);
-        beamGrad.addColorStop(0, isLight ? 'rgba(245, 180, 40, 0.34)' : 'rgba(255, 224, 130, 0.32)');
-        beamGrad.addColorStop(1, 'rgba(255, 224, 130, 0)');
+        // Soft warm headlight beam illuminating snow ahead of blade
+        const beamGrad = pctx.createLinearGradient(11, -5, 42, -2);
+        beamGrad.addColorStop(0, isLight ? 'rgba(251, 191, 36, 0.34)' : 'rgba(255, 236, 170, 0.28)');
+        beamGrad.addColorStop(1, 'rgba(255, 236, 170, 0)');
         pctx.fillStyle = beamGrad;
         pctx.beginPath();
-        pctx.moveTo(12, -5.8);
-        pctx.lineTo(34, -9.5);
-        pctx.lineTo(34, 0.2);
-        pctx.lineTo(12, -2.5);
+        pctx.moveTo(11, -6.2 + bob);
+        pctx.lineTo(42, -10.5);
+        pctx.lineTo(42, 0.3);
+        pctx.lineTo(11, -2.6 + bob);
         pctx.closePath();
         pctx.fill();
 
-        // Truck bed (rear left)
-        pctx.fillStyle = isLight ? '#d97706' : '#f59e0b';
+        // Tiny rolling snow curl pushed right in front of the curved blade
+        pctx.fillStyle = isLight ? 'rgba(232, 242, 255, 0.92)' : 'rgba(236, 246, 255, 0.88)';
         pctx.beginPath();
-        pctx.roundRect(-13, -7.8, 12.5, 4.8, 1.2);
+        pctx.arc(16.8, -1.6, 2.1, Math.PI, 0);
         pctx.fill();
 
-        // Cab (front center)
-        pctx.fillStyle = isLight ? '#b45309' : '#fbbf24';
+        // Truck body group with gentle suspension bob
+        pctx.save();
+        pctx.translate(0, bob);
+
+        // Rear crimson truck bed
+        const bedGrad = pctx.createLinearGradient(0, -8.8, 0, -3.2);
+        bedGrad.addColorStop(0, isLight ? '#dc2626' : '#ef4444');
+        bedGrad.addColorStop(1, isLight ? '#991b1b' : '#b91c1c');
+        pctx.fillStyle = bedGrad;
         pctx.beginPath();
-        pctx.roundRect(-1.5, -11.2, 11.2, 8.2, [2, 2.6, 1, 1]);
+        pctx.roundRect(-14.5, -8.4, 13.8, 5.2, [1.6, 1.0, 0.8, 1.2]);
         pctx.fill();
 
-        // Windshield
+        // Subtle metallic bed trim stripe
+        pctx.fillStyle = isLight ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.28)';
+        pctx.fillRect(-13.6, -6.3, 11.8, 0.85);
+
+        // Front ruby-red cab
+        const cabGrad = pctx.createLinearGradient(0, -12.0, 0, -3.2);
+        cabGrad.addColorStop(0, isLight ? '#ef4444' : '#f87171');
+        cabGrad.addColorStop(0.35, isLight ? '#dc2626' : '#dc2626');
+        cabGrad.addColorStop(1, isLight ? '#991b1b' : '#991b1b');
+        pctx.fillStyle = cabGrad;
+        pctx.beginPath();
+        pctx.roundRect(-1.4, -11.8, 12.0, 8.6, [2.2, 3.0, 1.0, 1.0]);
+        pctx.fill();
+
+        // Sleek cab window
         pctx.fillStyle = isLight ? '#e0f2fe' : '#1e293b';
         pctx.beginPath();
-        pctx.roundRect(3.2, -10.1, 5.2, 4.0, [0.8, 1.6, 0.6, 0.6]);
+        pctx.roundRect(3.4, -10.5, 5.6, 4.1, [0.9, 1.8, 0.6, 0.6]);
         pctx.fill();
-
-        // Tiny flashing amber roof beacon
-        const beaconGlow = 0.55 + 0.45 * Math.sin(plow.beaconPhase);
-        pctx.fillStyle = 'rgba(251, 146, 60, ' + beaconGlow.toFixed(2) + ')';
+        // Window reflection glint
+        pctx.strokeStyle = 'rgba(255,255,255,0.35)';
+        pctx.lineWidth = 0.7;
         pctx.beginPath();
-        pctx.arc(3.0, -12.4, 1.5, 0, Math.PI * 2);
+        pctx.moveTo(4.4, -9.8);
+        pctx.lineTo(6.2, -7.2);
+        pctx.stroke();
+
+        // Glowing front headlight lens
+        pctx.fillStyle = '#fef08a';
+        pctx.beginPath();
+        pctx.arc(10.4, -4.6, 1.05, 0, Math.PI * 2);
         pctx.fill();
 
-        // Chassis bar
-        pctx.fillStyle = isLight ? '#334155' : '#475569';
-        pctx.fillRect(-13.5, -3.5, 24.5, 1.6);
+        // Soft pulsing crimson-white roof beacon
+        const beaconGlow = 0.45 + 0.55 * Math.sin(plow.beaconPhase);
+        pctx.fillStyle = 'rgba(254, 202, 202, ' + (beaconGlow * 0.45).toFixed(2) + ')';
+        pctx.beginPath();
+        pctx.arc(3.0, -13.0, 2.8, 0, Math.PI * 2);
+        pctx.fill();
+        pctx.fillStyle = 'rgba(248, 113, 113, ' + (0.65 + beaconGlow * 0.35).toFixed(2) + ')';
+        pctx.beginPath();
+        pctx.arc(3.0, -13.0, 1.35, 0, Math.PI * 2);
+        pctx.fill();
 
-        // Curved front plow blade
-        pctx.strokeStyle = isLight ? '#475569' : '#cbd5e1';
-        pctx.lineWidth = 1.8;
+        // Dark steel chassis & rear bumper
+        pctx.fillStyle = isLight ? '#334155' : '#475569';
+        pctx.fillRect(-15.0, -3.5, 26.2, 1.5);
+
+        // Hydraulic plow arm & curved steel snowplow blade
+        pctx.strokeStyle = isLight ? '#475569' : '#94a3b8';
+        pctx.lineWidth = 1.6;
         pctx.lineCap = 'round';
         pctx.beginPath();
-        pctx.moveTo(11.0, -2.2);
-        pctx.lineTo(13.8, -1.6);
+        pctx.moveTo(11.0, -2.5);
+        pctx.lineTo(14.0, -1.9);
         pctx.stroke();
 
-        pctx.strokeStyle = isLight ? '#0284c7' : '#e2e8f0';
-        pctx.lineWidth = 2.1;
+        pctx.strokeStyle = isLight ? '#991b1b' : '#f1f5f9';
+        pctx.lineWidth = 2.2;
         pctx.beginPath();
-        pctx.moveTo(13.2, -8.0);
-        pctx.quadraticCurveTo(16.6, -4.4, 14.4, -0.3);
+        pctx.moveTo(13.4, -8.5);
+        pctx.quadraticCurveTo(17.2, -4.6, 14.7, -0.4);
         pctx.stroke();
+        pctx.restore();
 
-        // Spinning wheels
-        for (const wx of [-8.2, 5.5]) {
+        // Spinning detailed wheels (stay grounded on baseY)
+        for (const wx of [-9.2, 5.8]) {
           pctx.fillStyle = isLight ? '#1e293b' : '#0f172a';
           pctx.beginPath();
-          pctx.arc(wx, -1.8, 2.35, 0, Math.PI * 2);
+          pctx.arc(wx, -2.0, 2.45, 0, Math.PI * 2);
           pctx.fill();
-          pctx.fillStyle = isLight ? '#94a3b8' : '#cbd5e1';
+          pctx.strokeStyle = isLight ? '#cbd5e1' : '#94a3b8';
+          pctx.lineWidth = 0.75;
           pctx.beginPath();
-          pctx.arc(wx + Math.cos(plow.wheelAngle) * 0.7, -1.8 + Math.sin(plow.wheelAngle) * 0.7, 0.75, 0, Math.PI * 2);
+          pctx.moveTo(wx - Math.cos(plow.wheelAngle) * 1.25, -2.0 - Math.sin(plow.wheelAngle) * 1.25);
+          pctx.lineTo(wx + Math.cos(plow.wheelAngle) * 1.25, -2.0 + Math.sin(plow.wheelAngle) * 1.25);
+          pctx.stroke();
+          pctx.fillStyle = '#e2e8f0';
+          pctx.beginPath();
+          pctx.arc(wx, -2.0, 0.7, 0, Math.PI * 2);
           pctx.fill();
         }
         pctx.restore();
@@ -4793,15 +4915,19 @@ export function buildChatWebviewHtml(): string {
         // Update & draw mini snowplow truck when snow is full (moves left -> right, clears snow, disappears)
         if (!plow.active && isSnowFull()) {
           plow.active = true;
-          plow.x = left - 24;
+          plow.x = left - 28;
           plow.wheelAngle = 0;
           plow.beaconPhase = 0;
         }
         if (plow.active) {
-          plow.x += plow.speed;
-          plow.wheelAngle += 0.24;
-          plow.beaconPhase += 0.22;
-          const bladeX = plow.x + 15.0;
+          // Gentle ease-in/out cruise speed
+          const progress = Math.max(0, Math.min(1, (plow.x - left) / Math.max(1, span)));
+          const edgeEase = progress < 0.08 ? (0.55 + 0.45 * (progress / 0.08)) : (progress > 0.92 ? (0.55 + 0.45 * ((1 - progress) / 0.08)) : 1);
+          const stepSpeed = plow.baseSpeed * edgeEase;
+          plow.x += stepSpeed;
+          plow.wheelAngle += stepSpeed * 0.22;
+          plow.beaconPhase += 0.12;
+          const bladeX = plow.x + 15.6;
           const clearedU = (bladeX - left) / Math.max(1, span);
           const clearedIdx = Math.floor(clearedU * (BINS - 1));
           let plowedSnow = 0;
@@ -4811,21 +4937,19 @@ export function buildChatWebviewHtml(): string {
               drift[i] = 0;
             }
           }
-          // Kick up delicate powder spray while actively clearing snow
-          if (plowedSnow > 0.25 && spray.length < 36) {
-            for (let k = 0; k < 2; k++) {
-              spray.push({
-                x: bladeX + Math.random() * 3,
-                y: baseY - 2 - Math.random() * 3,
-                vx: 0.7 + Math.random() * 1.4,
-                vy: -0.9 - Math.random() * 1.3,
-                r: 0.9 + Math.random() * 1.1,
-                life: 0.75 + Math.random() * 0.25,
-              });
-            }
+          // Kick up soft, airy snow mist while actively plowing
+          if (plowedSnow > 0.22 && spray.length < 34 && Math.random() < 0.55) {
+            spray.push({
+              x: bladeX + Math.random() * 2.5,
+              y: baseY - 2.2 - Math.random() * 2.4,
+              vx: 0.45 + Math.random() * 0.95,
+              vy: -0.65 - Math.random() * 0.95,
+              r: 0.75 + Math.random() * 1.0,
+              life: 0.78 + Math.random() * 0.22,
+            });
           }
           drawSnowplowTruck(left, span, baseY, isLight);
-          if (plow.x > left + span + 26) {
+          if (plow.x > left + span + 30) {
             plow.active = false;
             drift.fill(0);
           }

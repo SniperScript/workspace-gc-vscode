@@ -1,3 +1,4 @@
+import { execFile } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -2370,6 +2371,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
               await vscode.window.showTextDocument(uri, { preview: true });
             }
           }
+        } else if (msg.type === 'insertGitSnippet') {
+          const folder = (roomKey ? getLocalFolderForRoom(roomKey) : '') || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          const mode = msg.mode === 'status' ? 'status' : 'diff';
+          if (!folder || !fs.existsSync(folder)) {
+            surface.webview.postMessage({ type: 'toast', message: 'Bind or open a project folder first.' });
+            return;
+          }
+          const gitArgs = mode === 'status' ? ['status', '-sb'] : ['diff', '--stat', '-p'];
+          execFile('git', gitArgs, { cwd: folder, maxBuffer: 512 * 1024, timeout: 5000 }, (err, stdout, stderr) => {
+            if (err) {
+              surface.webview.postMessage({ type: 'toast', message: `Git ${mode} unavailable: ${(stderr || err.message).slice(0, 80)}` });
+              return;
+            }
+            const out = (stdout || '').trim();
+            if (!out) {
+              surface.webview.postMessage({ type: 'toast', message: mode === 'diff' ? 'No unstaged git changes right now.' : 'Git working tree is clean.' });
+              return;
+            }
+            const clipped = out.length > 3600 ? `${out.slice(0, 3600)}\n... [truncated]` : out;
+            const snippet = `\`git ${mode}\`\n\`\`\`${mode === 'diff' ? 'diff' : 'text'}\n${clipped}\n\`\`\``;
+            surface.webview.postMessage({ type: 'appendDraft', text: snippet });
+            surface.webview.postMessage({ type: 'toast', message: `Inserted git ${mode} into composer` });
+          });
         } else if (msg.type === 'requestEditorSelection') {
           const ed =
             (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri.scheme === 'file'
@@ -2389,7 +2413,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             surface.webview.postMessage({ type: 'toast', message: `Inserted selection from ${loc}` });
             return;
           }
-          const items: Array<vscode.QuickPickItem & { action: 'active' | 'pick' | 'blank' }> = [];
+          const items: Array<vscode.QuickPickItem & { action: 'active' | 'pick' | 'diff' | 'status' | 'blank' }> = [];
           if (ed) {
             const rel = vscode.workspace.asRelativePath(ed.document.uri);
             const lineCount = ed.document.lineCount;
@@ -2401,6 +2425,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             });
           }
           items.push({
+            label: '$(git-compare) Insert Git Diff (unstaged changes)',
+            description: 'Share exact code changes with teammates or AI in 1 click',
+            action: 'diff',
+          });
+          items.push({
+            label: '$(git-branch) Insert Git Status & Branch',
+            description: 'Share current branch and modified files list',
+            action: 'status',
+          });
+          items.push({
             label: '$(folder-opened) Pick a file from this PC...',
             description: 'Insert any code file as a syntax-highlighted block',
             action: 'pick',
@@ -2411,11 +2445,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             action: 'blank',
           });
           const choice = await vscode.window.showQuickPick(items, {
-            title: 'Insert Code into Chat',
-            placeHolder: 'Select lines in an editor first, or choose what to insert',
+            title: 'Insert Code or Git Context into Chat',
+            placeHolder: 'Select lines in an editor first, or choose what to share',
           });
           if (!choice) return;
-          if (choice.action === 'active' && ed) {
+          if (choice.action === 'diff' || choice.action === 'status') {
+            const folder = (roomKey ? getLocalFolderForRoom(roomKey) : '') || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            if (!folder || !fs.existsSync(folder)) {
+              surface.webview.postMessage({ type: 'toast', message: 'Bind or open a project folder first.' });
+              return;
+            }
+            const gitArgs = choice.action === 'status' ? ['status', '-sb'] : ['diff', '--stat', '-p'];
+            execFile('git', gitArgs, { cwd: folder, maxBuffer: 512 * 1024, timeout: 5000 }, (err, stdout, stderr) => {
+              if (err) {
+                surface.webview.postMessage({ type: 'toast', message: `Git ${choice.action} unavailable: ${(stderr || err.message).slice(0, 80)}` });
+                return;
+              }
+              const out = (stdout || '').trim();
+              if (!out) {
+                surface.webview.postMessage({ type: 'toast', message: choice.action === 'diff' ? 'No unstaged git changes right now.' : 'Git working tree is clean.' });
+                return;
+              }
+              const clipped = out.length > 3600 ? `${out.slice(0, 3600)}\n... [truncated]` : out;
+              const snippet = `\`git ${choice.action}\`\n\`\`\`${choice.action === 'diff' ? 'diff' : 'text'}\n${clipped}\n\`\`\``;
+              surface.webview.postMessage({ type: 'appendDraft', text: snippet });
+            });
+          } else if (choice.action === 'active' && ed) {
             const rel = vscode.workspace.asRelativePath(ed.document.uri);
             const lines = ed.document.getText().split(/\r?\n/);
             const truncated = lines.length > 200;

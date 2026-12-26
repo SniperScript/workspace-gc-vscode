@@ -2252,17 +2252,30 @@ test('14. v0.9.3: Mini Snowplow Truck, Reworked Geometric XC Logo & Full Cross-G
   assert.ok(ctx.includes('Deploy only on Fridays.'));
   assert.ok(ctx.includes('Use strict TypeScript.'));
 
-  // 2. Mini snowplow truck + Solo AI synced context pill + valid JS
+  // 2. Red slow snowplow truck + auto-@mention fix + @teammate + jump-to-quote + /diff & /git + valid JS
   const html = buildChatWebviewHtml();
-  for (const tok of ['isSnowFull', 'drawSnowplowTruck', 'updateAndDrawSpray', 'FULL_THRESHOLD', 'Full context synced across']) {
-    assert.ok(html.includes(tok), `Expected "${tok}" in v0.9.3 webview HTML`);
+  for (const tok of [
+    'isSnowFull',
+    'drawSnowplowTruck',
+    'updateAndDrawSpray',
+    'FULL_THRESHOLD',
+    'Full context synced across',
+    'baseSpeed: 0.58',
+    '#dc2626',
+    'data-jump-msg',
+    'msg-jump-highlight',
+    'insertGitSnippet',
+    'isTeammate',
+  ]) {
+    assert.ok(html.includes(tok), `Expected "${tok}" in v0.9.4 webview HTML`);
   }
   const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
   assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
 
-  // 3. Reworked geometric XC Activity Bar logo (no chunky chat-bubble rect, monochrome currentColor)
+  // 3. Minimal Google-inspired geometric Activity Bar logo (no chunky rect, clean circle + spark, monochrome currentColor)
   const logoPath = path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '..', 'resources', 'xc-logo.svg');
   const logoSvg = fs.readFileSync(logoPath, 'utf8');
-  assert.equal(logoSvg.includes('<rect'), false, 'XC logo should not use the old chunky chat-bubble box');
-  assert.ok(logoSvg.includes('currentColor'), 'XC logo must inherit VS Code Activity Bar icon color');
+  assert.equal(logoSvg.includes('<rect'), false, 'Logo should not use the old chunky chat-bubble box');
+  assert.ok(logoSvg.includes('<circle'), 'Logo should include clean geometric orbital dot');
+  assert.ok(logoSvg.includes('currentColor'), 'Logo must inherit VS Code Activity Bar icon color');
 });
