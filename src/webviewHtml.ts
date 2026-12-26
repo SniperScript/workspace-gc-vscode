@@ -9,7 +9,7 @@ export function buildChatWebviewHtml(): string {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob: https:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
-  <title>Workspace (XC)</title>
+  <title>Workspace</title>
   <style>
     :root {
       --gc-bg: var(--vscode-sideBar-background, var(--vscode-editor-background, #181719));
@@ -2936,7 +2936,6 @@ export function buildChatWebviewHtml(): string {
       };
       html += '<div class="topbar">'
         + '<div class="top-left">'
-        + '<div class="xc-badge" data-tip="Workspace (XC)">XC</div>'
         + (state.rooms.length
           ? '<select id="roomSelect" class="room-select">'
             + state.rooms.map((r) => {
@@ -2944,7 +2943,7 @@ export function buildChatWebviewHtml(): string {
                 return '<option value="' + esc(r.key) + '"' + (r.key === state.activeRoomKey ? ' selected' : '') + '>#' + esc(r.name) + (r.kind === 'remote' ? ' (remote)' : '') + (ru > 0 ? ' (' + ru + ' unread)' : '') + '</option>';
               }).join('')
             + '</select>'
-          : '<span style="font-weight:700;">Workspace (XC)</span>')
+          : '<span style="font-weight:700;">Workspace</span>')
         + (room
           ? '<button class="info-chip ' + (drawer === 'info' ? 'active' : '') + '" data-drawer="info" data-tip="Group Info, Members, Admins &amp; Delete GC">'
             + '<span class="dot ' + (room.connected ? '' : 'off') + '"></span>'
@@ -3015,7 +3014,7 @@ export function buildChatWebviewHtml(): string {
       html += '<div id="stream" class="stream">';
       if (!room) {
         html += '<div class="empty-state">'
-          + '<div class="empty-title">Welcome to Workspace (XC)</div>'
+          + '<div class="empty-title">Welcome to Workspace</div>'
           + '<div class="muted" style="margin-bottom:14px;">WhatsApp-style multiplayer coding group chats right inside VS Code. Create a room or join a friend&#39;s invite token to start collaborating with synced Antigravity models.</div>'
           + '<div class="row" style="justify-content:center;">'
           + '<button class="btn-primary" data-drawer="create">+ New Group Chat</button>'
@@ -3109,7 +3108,7 @@ export function buildChatWebviewHtml(): string {
             + '</button>'
             + '<div class="agy-pop-sep"></div>'
             + '<div class="agy-pop-foot">'
-            + '<div><div style="font-weight:600;">' + esc(agy.planLabel || (lAi.running ? 'Local GPU + Cloud' : 'Workspace (XC)')) + '</div>'
+            + '<div><div style="font-weight:600;">' + esc(agy.planLabel || (lAi.running ? 'Local GPU + Cloud' : 'Workspace')) + '</div>'
             + '<div class="muted" style="font-size:0.9em;">' + (agy.authenticated ? 'Synced across App &amp; VS Code' : 'Only ready models shown') + '</div></div>'
             + '<button class="btn-sec" id="btnOpenManageAi" style="padding:3px 9px;font-size:0.9em;">Manage</button>'
             + '</div></div>';
@@ -3245,7 +3244,7 @@ export function buildChatWebviewHtml(): string {
       { mention: '/notes', label: 'Open Shared AI Project Notes in Group Info', provider: 'command' },
       { mention: '/solo', label: 'Switch to private Solo AI chat', provider: 'command' },
       { mention: '/clear', label: 'Clear private Solo AI history', provider: 'command' },
-      { mention: '/help', label: 'Show Workspace (XC) quick shortcuts', provider: 'command' },
+      { mention: '/help', label: 'Show Workspace quick shortcuts', provider: 'command' },
     ];
 
     function updateAutocomplete(textarea) {

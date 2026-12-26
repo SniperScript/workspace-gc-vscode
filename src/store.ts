@@ -96,11 +96,13 @@ function slugify(input: string): string {
 
 export class WorkspaceGcStore {
   private readonly filePath: string;
+  private readonly backupFilePath: string;
   private data: PersistedState;
 
   constructor(private readonly storageDir: string) {
     fs.mkdirSync(this.storageDir, { recursive: true, mode: 0o700 });
     this.filePath = path.join(this.storageDir, 'workspace-gc-state.json');
+    this.backupFilePath = `${this.filePath}.bak`;
     this.data = this.load();
   }
 
@@ -125,87 +127,141 @@ export class WorkspaceGcStore {
   }
 
   private load(): PersistedState {
-    if (!fs.existsSync(this.filePath)) {
+    if (!fs.existsSync(this.filePath) && !fs.existsSync(this.backupFilePath)) {
       const init = this.emptyState();
       this.saveRaw(init);
       return init;
     }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
-      const base = this.emptyState();
-      const merged: PersistedState = {
-        ...base,
-        ...parsed,
-        masterSecret: parsed.masterSecret || base.masterSecret,
-        tunnelSubdomain: parsed.tunnelSubdomain || base.tunnelSubdomain,
-        tunnelAutoResume: Boolean(parsed.tunnelAutoResume),
-        soloMessages: parsed.soloMessages || {},
-        nameRequests: parsed.nameRequests || {},
-        schedules: parsed.schedules || {},
-        channelMemories: parsed.channelMemories || {},
-        tokenUsage: Array.isArray(parsed.tokenUsage) ? parsed.tokenUsage : [],
-      };
-      // Backfill channels, adminUserIds, nameLockedUserIds & channelId on migrated rooms/messages
-      for (const room of Object.values(merged.hostedRooms)) {
-        if (!Array.isArray(room.adminUserIds) || room.adminUserIds.length === 0) {
-          room.adminUserIds = [room.hostUserId];
-        } else if (!room.adminUserIds.includes(room.hostUserId)) {
-          room.adminUserIds.unshift(room.hostUserId);
-        }
-        if (!Array.isArray(room.nameLockedUserIds)) {
-          room.nameLockedUserIds = [];
-        }
-        if (!Array.isArray(room.members)) {
-          room.members = [room.hostUserId];
-        } else {
-          room.members = Array.from(new Set(room.members));
-          if (!room.members.includes(room.hostUserId)) room.members.unshift(room.hostUserId);
-        }
-        if (room.autoApproveLocalAi === undefined) {
-          room.autoApproveLocalAi = true;
-        }
-        if (room.baseModelId === undefined) {
-          room.baseModelId = '';
-        }
-        if (room.baseModelAutoReply === undefined) {
-          room.baseModelAutoReply = false;
-        }
-        if (!room.filesRevision || room.filesRevision < 1) {
-          room.filesRevision = 1;
-        }
-        if (!Array.isArray(room.channels) || room.channels.length === 0) {
-          room.channels = [
-            {
-              id: 'general',
-              name: 'general',
-              kind: 'general',
-              memberIds: [],
-              createdByUserId: room.hostUserId,
-              createdAt: room.createdAt,
-            },
-          ];
-        }
+
+    const tryParseFile = (fp: string): Record<string, unknown> | null => {
+      if (!fs.existsSync(fp)) return null;
+      try {
+        const raw = fs.readFileSync(fp, 'utf8');
+        if (!raw.trim()) return null;
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      } catch {
+        return null;
       }
-      for (const list of Object.values(merged.messages)) {
-        for (const m of list) {
-          if (!m.channelId) m.channelId = 'general';
-        }
-      }
-      for (const list of Object.values(merged.approvals)) {
-        for (const a of list) {
-          if (!a.channelId) a.channelId = 'general';
-        }
-      }
-      return merged;
-    } catch {
+    };
+
+    let parsed = tryParseFile(this.filePath);
+    let recoveredFromBackup = false;
+    if (!parsed) {
+      parsed = tryParseFile(this.backupFilePath);
+      if (parsed) recoveredFromBackup = true;
+    }
+    if (!parsed) {
       return this.emptyState();
     }
+
+    const base = this.emptyState();
+    const merged: PersistedState = {
+      ...base,
+      ...(parsed as Partial<PersistedState>),
+      masterSecret: (parsed.masterSecret as string) || base.masterSecret,
+      tunnelSubdomain: (parsed.tunnelSubdomain as string) || base.tunnelSubdomain,
+      tunnelAutoResume: Boolean(parsed.tunnelAutoResume),
+      users: (parsed.users as Record<string, UserIdentity>) || {},
+      hostedRooms: (parsed.hostedRooms as Record<string, HostedRoomInternal>) || {},
+      joinedRemoteRooms: (parsed.joinedRemoteRooms as Record<string, JoinedRemoteRoomRecord>) || {},
+      messages: (parsed.messages as Record<string, ChatMessage[]>) || {},
+      soloMessages: (parsed.soloMessages as Record<string, ChatMessage[]>) || {},
+      approvals: (parsed.approvals as Record<string, RoomApproval[]>) || {},
+      artifacts: (parsed.artifacts as Record<string, RoomArtifact[]>) || {},
+      nameRequests: (parsed.nameRequests as Record<string, NameChangeRequest[]>) || {},
+      schedules: (parsed.schedules as Record<string, ScheduledPrompt[]>) || {},
+      channelMemories: (parsed.channelMemories as Record<string, RoomChannelMemory>) || {},
+      tokenUsage: Array.isArray(parsed.tokenUsage) ? (parsed.tokenUsage as TokenUsageRecord[]) : [],
+    };
+    // Backfill channels, adminUserIds, nameLockedUserIds & channelId on migrated rooms/messages
+    for (const room of Object.values(merged.hostedRooms)) {
+      if (!Array.isArray(room.adminUserIds) || room.adminUserIds.length === 0) {
+        room.adminUserIds = [room.hostUserId];
+      } else if (!room.adminUserIds.includes(room.hostUserId)) {
+        room.adminUserIds.unshift(room.hostUserId);
+      }
+      if (!Array.isArray(room.nameLockedUserIds)) {
+        room.nameLockedUserIds = [];
+      }
+      if (!Array.isArray(room.members)) {
+        room.members = [room.hostUserId];
+      } else {
+        room.members = Array.from(new Set(room.members));
+        if (!room.members.includes(room.hostUserId)) room.members.unshift(room.hostUserId);
+      }
+      if (room.autoApproveLocalAi === undefined) {
+        room.autoApproveLocalAi = true;
+      }
+      if (room.baseModelId === undefined) {
+        room.baseModelId = '';
+      }
+      if (room.baseModelAutoReply === undefined) {
+        room.baseModelAutoReply = false;
+      }
+      if (!room.filesRevision || room.filesRevision < 1) {
+        room.filesRevision = 1;
+      }
+      if (!Array.isArray(room.channels) || room.channels.length === 0) {
+        room.channels = [
+          {
+            id: 'general',
+            name: 'general',
+            kind: 'general',
+            memberIds: [],
+            createdByUserId: room.hostUserId,
+            createdAt: room.createdAt,
+          },
+        ];
+      }
+    }
+    for (const list of Object.values(merged.messages)) {
+      for (const m of list) {
+        if (!m.channelId) m.channelId = 'general';
+      }
+    }
+    for (const list of Object.values(merged.approvals)) {
+      for (const a of list) {
+        if (!a.channelId) a.channelId = 'general';
+      }
+    }
+    if (recoveredFromBackup) {
+      try {
+        this.saveRaw(merged);
+      } catch {
+        // ignore
+      }
+    }
+    return merged;
   }
 
   private saveRaw(state: PersistedState): void {
-    const tmp = `${this.filePath}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
+    const serialized = JSON.stringify(state, null, 2);
+    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, serialized, { encoding: 'utf8', mode: 0o600 });
+    let renamed = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fs.renameSync(tmp, this.filePath);
+        renamed = true;
+        break;
+      } catch {
+        // Windows antivirus / multi-window brief lock retry
+      }
+    }
+    if (!renamed) {
+      fs.writeFileSync(this.filePath, serialized, { encoding: 'utf8', mode: 0o600 });
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.copyFileSync(this.filePath, this.backupFilePath);
+    } catch {
+      // best-effort backup mirror of latest committed state
+    }
   }
 
   save(): void {
@@ -900,6 +956,41 @@ export class WorkspaceGcStore {
     delete this.data.joinedRemoteRooms[key];
     this.save();
     return true;
+  }
+
+  saveRemoteRoomSnapshot(key: string, bundle: import('./types').RoomBundle): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec || !bundle?.room) return;
+    const cappedMessages = Array.isArray(bundle.messages)
+      ? bundle.messages.slice(-120).map((m) => ({
+          ...m,
+          // Keep offline snapshot compact by stripping oversized base64 images
+          attachments: undefined,
+        }))
+      : [];
+    rec.cachedName = bundle.room.name || rec.cachedName;
+    rec.projectTag = bundle.room.projectTag || rec.projectTag;
+    rec.lastSeenAt = new Date().toISOString();
+    rec.lastCachedBundle = {
+      room: {
+        ...bundle.room,
+        key: rec.key,
+        kind: 'remote',
+        hostUrl: rec.hostUrl,
+        connected: false,
+      },
+      messages: cappedMessages,
+      approvals: Array.isArray(bundle.approvals) ? bundle.approvals.slice(0, 30) : [],
+      artifacts: Array.isArray(bundle.artifacts) ? bundle.artifacts.slice(0, 20) : [],
+      nameRequests: Array.isArray(bundle.nameRequests) ? bundle.nameRequests.slice(0, 20) : [],
+      schedules: Array.isArray(bundle.schedules) ? bundle.schedules.slice(0, 20) : [],
+      status: { state: 'idle', detail: '' },
+    };
+    this.save();
+  }
+
+  getRemoteRoomSnapshot(key: string): import('./types').RoomBundle | null {
+    return this.data.joinedRemoteRooms[key]?.lastCachedBundle || null;
   }
 
   setRemoteRoomLocalFolder(key: string, folderPath: string): JoinedRemoteRoomRecord | null {

@@ -2273,7 +2273,7 @@ test('14. v0.9.3: Mini Snowplow Truck, Reworked Geometric XC Logo & Full Cross-G
   assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
 
   // 3. Minimal Google-inspired geometric Activity Bar logo (no chunky rect, clean circle + spark, monochrome currentColor)
-  const logoPath = path.resolve(path.dirname(decodeURIComponent(new URL(import.meta.url).pathname)), '..', 'resources', 'xc-logo.svg');
+  const logoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'resources', 'xc-logo.svg');
   const logoSvg = fs.readFileSync(logoPath, 'utf8');
   assert.equal(logoSvg.includes('<rect'), false, 'Logo should not use the old chunky chat-bubble box');
   assert.ok(logoSvg.includes('<circle'), 'Logo should include clean geometric orbital dot');
@@ -2398,5 +2398,139 @@ test('15. v0.9.5: Force Stop Processes, Stuck Peer Approval Cancel & Future-Tens
   } finally {
     await fed.shutdown();
     fs.rmSync(hostDir, { recursive: true, force: true });
+  }
+});
+
+test('16. v0.9.6: Permanent Joined Groups (Offline Snapshot + .bak Crash Recovery) & GitHub Auto-Updater', async () => {
+  const {
+    compareSemver,
+    parseLatestReleasePayload,
+    checkLatestGithubRelease,
+  } = require('../out/autoUpdater.js');
+
+  // 1. Joined remote group survives full shutdown + restart EVEN WHEN HOST IS OFFLINE!
+  const hostDir = mkTempDir('v96-host');
+  const peerDir = mkTempDir('v96-peer');
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiUrl: '',
+    customOpenAiModel: '',
+    googleCloudProject: '',
+  });
+  const mkNode = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+
+  const host = mkNode(hostDir);
+  const peer1 = mkNode(peerDir);
+  let peer2 = null;
+
+  try {
+    await host.fed.initialize('HostV96');
+    await peer1.fed.initialize('PeerV96');
+    const room = host.fed.createHostedRoom({ name: 'PermanentSquad' });
+    await host.fed.sendMessage(room.key, 'Welcome to PermanentSquad!');
+
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const joined = await peer1.fed.joinRemoteRoomByToken(invite, 'PeerV96');
+    assert.equal(joined.name, 'PermanentSquad');
+
+    // Shut down BOTH Host AND Peer (simulating closing VS Code while Host goes offline)
+    await peer1.fed.shutdown();
+    await host.fed.shutdown();
+
+    // Corrupt primary state JSON to verify automatic .bak recovery!
+    const primaryPath = path.join(peerDir, 'workspace-gc-state.json');
+    const bakPath = `${primaryPath}.bak`;
+    assert.equal(fs.existsSync(bakPath), true, 'Expected .bak backup file to exist');
+    fs.writeFileSync(primaryPath, '{corrupted json!!!', 'utf8');
+
+    // Restart Peer fresh while Host is STILL OFFLINE
+    peer2 = mkNode(peerDir);
+    await peer2.fed.initialize('PeerV96');
+    const roomsAfterRestart = peer2.fed.listAllRooms();
+    const persisted = roomsAfterRestart.find((r) => r.name === 'PermanentSquad');
+    assert.ok(persisted, 'Joined group must stay permanent after VS Code restart & recovery');
+
+    const offlineBundle = await peer2.fed.getRoomBundle(persisted.key, false);
+    assert.ok(offlineBundle, 'Offline cached bundle must be available immediately');
+    assert.ok(
+      offlineBundle.messages.some((m) => m.content.includes('Welcome to PermanentSquad!')),
+      'Cached messages must remain visible even while Host is offline',
+    );
+  } finally {
+    if (peer2) await peer2.fed.shutdown();
+    await peer1.fed.shutdown().catch(() => {});
+    await host.fed.shutdown().catch(() => {});
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(peerDir, { recursive: true, force: true });
+  }
+
+  // 2. GitHub Auto-Updater semver comparison & latest release check
+  assert.equal(compareSemver('0.9.6', '0.9.5'), 1);
+  assert.equal(compareSemver('v1.0.0', '0.9.9'), 1);
+  assert.equal(compareSemver('0.9.6', '0.9.6'), 0);
+  assert.equal(compareSemver('0.9.4', '0.9.6'), -1);
+
+  const parsed = parseLatestReleasePayload(
+    {
+      tag_name: 'v0.9.7',
+      name: 'Workspace (XC) v0.9.7',
+      html_url: 'https://github.com/SniperScript/workspace-gc-vscode/releases/tag/v0.9.7',
+      published_at: '2026-12-26T10:00:00Z',
+      assets: [
+        {
+          name: 'workspace-gc-0.9.7.vsix',
+          browser_download_url: 'https://github.com/SniperScript/workspace-gc-vscode/releases/download/v0.9.7/workspace-gc-0.9.7.vsix',
+          size: 560000,
+        },
+      ],
+    },
+    '0.9.6',
+  );
+  assert.ok(parsed);
+  assert.equal(parsed.hasUpdate, true);
+  assert.equal(parsed.latestVersion, '0.9.7');
+  assert.equal(parsed.vsixName, 'workspace-gc-0.9.7.vsix');
+
+  const mockGh = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        tag_name: 'v0.9.8',
+        name: 'Workspace (XC) v0.9.8',
+        html_url: 'https://github.com/SniperScript/workspace-gc-vscode/releases/tag/v0.9.8',
+        assets: [
+          {
+            name: 'workspace-gc-0.9.8.vsix',
+            browser_download_url: 'https://github.com/SniperScript/workspace-gc-vscode/releases/download/v0.9.8/workspace-gc-0.9.8.vsix',
+            size: 570000,
+          },
+        ],
+      }),
+    );
+  });
+  await new Promise((r) => mockGh.listen(0, '127.0.0.1', r));
+  try {
+    const info = await checkLatestGithubRelease({
+      repo: 'SniperScript/workspace-gc-vscode',
+      currentVersion: '0.9.6',
+      apiBaseUrl: `http://127.0.0.1:${mockGh.address().port}`,
+    });
+    assert.ok(info);
+    assert.equal(info.hasUpdate, true);
+    assert.equal(info.latestVersion, '0.9.8');
+  } finally {
+    await new Promise((r) => mockGh.close(r));
   }
 });

@@ -394,7 +394,7 @@ export function runGitAutoSync(
     const st = run(['status', '--porcelain']);
     if (st.ok && st.out) {
       run(['add', '-A']);
-      run(['commit', '-m', `Workspace (XC) auto-sync ${new Date().toISOString().slice(0, 19)}`]);
+      run(['commit', '-m', `Workspace auto-sync ${new Date().toISOString().slice(0, 19)}`]);
     }
     const push = run(['push']);
     logs.push(push.ok ? `git push: ${push.out || 'pushed'}` : `git push error: ${push.out}`);

@@ -23,6 +23,11 @@ import {
   type CrossGroupRoomSnapshot,
   type VsCodeLmBridge,
 } from './ai';
+import {
+  checkLatestGithubRelease,
+  downloadVsixToDir,
+  type GithubReleaseUpdateInfo,
+} from './autoUpdater';
 import { executeRoomTool, READ_ONLY_TOOLS } from './executor';
 import { FederationManager } from './federation';
 import { CyberproofHostHub } from './hub';
@@ -353,8 +358,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     if (total > 0) {
-      unreadStatusBar.text = `$(bell-dot) XC: ${total} unread`;
-      unreadStatusBar.tooltip = `${total} unread Workspace (XC) message${total === 1 ? '' : 's'} — click to open`;
+      unreadStatusBar.text = `$(bell-dot) Workspace: ${total} unread`;
+      unreadStatusBar.tooltip = `${total} unread Workspace message${total === 1 ? '' : 's'} — click to open`;
       unreadStatusBar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
       unreadStatusBar.show();
     } else {
@@ -632,7 +637,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : 'Sync failed';
       const friendlyDetail = /404|Endpoint not found/i.test(rawMsg)
-        ? 'Host needs to update Workspace (XC) to v0.5.2+ to share files.'
+        ? 'Host needs to update Workspace to v0.5.2+ to share files.'
         : /abort/i.test(rawMsg)
           ? 'Sync timed out — click Pull Now to retry (or Host can restart tunnel).'
           : rawMsg;
@@ -2534,6 +2539,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           } else {
             await vscode.env.clipboard.writeText(String(msg.text || ''));
           }
+        } else if (msg.type === 'checkForUpdates') {
+          await runUpdateCheck(true);
         } else if (msg.type === 'handoffToAntigravity') {
           await vscode.env.clipboard.writeText(String(msg.text || ''));
           try {
@@ -2894,7 +2901,118 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         },
       );
     }),
+
+    vscode.commands.registerCommand('workspaceGc.checkForUpdates', async () => {
+      await runUpdateCheck(true);
+    }),
   );
+
+  // --- Built-In GitHub Auto-Updater ---
+  let updateCheckInFlight = false;
+  const installUpdateFromRelease = async (info: GithubReleaseUpdateInfo) => {
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Updating Workspace to v${info.latestVersion}...`,
+        cancellable: false,
+      },
+      async (progress) => {
+        progress.report({ message: `Downloading ${info.vsixName}...` });
+        const updatesDir = path.join(context.globalStorageUri.fsPath, 'updates');
+        const vsixPath = await downloadVsixToDir(
+          info.vsixDownloadUrl,
+          updatesDir,
+          info.vsixName,
+          info.currentVersion,
+        );
+        progress.report({ message: 'Installing extension package...' });
+        try {
+          await vscode.commands.executeCommand(
+            'workbench.extensions.installExtension',
+            vscode.Uri.file(vsixPath),
+          );
+        } catch {
+          await new Promise<void>((resolve, reject) => {
+            const bin = process.platform === 'win32' ? 'code.cmd' : 'code';
+            execFile(bin, ['--install-extension', vsixPath, '--force'], { timeout: 60_000 }, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+        }
+      },
+    );
+    const reload = await vscode.window.showInformationMessage(
+      `Workspace v${info.latestVersion} installed! Reload VS Code to activate the new version.`,
+      'Reload Now',
+      'Later',
+    );
+    if (reload === 'Reload Now') {
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    }
+  };
+
+  const runUpdateCheck = async (manual = false) => {
+    if (updateCheckInFlight) return;
+    const cfgNow = vscode.workspace.getConfiguration('workspaceGc');
+    const mode = cfgNow.get<string>('autoUpdate', 'notify');
+    if (!manual && mode === 'off') return;
+    const repo = cfgNow.get<string>('updateRepo', 'SniperScript/workspace-gc-vscode');
+    const currentVersion = String(context.extension.packageJSON?.version || '0.9.6');
+
+    updateCheckInFlight = true;
+    try {
+      const info = await checkLatestGithubRelease({ repo, currentVersion });
+      if (!info || !info.hasUpdate) {
+        if (manual) {
+          vscode.window.showInformationMessage(`Workspace v${currentVersion} is up to date!`);
+        }
+        return;
+      }
+      const skipped = context.globalState.get<string>('workspaceGc.skippedUpdateVersion', '');
+      if (!manual && skipped === info.latestVersion) return;
+
+      if (mode === 'auto') {
+        await installUpdateFromRelease(info);
+        return;
+      }
+
+      const choice = await vscode.window.showInformationMessage(
+        `Workspace v${info.latestVersion} is available (you have v${info.currentVersion}).`,
+        'Install Update',
+        'Release Notes',
+        'Skip Version',
+      );
+      if (choice === 'Install Update') {
+        await installUpdateFromRelease(info);
+      } else if (choice === 'Release Notes' && info.releaseUrl) {
+        await vscode.env.openExternal(vscode.Uri.parse(info.releaseUrl));
+      } else if (choice === 'Skip Version') {
+        await context.globalState.update('workspaceGc.skippedUpdateVersion', info.latestVersion);
+      }
+    } catch (err) {
+      if (manual) {
+        vscode.window.showWarningMessage(
+          `Update check failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      updateCheckInFlight = false;
+    }
+  };
+
+  const startupUpdateTimer = setTimeout(() => {
+    runUpdateCheck(false).catch(() => {});
+  }, 8_000);
+  const periodicUpdateTimer = setInterval(() => {
+    runUpdateCheck(false).catch(() => {});
+  }, 6 * 60 * 60_000);
+  context.subscriptions.push({
+    dispose: () => {
+      clearTimeout(startupUpdateTimer);
+      clearInterval(periodicUpdateTimer);
+    },
+  });
 }
 
 async function promptAndStoreApiKey(

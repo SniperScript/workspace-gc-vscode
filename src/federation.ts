@@ -180,6 +180,7 @@ export class FederationManager extends EventEmitter {
       joinedAt: new Date().toISOString(),
     };
     this.store.saveJoinedRemoteRoom(rec);
+    this.store.saveRemoteRoomSnapshot(roomKey, joined.bundle);
 
     const prevClient = this.remoteClients.get(roomKey);
     if (prevClient) prevClient.dispose();
@@ -231,8 +232,12 @@ export class FederationManager extends EventEmitter {
     client.on('event', (ev: Record<string, unknown>) => {
       this.emit('changed', rec.key, ev);
     });
+    client.on('snapshot', (bundle: RoomBundle) => {
+      this.store.saveRemoteRoomSnapshot(rec.key, bundle);
+    });
     this.remoteClients.set(rec.key, client);
-    client.connect(initialBundle).catch(() => {});
+    const hydratedInit = initialBundle || this.store.getRemoteRoomSnapshot(rec.key) || undefined;
+    client.connect(hydratedInit).catch(() => {});
     return client;
   }
 

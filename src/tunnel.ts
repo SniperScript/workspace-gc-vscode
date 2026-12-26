@@ -54,7 +54,7 @@ export async function verifyTunnelHealth(baseUrl: string, retries = 3): Promise<
       const res = await fetch(`${clean}/api/health`, {
         headers: {
           'bypass-tunnel-reminder': 'true',
-          'User-Agent': 'workspace-gc-vscode/0.9.5',
+          'User-Agent': 'workspace-gc-vscode/0.9.6',
         },
         signal: ctrl.signal,
       });

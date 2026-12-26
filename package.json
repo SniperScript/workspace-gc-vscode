@@ -1,8 +1,8 @@
 {
   "name": "workspace-gc",
-  "displayName": "Workspace (XC) — Group Chat",
+  "displayName": "Workspace — Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — shared Local GPU AI, live file explorer, offline auto push/pull sync, concurrent multi-user rooms, WhatsApp admin, polls & Antigravity quota.",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -27,14 +27,14 @@
       "activitybar": [
         {
           "id": "workspace-xc",
-          "title": "Workspace (XC)",
+          "title": "Workspace",
           "icon": "resources/xc-logo.svg"
         }
       ],
       "secondarySidebar": [
         {
           "id": "workspace-gc-secondary",
-          "title": "Workspace (XC)",
+          "title": "Workspace",
           "icon": "resources/xc-logo.svg"
         }
       ]
@@ -44,14 +44,14 @@
         {
           "id": "workspaceGc.roomsTree",
           "name": "Group Chats",
-          "contextualTitle": "Workspace (XC)"
+          "contextualTitle": "Workspace"
         }
       ],
       "workspace-gc-secondary": [
         {
           "type": "webview",
           "id": "workspaceGc.chatView",
-          "name": "Workspace (XC)",
+          "name": "Workspace",
           "icon": "resources/xc-logo.svg"
         }
       ]
@@ -121,6 +121,11 @@
         "command": "workspaceGc.startLocalAi",
         "title": "Group Chat: Start / Check Local GPU Coding AI (llama-server)",
         "icon": "$(server-process)"
+      },
+      {
+        "command": "workspaceGc.checkForUpdates",
+        "title": "Group Chat: Check for Updates",
+        "icon": "$(cloud-download)"
       }
     ],
     "menus": {
@@ -291,6 +296,21 @@
           ],
           "default": "all",
           "description": "Desktop popup notifications for unread Group Chat messages (all messages, only @mentions, or off). Badge & status bar unread counters remain active."
+        },
+        "workspaceGc.autoUpdate": {
+          "type": "string",
+          "enum": [
+            "notify",
+            "auto",
+            "off"
+          ],
+          "default": "notify",
+          "description": "Automatically check GitHub releases for newer Workspace versions: 'notify' prompts with 1-click Install, 'auto' downloads & installs silently then prompts Reload, 'off' disables background checks."
+        },
+        "workspaceGc.updateRepo": {
+          "type": "string",
+          "default": "SniperScript/workspace-gc-vscode",
+          "description": "GitHub repository (owner/name) to check for Workspace VSIX release updates."
         }
       }
     }
@@ -299,7 +319,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.5.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.6.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

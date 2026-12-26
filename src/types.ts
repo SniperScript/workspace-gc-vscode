@@ -348,6 +348,9 @@ export interface JoinedRemoteRoomRecord {
   /** Optional explicit folder on this peer's PC shared back to the team */
   sharedFolderPath?: string;
   allowTeamPeerFs?: boolean;
+  /** Persisted offline snapshot so joined groups & recent chat history survive VS Code restarts even while Host is offline */
+  lastCachedBundle?: RoomBundle;
+  lastSeenAt?: string;
   joinedAt: string;
 }
 

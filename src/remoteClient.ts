@@ -21,7 +21,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.9.5',
+    'User-Agent': 'workspace-gc-vscode/0.9.6',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -121,6 +121,7 @@ export class RemoteRoomClient extends EventEmitter {
   private reconnectAttempts = 0;
 
   private cachedBundle: RoomBundle | null = null;
+  private snapshotTimer: NodeJS.Timeout | null = null;
   private peerShareMeta: { folderName: string; writable: boolean } | null = null;
   private peerFsHandler:
     | ((req: { reqId: string; op: 'list' | 'read' | 'write' | 'delete'; path?: string; content?: string; encoding?: 'utf8' | 'base64' }) => Promise<unknown>)
@@ -232,6 +233,10 @@ export class RemoteRoomClient extends EventEmitter {
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
     if (this.ws) {
       try {
         this.ws.close();
@@ -1038,6 +1043,17 @@ export class RemoteRoomClient extends EventEmitter {
     return (await resp.json()) as Record<string, unknown>;
   }
 
+  private scheduleSnapshotEmit(): void {
+    if (this.disposed || !this.cachedBundle) return;
+    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = null;
+      if (!this.disposed && this.cachedBundle) {
+        this.emit('snapshot', this.getHydratedBundle());
+      }
+    }, 800);
+  }
+
   private applyBundle(bundle: RoomBundle): void {
     this.cachedBundle = {
       ...bundle,
@@ -1049,6 +1065,7 @@ export class RemoteRoomClient extends EventEmitter {
         connected: this.connected,
       },
     };
+    this.scheduleSnapshotEmit();
   }
 
   private mergeMessage(msg: ChatMessage): void {
@@ -1062,11 +1079,13 @@ export class RemoteRoomClient extends EventEmitter {
         const copy = [...this.cachedBundle.messages];
         copy[optIdx] = msg;
         this.cachedBundle.messages = copy;
+        this.scheduleSnapshotEmit();
         return;
       }
     }
     if (!this.cachedBundle.messages.some((m) => m.id === msg.id)) {
       this.cachedBundle.messages = [...this.cachedBundle.messages, msg];
+      this.scheduleSnapshotEmit();
     }
   }
 
@@ -1075,6 +1094,7 @@ export class RemoteRoomClient extends EventEmitter {
     this.cachedBundle.messages = this.cachedBundle.messages.map((m) =>
       m.id === msg.id ? msg : m,
     );
+    this.scheduleSnapshotEmit();
   }
 
   private openWebSocket(): void {
@@ -1091,7 +1111,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.9.5',
+        'User-Agent': 'workspace-gc-vscode/0.9.6',
       },
     });
     this.ws = ws;
