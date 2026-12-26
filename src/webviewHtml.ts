@@ -2534,6 +2534,23 @@ export function buildChatWebviewHtml(): string {
           + '</div>'
           + '<button class="' + (lAi.running ? 'btn-sec' : 'btn-primary') + '" id="doStartLocalAi">' + (lAi.running ? ico('refresh', 13) + ' Check GPU' : ico('play', 12) + ' Start Local GPU') + '</button>'
           + '</div>'
+          + (Array.isArray(lAi.detectedModels) && lAi.detectedModels.length
+            ? '<div style="margin:6px 0 10px 0;">'
+              + '<div class="muted" style="font-size:0.82em;font-weight:600;margin-bottom:4px;">Auto-Detected Local Models on This PC (' + lAi.detectedModels.length + ')</div>'
+              + lAi.detectedModels.slice(0, 6).map((dm) => {
+                  const isLoaded = lAi.running && dm.runtime === 'gguf' && lAi.modelPath === dm.path;
+                  return '<div class="card-row" style="padding:6px 9px;">'
+                    + '<div style="min-width:0;">'
+                    + '<div style="font-weight:600;font-size:0.92em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(dm.name) + '</div>'
+                    + '<div class="muted" style="font-size:0.8em;">' + esc(dm.source) + (dm.sizeLabel ? ' · ' + esc(dm.sizeLabel) : '') + (dm.quantization ? ' · ' + esc(dm.quantization) : '') + (!dm.usable ? ' · Install llama-server or Ollama to run' : '') + '</div>'
+                    + '</div>'
+                    + (dm.runtime === 'gguf' && dm.usable
+                      ? '<button class="' + (isLoaded ? 'btn-sec' : 'btn-primary') + '" data-load-gguf="' + esc(dm.path) + '" style="padding:3px 9px;font-size:0.82em;">' + (isLoaded ? 'Active' : 'Load') + '</button>'
+                      : '<span class="badge">' + esc(dm.usable ? 'Ready' : 'No Runtime') + '</span>')
+                    + '</div>';
+                }).join('')
+              + '</div>'
+            : '')
           + '<div class="card-row">'
           + '<div>'
           + '<div style="font-weight:700;display:flex;align-items:center;gap:6px;">' + ico('sparkle', 14, 'color:var(--gc-link)') + (agy.authenticated ? ' Google Antigravity Connected' : ' Google Antigravity Sign-In') + '</div>'
@@ -4042,6 +4059,13 @@ export function buildChatWebviewHtml(): string {
 
       const doStartLocalAi = document.getElementById('doStartLocalAi');
       if (doStartLocalAi) doStartLocalAi.addEventListener('click', () => vscode.postMessage({ type: 'startLocalAi' }));
+
+      document.querySelectorAll('[data-load-gguf]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mp = btn.getAttribute('data-load-gguf') || '';
+          if (mp) vscode.postMessage({ type: 'startLocalAi', modelPath: mp });
+        });
+      });
 
       const chkLocalFullPerms = document.getElementById('chkLocalFullPerms');
       if (chkLocalFullPerms) {

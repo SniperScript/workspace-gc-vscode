@@ -5,6 +5,11 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { discoverAgyCliModels, findAgyBinary, runAgyCliTurn } from './agyBridge';
+import {
+  discoverAllSystemLocalModels,
+  ensureLocalAiServerRunning,
+  isUsableChatModelName,
+} from './localAiRuntime';
 import type {
   AiModelDescriptor,
   ChatAttachment,
@@ -19,6 +24,7 @@ export interface AiRuntimeConfig {
   ollamaUrl: string;
   lmStudioUrl: string;
   localAiUrl?: string;
+  localModelsDir?: string;
   customOpenAiUrl: string;
   customOpenAiModel: string;
   googleCloudProject: string;
@@ -487,6 +493,7 @@ export async function discoverModels(
         cl: Boolean(secrets.claudeApiKey),
         d: Boolean(secrets.deepseekApiKey),
         la: cfg.localAiUrl,
+        lmDir: cfg.localModelsDir,
         ol: cfg.ollamaUrl,
         lm: cfg.lmStudioUrl,
         cu: cfg.customOpenAiUrl,
@@ -510,10 +517,16 @@ export async function discoverModels(
         : '';
 
   const localOpenAiCandidates = Array.from(
-    new Set([
-      (cfg.localAiUrl || 'http://127.0.0.1:8080/v1').replace(/\/$/, ''),
-      (cfg.lmStudioUrl || 'http://127.0.0.1:1234/v1').replace(/\/$/, ''),
-    ].filter(Boolean)),
+    new Set(
+      [
+        (cfg.localAiUrl || 'http://127.0.0.1:8080/v1').replace(/\/$/, ''),
+        (cfg.lmStudioUrl || 'http://127.0.0.1:1234/v1').replace(/\/$/, ''),
+        'http://127.0.0.1:1337/v1', // Jan AI
+        'http://127.0.0.1:5001/v1', // KoboldCPP
+        'http://127.0.0.1:8000/v1', // vLLM / llama-cpp-python
+        'http://127.0.0.1:4891/v1', // GPT4All API Server
+      ].filter(Boolean),
+    ),
   );
   const ollamaBase = (cfg.ollamaUrl || 'http://127.0.0.1:11434').replace(/\/$/, '');
 
@@ -523,10 +536,10 @@ export async function discoverModels(
     Promise.all(
       localOpenAiCandidates.map(async (base) => ({
         base,
-        res: await fetchJsonWithTimeout<{ data?: Array<{ id: string }> }>(`${base}/models`, 450),
+        res: await fetchJsonWithTimeout<{ data?: Array<{ id: string }> }>(`${base}/models`, 400),
       })),
     ),
-    fetchJsonWithTimeout<{ models?: Array<{ name: string }> }>(`${ollamaBase}/api/tags`, 450),
+    fetchJsonWithTimeout<{ models?: Array<{ name: string }> }>(`${ollamaBase}/api/tags`, 400),
     vsCodeLm ? vsCodeLm.listModels().catch(() => [] as AiModelDescriptor[]) : Promise.resolve([] as AiModelDescriptor[]),
   ]);
 
@@ -546,21 +559,39 @@ export async function discoverModels(
 
   const localPriorityList: AiModelDescriptor[] = [];
 
-  // PRIORITY #1: Local GPU Coding AI (llama-server :8080, LM Studio :1234, Ollama :11434) — Unlimited, Zero-Latency, Shared!
+  // PRIORITY #1: Auto-detected Local AI Servers (llama-server :8080, LM Studio :1234, Jan :1337, Kobold :5001, vLLM :8000, GPT4All :4891, Ollama :11434)
+  const seenLocalMentions = new Set<string>();
+  const serverLabelFor = (base: string) =>
+    base.includes(':8080')
+      ? 'Local GPU'
+      : base.includes(':1234')
+        ? 'LM Studio'
+        : base.includes(':1337')
+          ? 'Jan AI'
+          : base.includes(':5001')
+            ? 'KoboldCPP'
+            : base.includes(':4891')
+              ? 'GPT4All'
+              : 'Local LM';
+
   for (const { base, res } of localOpenAiResults) {
     if (res?.data?.length) {
       for (const m of res.data.slice(0, 6)) {
         const rawShort = m.id.split('/').pop() || 'local-coder';
+        if (!isUsableChatModelName(rawShort)) continue;
         const cleanSlug = rawShort.replace(/\.gguf$/i, '').replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
         const isPrimary = base.includes(':8080') || /coder|local-coder/i.test(cleanSlug);
+        const mention = isPrimary && !seenLocalMentions.has('@local-coder') ? '@local-coder' : `@${cleanSlug}`;
+        if (seenLocalMentions.has(mention)) continue;
+        seenLocalMentions.add(mention);
         localPriorityList.push({
           id: `local-openai:${base}|${m.id}`,
           provider: 'local-openai',
           model: `${base}|${m.id}`,
-          label: isPrimary ? `Local GPU · ${rawShort.replace(/\.gguf$/i, '')}` : `Local LM · ${rawShort}`,
-          mention: isPrimary ? '@local-coder' : `@${cleanSlug}`,
+          label: `${serverLabelFor(base)} · ${rawShort.replace(/\.gguf$/i, '')}`,
+          mention,
           ready: true,
-          note: `Priority Local GPU · Full Perms · Shared with Teammates (${base})`,
+          note: `Auto-detected Local AI · Full Perms · Shared with Teammates (${base})`,
         });
       }
     }
@@ -568,15 +599,57 @@ export async function discoverModels(
 
   if (ollamaTags?.models) {
     for (const m of ollamaTags.models) {
+      if (!isUsableChatModelName(m.name)) continue;
       const slug = m.name.split(':')[0].replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+      const mention = `@${slug}`;
+      if (seenLocalMentions.has(mention)) continue;
+      seenLocalMentions.add(mention);
       localPriorityList.push({
         id: `ollama:${m.name}`,
         provider: 'ollama',
         model: m.name,
         label: `Local Ollama · ${m.name}`,
-        mention: `@${slug}`,
+        mention,
         ready: true,
-        note: `Priority Local GPU · Shared with Teammates (${ollamaBase})`,
+        note: `Auto-detected Ollama · Shared with Teammates (${ollamaBase})`,
+      });
+    }
+  }
+
+  // Also surface usable on-disk GGUF / Ollama models detected anywhere on the user's PC (auto-launched on demand!)
+  const extraDirs = cfg.localModelsDir ? [cfg.localModelsDir] : [];
+  const onDiskModels = discoverAllSystemLocalModels(extraDirs, forceRefresh);
+  const localBase8080 = (cfg.localAiUrl || 'http://127.0.0.1:8080/v1').replace(/\/$/, '');
+  const port8080Live = localOpenAiResults.some((r) => r.base === localBase8080 && r.res?.data?.length);
+  for (const dm of onDiskModels.slice(0, 6)) {
+    if (!dm.usable) continue;
+    if (dm.runtime === 'ollama') {
+      const slug = dm.name.split(':')[0].replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase();
+      const mention = `@${slug}`;
+      if (seenLocalMentions.has(mention)) continue;
+      seenLocalMentions.add(mention);
+      localPriorityList.push({
+        id: `ollama:${dm.name}`,
+        provider: 'ollama',
+        model: dm.name,
+        label: `Local Ollama · ${dm.name}`,
+        mention,
+        ready: true,
+        note: `Auto-detected Ollama model (${dm.sizeLabel || 'on disk'}) — auto-starts Ollama on demand`,
+      });
+    } else if (dm.runtime === 'gguf' && !port8080Live) {
+      const slug = dm.name.replace(/[^a-zA-Z0-9_-]/g, '-').toLowerCase().slice(0, 28);
+      const mention = !seenLocalMentions.has('@local-coder') ? '@local-coder' : `@${slug}`;
+      if (seenLocalMentions.has(mention)) continue;
+      seenLocalMentions.add(mention);
+      localPriorityList.push({
+        id: `local-openai:${localBase8080}|${dm.path}`,
+        provider: 'local-openai',
+        model: `${localBase8080}|${dm.path}`,
+        label: `Local GPU · ${dm.name}`,
+        mention,
+        ready: true,
+        note: `Auto-detected ${dm.source} GGUF (${dm.sizeLabel}) — auto-launches llama-server on first use`,
       });
     }
   }
@@ -1467,11 +1540,18 @@ export async function runRoomAi(params: {
   }
 
   if (model.provider === 'ollama') {
+    const ollamaUrl = cfg.ollamaUrl || 'http://127.0.0.1:11434';
+    const probe = await fetchJsonWithTimeout(`${ollamaUrl.replace(/\/$/, '')}/api/tags`, 400);
+    if (!probe) {
+      onStatus('thinking', `Starting local Ollama for ${model.model}...`);
+      await ensureLocalAiServerRunning(`${ollamaUrl.replace(/\/$/, '')}/v1`);
+    }
+    const localHistory = history.length > 12 ? history.slice(-12) : history;
     return runOllamaLoop({
-      baseUrl: cfg.ollamaUrl || 'http://127.0.0.1:11434',
+      baseUrl: ollamaUrl,
       modelId: model.model,
       systemPrompt,
-      history,
+      history: localHistory,
       hasFolder,
       invokeTool,
       thoughts,
@@ -1484,10 +1564,27 @@ export async function runRoomAi(params: {
   if (model.provider === 'local-openai') {
     const [baseUrl, actualModel] = model.model.split('|');
     const localHistory = history.length > 12 ? history.slice(-12) : history;
+    let resolvedModelId = actualModel;
+    if (actualModel && actualModel.toLowerCase().endsWith('.gguf') && fs.existsSync(actualModel)) {
+      onStatus('thinking', `Auto-launching local model ${path.basename(actualModel)}...`);
+      const boot = await ensureLocalAiServerRunning(
+        baseUrl,
+        actualModel,
+        cfg.localModelsDir ? [cfg.localModelsDir] : [],
+      );
+      if (!boot.ok) {
+        throw new Error(boot.detail);
+      }
+      resolvedModelId =
+        path
+          .basename(actualModel, '.gguf')
+          .replace(/[^a-zA-Z0-9._-]/g, '-')
+          .slice(0, 48) || 'local-coder';
+    }
     return runOpenAiCompatLoop({
       baseUrl,
       apiKey: secrets.customOpenAiKey || '',
-      modelId: actualModel,
+      modelId: resolvedModelId,
       systemPrompt,
       history: localHistory,
       hasFolder,

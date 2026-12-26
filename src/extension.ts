@@ -122,6 +122,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       ollamaUrl: cfg.get<string>('ollamaUrl', 'http://127.0.0.1:11434'),
       lmStudioUrl: cfg.get<string>('lmStudioUrl', 'http://127.0.0.1:1234/v1'),
       localAiUrl: cfg.get<string>('localAiUrl', 'http://127.0.0.1:8080/v1'),
+      localModelsDir: cfg.get<string>('localModelsDir', ''),
       customOpenAiUrl: cfg.get<string>('customOpenAiUrl', ''),
       customOpenAiModel: cfg.get<string>('customOpenAiModel', ''),
       googleCloudProject: cfg.get<string>('googleCloudProject', ''),
@@ -212,16 +213,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     running: false,
     url: readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1',
     binaryPath: '',
+    ollamaInstalled: false,
     modelPath: '',
     modelName: '',
     parallelSlots: 4,
+    detectedModels: [],
   };
   const refreshLocalAiBackground = async (autoStart = false) => {
-    const url = readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1';
+    const aiCfg = readAiConfig();
+    const url = aiCfg.localAiUrl || 'http://127.0.0.1:8080/v1';
+    const extraDirs = aiCfg.localModelsDir ? [aiCfg.localModelsDir] : [];
     if (autoStart) {
-      await ensureLocalAiServerRunning(url).catch(() => {});
+      await ensureLocalAiServerRunning(url, undefined, extraDirs).catch(() => {});
     }
-    cachedLocalAiStatus = await getLocalAiRuntimeStatus(url);
+    cachedLocalAiStatus = await getLocalAiRuntimeStatus(url, extraDirs);
     // Auto-attach Host's live Local GPU Coding AI as #general base model for any existing hosted room without one!
     if (cachedLocalAiStatus.running) {
       const hostLocals = await hub.getHostSharedLocalModels().catch(() => []);
@@ -1648,8 +1653,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             message: `Bound ${path.basename(chosen[0].fsPath)} live (zero VS Code reload, nobody disconnected!).`,
           });
         } else if (msg.type === 'startLocalAi') {
-          surface.webview.postMessage({ type: 'toast', message: 'Starting Local GPU Coding AI (RTX 4070)...' });
-          const res = await ensureLocalAiServerRunning(readAiConfig().localAiUrl || 'http://127.0.0.1:8080/v1');
+          const aiCfg = readAiConfig();
+          const extraDirs = aiCfg.localModelsDir ? [aiCfg.localModelsDir] : [];
+          surface.webview.postMessage({ type: 'toast', message: 'Scanning & starting local AI runtime...' });
+          const res = await ensureLocalAiServerRunning(
+            aiCfg.localAiUrl || 'http://127.0.0.1:8080/v1',
+            typeof msg.modelPath === 'string' && msg.modelPath ? msg.modelPath : undefined,
+            extraDirs,
+          );
+          clearModelDiscoveryCache();
           await refreshLocalAiBackground(false);
           surface.webview.postMessage({ type: 'toast', message: res.detail });
           await broadcastAllSurfaces(true);

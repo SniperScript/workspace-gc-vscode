@@ -2,7 +2,7 @@
   "name": "workspace-gc",
   "displayName": "Workspace — Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — shared Local GPU AI, live file explorer, offline auto push/pull sync, concurrent multi-user rooms, WhatsApp admin, polls & Antigravity quota.",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -316,6 +316,11 @@
           "type": "string",
           "default": "",
           "description": "Optional permanent HTTPS URL (e.g. Cloudflare Named Tunnel, Tailscale Funnel, or static domain) so teammates never disconnect or need a new invite link."
+        },
+        "workspaceGc.localModelsDir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional extra folder to scan for local .gguf AI models (in addition to auto-scanning LM Studio, HuggingFace, GPT4All, Jan, Ollama, ~/models & ~/Downloads)."
         }
       }
     }
@@ -324,7 +329,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.7.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.8.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

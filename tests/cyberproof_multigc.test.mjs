@@ -2626,3 +2626,44 @@ test('17. v0.9.7: Impactful Icon, Go Live HTTP/2 Auto-Reconnect, Local AI #gener
   assert.ok(tunnelSrc.includes('scheduleAutoReconnect'));
   assert.ok(tunnelSrc.includes('consecutiveHealthFails >= 3'));
 });
+
+test('18. v0.9.8: Universal System Local AI Auto-Detection (GGUF Magic Check, Unusable Filtering & UI)', () => {
+  const { discoverLocalGgufModels, isUsableChatModelName } = require('../out/localAiRuntime.js');
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+
+  const tmpModels = mkTempDir('v98-models');
+  try {
+    // 1. Create a real-header coder GGUF, a real-header generic chat GGUF, an unusable mmproj, an embedding GGUF, and a corrupt/fake GGUF
+    fs.writeFileSync(path.join(tmpModels, 'qwen2.5-coder-7b-Q4_K_M.gguf'), Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(64)]));
+    fs.writeFileSync(path.join(tmpModels, 'llama-3.1-8b-instruct-Q5_K_M.gguf'), Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(64)]));
+    fs.writeFileSync(path.join(tmpModels, 'mmproj-model-f16.gguf'), Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(64)]));
+    fs.writeFileSync(path.join(tmpModels, 'nomic-embed-text-v1.5.gguf'), Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(64)]));
+    fs.writeFileSync(path.join(tmpModels, 'corrupt-fake.gguf'), Buffer.from('NOT_A_GGUF_FILE_0000000000'));
+
+    const detected = discoverLocalGgufModels({
+      extraDirs: [tmpModels],
+      onlyExtraDirs: true,
+      minBytes: 16,
+      hasRuntime: true,
+    });
+
+    assert.equal(detected.length, 2, 'Only valid non-adapter chat/coding GGUFs should be detected');
+    assert.equal(detected[0].name, 'qwen2.5-coder-7b-Q4_K_M', 'Coding specialist model must rank #1');
+    assert.equal(detected[0].quantization, 'Q4_K_M');
+    assert.equal(detected[0].usable, true);
+    assert.equal(detected[1].name, 'llama-3.1-8b-instruct-Q5_K_M');
+
+    assert.equal(isUsableChatModelName('bge-large-en-v1.5'), false);
+    assert.equal(isUsableChatModelName('whisper-large-v3'), false);
+    assert.equal(isUsableChatModelName('deepseek-coder-v2:16b'), true);
+
+    // 2. Webview AI drawer includes Auto-Detected Local Models UI & Load trigger
+    const html = buildChatWebviewHtml();
+    assert.ok(html.includes('Auto-Detected Local Models on This PC'));
+    assert.ok(html.includes('data-load-gguf'));
+    const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
+  } finally {
+    fs.rmSync(tmpModels, { recursive: true, force: true });
+  }
+});
