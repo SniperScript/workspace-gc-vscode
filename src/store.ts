@@ -18,6 +18,7 @@ import type {
   RoomChannel,
   RoomChannelMemory,
   RoomSummary,
+  RoomTask,
   ScheduledPrompt,
   TokenUsageRecord,
   TokenUsageSummary,
@@ -81,6 +82,7 @@ interface PersistedState {
   artifacts: Record<string, RoomArtifact[]>;
   nameRequests: Record<string, NameChangeRequest[]>;
   schedules: Record<string, ScheduledPrompt[]>;
+  tasks: Record<string, RoomTask[]>;
   channelMemories: Record<string, RoomChannelMemory>;
   tokenUsage: TokenUsageRecord[];
 }
@@ -121,6 +123,7 @@ export class WorkspaceGcStore {
       artifacts: {},
       nameRequests: {},
       schedules: {},
+      tasks: {},
       channelMemories: {},
       tokenUsage: [],
     };
@@ -171,6 +174,7 @@ export class WorkspaceGcStore {
       artifacts: (parsed.artifacts as Record<string, RoomArtifact[]>) || {},
       nameRequests: (parsed.nameRequests as Record<string, NameChangeRequest[]>) || {},
       schedules: (parsed.schedules as Record<string, ScheduledPrompt[]>) || {},
+      tasks: (parsed.tasks as Record<string, RoomTask[]>) || {},
       channelMemories: (parsed.channelMemories as Record<string, RoomChannelMemory>) || {},
       tokenUsage: Array.isArray(parsed.tokenUsage) ? (parsed.tokenUsage as TokenUsageRecord[]) : [],
     };
@@ -476,6 +480,7 @@ export class WorkspaceGcStore {
     this.data.artifacts[id] = [];
     this.data.nameRequests[id] = [];
     this.data.schedules[id] = [];
+    this.data.tasks[id] = [];
     this.save();
     return room;
   }
@@ -496,6 +501,7 @@ export class WorkspaceGcStore {
     delete this.data.artifacts[roomId];
     delete this.data.nameRequests[roomId];
     delete this.data.schedules[roomId];
+    delete this.data.tasks[roomId];
     for (const key of Object.keys(this.data.channelMemories)) {
       if (key.startsWith(`${roomId}:`) || key.startsWith(`local:${roomId}:`)) {
         delete this.data.channelMemories[key];
@@ -690,6 +696,69 @@ export class WorkspaceGcStore {
 
   listSchedules(roomId: string): ScheduledPrompt[] {
     return this.data.schedules[roomId] || [];
+  }
+
+  // --- Shared Mission / Task Board ---
+
+  listTasks(roomId: string): RoomTask[] {
+    return (this.data.tasks[roomId] || []).map((t) => ({ ...t }));
+  }
+
+  createTask(
+    roomId: string,
+    input: { title: string; assignee?: string; createdByUserId: string; createdByName: string },
+  ): RoomTask {
+    const cleanTitle = String(input.title || '').trim().slice(0, 180);
+    if (!cleanTitle) throw new Error('Task title is required.');
+    const list = this.data.tasks[roomId] || [];
+    const now = new Date().toISOString();
+    const task: RoomTask = {
+      id: makeId('task'),
+      roomId,
+      title: cleanTitle,
+      status: 'todo',
+      assignee: String(input.assignee || '').trim().slice(0, 50) || undefined,
+      createdByUserId: input.createdByUserId,
+      createdByName: input.createdByName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    list.unshift(task);
+    this.data.tasks[roomId] = list.slice(0, 80);
+    this.save();
+    return { ...task };
+  }
+
+  updateTask(
+    roomId: string,
+    taskId: string,
+    patch: { status?: RoomTask['status']; title?: string; assignee?: string },
+  ): RoomTask | null {
+    const list = this.data.tasks[roomId] || [];
+    const target = list.find((t) => t.id === taskId);
+    if (!target) return null;
+    if (patch.status === 'todo' || patch.status === 'doing' || patch.status === 'done') {
+      target.status = patch.status;
+    }
+    if (typeof patch.title === 'string' && patch.title.trim()) {
+      target.title = patch.title.trim().slice(0, 180);
+    }
+    if (patch.assignee !== undefined) {
+      target.assignee = String(patch.assignee || '').trim().slice(0, 50) || undefined;
+    }
+    target.updatedAt = new Date().toISOString();
+    this.save();
+    return { ...target };
+  }
+
+  deleteTask(roomId: string, taskId: string): boolean {
+    const list = this.data.tasks[roomId] || [];
+    const idx = list.findIndex((t) => t.id === taskId);
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    this.data.tasks[roomId] = list;
+    this.save();
+    return true;
   }
 
   createSchedule(
@@ -1030,6 +1099,7 @@ export class WorkspaceGcStore {
       senderId: string | null;
       senderName: string;
       modelId?: string | null;
+      delegatedByModel?: string | null;
       billedToUserId?: string | null;
       billedToUserName?: string | null;
       tokenUsage?: ChatMessage['tokenUsage'];
@@ -1048,6 +1118,7 @@ export class WorkspaceGcStore {
       senderId: input.senderId,
       senderName: input.senderName,
       modelId: input.modelId || null,
+      delegatedByModel: input.delegatedByModel || null,
       billedToUserId: input.billedToUserId || null,
       billedToUserName: input.billedToUserName || null,
       tokenUsage: input.tokenUsage || null,
@@ -1135,6 +1206,7 @@ export class WorkspaceGcStore {
       senderId: string | null;
       senderName: string;
       modelId?: string | null;
+      delegatedByModel?: string | null;
       billedToUserId?: string | null;
       billedToUserName?: string | null;
       tokenUsage?: ChatMessage['tokenUsage'];
@@ -1156,6 +1228,7 @@ export class WorkspaceGcStore {
       senderId: input.senderId,
       senderName: input.senderName,
       modelId: input.modelId || null,
+      delegatedByModel: input.delegatedByModel || null,
       billedToUserId: input.billedToUserId || null,
       billedToUserName: input.billedToUserName || null,
       tokenUsage: input.tokenUsage || null,

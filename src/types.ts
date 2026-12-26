@@ -185,6 +185,26 @@ export interface ToolEventRecord {
   targetName?: string;
 }
 
+export interface PeerActivity {
+  userId: string;
+  userName: string;
+  filePath: string;
+  line: number;
+  updatedAt: string;
+}
+
+export interface RoomTask {
+  id: string;
+  roomId: string;
+  title: string;
+  status: 'todo' | 'doing' | 'done';
+  assignee?: string;
+  createdByUserId: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ChatMessage {
   id: string;
   roomId: string;
@@ -194,6 +214,7 @@ export interface ChatMessage {
   senderId: string | null;
   senderName: string;
   modelId?: string | null;
+  delegatedByModel?: string | null;
   billedToUserId?: string | null;
   billedToUserName?: string | null;
   tokenUsage?: {
@@ -316,6 +337,7 @@ export interface RoomSummary {
   filesRevision: number;
   sharedLocalModels?: AiModelDescriptor[];
   peerShares?: PeerSharedFolderInfo[];
+  peerActivities?: PeerActivity[];
   notes: string;
   messageCount: number;
   lastMessagePreview: string;
@@ -331,6 +353,7 @@ export interface RoomBundle {
   artifacts: RoomArtifact[];
   nameRequests: NameChangeRequest[];
   schedules: ScheduledPrompt[];
+  tasks?: RoomTask[];
   status: RoomStatus;
 }
 

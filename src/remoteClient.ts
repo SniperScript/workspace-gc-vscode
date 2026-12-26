@@ -6,12 +6,14 @@ import type {
   ChatMessage,
   JoinedRemoteRoomRecord,
   NameChangeRequest,
+  PeerActivity,
   ProjectSyncManifest,
   RoomApproval,
   RoomArtifact,
   RoomBundle,
   RoomStatus,
   RoomSummary,
+  RoomTask,
   ScheduledPrompt,
   SyncFilePayload,
   UserIdentity,
@@ -21,7 +23,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.9.8',
+    'User-Agent': 'workspace-gc-vscode/0.9.9',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -651,6 +653,57 @@ export class RemoteRoomClient extends EventEmitter {
     }
   }
 
+  sendActivity(filePath: string, line: number): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'activity', filePath, line }));
+    }
+  }
+
+  async createTask(title: string, assignee?: string): Promise<RoomTask> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/tasks`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ title, assignee }),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Create task failed (${resp.status})`);
+    }
+    const data = (await resp.json()) as { task: RoomTask };
+    return data.task;
+  }
+
+  async updateTask(
+    taskId: string,
+    patch: { status?: RoomTask['status']; title?: string; assignee?: string },
+  ): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/tasks/${encodeURIComponent(taskId)}`,
+      {
+        method: 'PATCH',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(patch),
+      },
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Update task failed (${resp.status})`);
+    }
+  }
+
+  async deleteTask(taskId: string): Promise<void> {
+    const base = this.record.hostUrl.replace(/\/+$/, '');
+    await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+    );
+  }
+
   async createPoll(channelId: string, question: string, options: string[], allowMultiple: boolean): Promise<ChatMessage> {
     const base = this.record.hostUrl.replace(/\/+$/, '');
     const resp = await fetchWithTunnelRetry(
@@ -1111,7 +1164,7 @@ export class RemoteRoomClient extends EventEmitter {
       headers: {
         Authorization: `Bearer ${this.record.memberToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.9.8',
+        'User-Agent': 'workspace-gc-vscode/0.9.9',
       },
     });
     this.ws = ws;
@@ -1161,6 +1214,12 @@ export class RemoteRoomClient extends EventEmitter {
           if (this.cachedBundle) {
             this.cachedBundle.room.hostUrl = this.record.hostUrl;
           }
+        } else if (ev.type === 'activity' && this.cachedBundle) {
+          this.cachedBundle.room.peerActivities = Array.isArray(ev.activities)
+            ? (ev.activities as PeerActivity[])
+            : [];
+        } else if (ev.type === 'tasks_updated' && this.cachedBundle) {
+          this.cachedBundle.tasks = Array.isArray(ev.tasks) ? (ev.tasks as RoomTask[]) : [];
         } else if (ev.type === 'presence' && this.cachedBundle) {
           this.cachedBundle.room.onlineUserIds = ev.onlineUserIds || [];
         } else if (ev.type === 'status' && this.cachedBundle) {

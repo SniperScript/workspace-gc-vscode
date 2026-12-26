@@ -1504,11 +1504,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     broadcastAllSurfaces(false).catch(() => {});
   });
 
+  let lastRadarSentAt = 0;
+  let lastRadarSig = '';
+  const emitLiveCodingRadar = (ed: vscode.TextEditor | undefined) => {
+    if (!ed || ed.document.uri.scheme !== 'file' || !activeRoomKey) return;
+    const roomFolder = getLocalFolderForRoom(activeRoomKey) || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+    if (!roomFolder) return;
+    const fsPath = ed.document.uri.fsPath;
+    const rel = path.relative(roomFolder, fsPath).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+    const line = (ed.selection?.active?.line ?? 0) + 1;
+    const sig = `${activeRoomKey}|${rel}|${line}`;
+    const now = Date.now();
+    if (sig === lastRadarSig && now - lastRadarSentAt < 15_000) return;
+    if (now - lastRadarSentAt < 2500 && sig.startsWith(`${activeRoomKey}|${rel}|`)) return;
+    lastRadarSentAt = now;
+    lastRadarSig = sig;
+    federation.sendActivity(activeRoomKey, rel, line);
+  };
+
   context.subscriptions.push(
     vscode.window.onDidChangeActiveColorTheme(() => broadcastTheme()),
     vscode.window.onDidChangeActiveTextEditor((ed) => {
       if (ed && ed.document.uri.scheme === 'file') {
         lastActiveTextEditor = ed;
+        emitLiveCodingRadar(ed);
+      }
+    }),
+    vscode.window.onDidChangeTextEditorSelection((e) => {
+      if (e.textEditor && e.textEditor.document.uri.scheme === 'file') {
+        lastActiveTextEditor = e.textEditor;
+        emitLiveCodingRadar(e.textEditor);
       }
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
@@ -2151,21 +2177,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             await broadcastAllSurfaces(false);
             runLocalUserAi(roomKey, 'solo', String(msg.content || ''), surface, undefined, preferredModelId).catch(() => {});
           } else {
-            // Auto-attach any ready model the host picked from the dropdown (or @mentioned directly) so @helium/@neon-xhigh/@claude-opus always responds immediately!
+            // Fast-path send: skip slow model discovery for plain human messages or already-attached models!
             if (roomKey.startsWith('local:')) {
               const localRoomId = roomKey.slice('local:'.length);
               const hostedRoom = store.getHostedRoom(localRoomId);
-              if (hostedRoom) {
-                const secrets = await readSecrets();
-                const allModels = await discoverModels(secrets, readAiConfig(), vsCodeLmBridge);
-                const readyAll = allModels.filter((m) => m.ready);
-                const textStr = String(msg.content || '');
-                const matchedModel =
-                  (preferredModelId ? readyAll.find((m) => m.id === preferredModelId) : undefined) ||
-                  matchMentionedLocalModel(readyAll, textStr) ||
-                  undefined;
-                if (matchedModel && !hostedRoom.aiModels.some((m) => m.id === matchedModel.id)) {
-                  store.addAiModelToRoom(localRoomId, matchedModel);
+              const textStr = String(msg.content || '');
+              const hasMention = /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(textStr);
+              if (hostedRoom && (preferredModelId || hasMention)) {
+                const alreadyAttached =
+                  (preferredModelId ? hostedRoom.aiModels.some((m) => m.id === preferredModelId) : false) ||
+                  (!preferredModelId && Boolean(matchMentionedLocalModel(hostedRoom.aiModels, textStr)));
+                if (!alreadyAttached) {
+                  const secrets = await readSecrets();
+                  const allModels = await discoverModels(secrets, readAiConfig(), vsCodeLmBridge);
+                  const readyAll = allModels.filter((m) => m.ready);
+                  const matchedModel =
+                    (preferredModelId ? readyAll.find((m) => m.id === preferredModelId) : undefined) ||
+                    matchMentionedLocalModel(readyAll, textStr) ||
+                    undefined;
+                  if (matchedModel && !hostedRoom.aiModels.some((m) => m.id === matchedModel.id)) {
+                    store.addAiModelToRoom(localRoomId, matchedModel);
+                  }
                 }
               }
             }
@@ -2556,6 +2588,62 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           }
         } else if (msg.type === 'checkForUpdates') {
           await runUpdateCheck(true);
+        } else if (msg.type === 'jumpToPeerActivity' && roomKey) {
+          const relPath = String(msg.filePath || '').trim().replace(/^\/+/, '');
+          const targetLine = Math.max(1, Number(msg.line || 1));
+          const folder = getLocalFolderForRoom(roomKey) || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          if (!folder || !relPath) {
+            surface.webview.postMessage({ type: 'toast', message: 'Sync or bind the project folder first to jump to teammate files.' });
+            return;
+          }
+          const abs = path.resolve(folder, relPath);
+          if (!abs.startsWith(path.resolve(folder))) {
+            surface.webview.postMessage({ type: 'toast', message: 'Blocked path outside project folder.' });
+            return;
+          }
+          if (!fs.existsSync(abs)) {
+            surface.webview.postMessage({ type: 'toast', message: `${relPath} is not synced locally yet — click Pull in Files.` });
+            return;
+          }
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(abs));
+          const editor = await vscode.window.showTextDocument(doc, { preview: false });
+          const pos = new vscode.Position(Math.min(Math.max(0, targetLine - 1), Math.max(0, doc.lineCount - 1)), 0);
+          editor.selection = new vscode.Selection(pos, pos);
+          editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+        } else if (msg.type === 'createTask' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          await federation.createTask(roomKey, String(msg.title || ''), String(msg.assignee || ''), chId);
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'updateTask' && roomKey) {
+          await federation.updateTask(roomKey, String(msg.taskId || ''), {
+            ...(msg.status ? { status: msg.status } : {}),
+            ...(typeof msg.title === 'string' ? { title: msg.title } : {}),
+            ...(typeof msg.assignee === 'string' ? { assignee: msg.assignee } : {}),
+          });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'deleteTask' && roomKey) {
+          await federation.deleteTask(roomKey, String(msg.taskId || ''));
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'runTaskWithAi' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          const taskId = String(msg.taskId || '');
+          const title = String(msg.title || '').trim();
+          const assignee = String(msg.assignee || '').trim();
+          if (taskId) {
+            await federation.updateTask(roomKey, taskId, { status: 'doing' }).catch(() => {});
+          }
+          const bundle = await federation.getRoomBundle(roomKey);
+          const aiModels = bundle?.room?.aiModels || [];
+          const hasExplicitAi = assignee.startsWith('@') && aiModels.some((m) => m.mention.toLowerCase() === assignee.toLowerCase());
+          const fallbackMention =
+            aiModels.find((m) => m.id === bundle?.room?.baseModelId)?.mention ||
+            aiModels.find((m) => m.provider === 'local-openai')?.mention ||
+            aiModels[0]?.mention ||
+            '@local-coder';
+          const mention = hasExplicitAi ? assignee : fallbackMention;
+          const promptText = `${mention} Complete this team mission board task in the project: ${title}`;
+          await federation.sendMessage(roomKey, promptText, null, chId, []);
+          await broadcastAllSurfaces(false);
         } else if (msg.type === 'handoffToAntigravity') {
           await vscode.env.clipboard.writeText(String(msg.text || ''));
           try {

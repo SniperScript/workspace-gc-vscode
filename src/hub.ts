@@ -35,6 +35,7 @@ import type {
   ChatMessage,
   ChatPoll,
   NameChangeRequest,
+  PeerActivity,
   PeerSharedFolderInfo,
   ProjectSyncManifest,
   ProviderSecrets,
@@ -42,6 +43,7 @@ import type {
   RoomBundle,
   RoomStatus,
   RoomSummary,
+  RoomTask,
   ScheduledPrompt,
   SyncFilePayload,
   TunnelProviderName,
@@ -171,6 +173,8 @@ export class CyberproofHostHub extends EventEmitter {
   >();
   /** Online peer-shared PC folders: roomId -> userId -> { folderName, writable } */
   private readonly peerShares = new Map<string, Map<string, { folderName: string; writable: boolean }>>();
+  /** Live coding radar: roomId -> userId -> PeerActivity (current file & line) */
+  private readonly peerActivities = new Map<string, Map<string, PeerActivity>>();
   /** In-flight bidirectional WebSocket RPC requests for peer directory read/write */
   private readonly pendingPeerFs = new Map<
     string,
@@ -488,6 +492,15 @@ export class CyberproofHostHub extends EventEmitter {
                     if (msg.ok) waiter.resolve(msg.data);
                     else waiter.reject(new Error(String(msg.error || 'Peer file operation failed.')));
                   }
+                } else if (msg.type === 'activity') {
+                  const user = this.opts.store.getUser(claims.userId);
+                  this.setPeerActivity(
+                    claims.roomId,
+                    claims.userId,
+                    user?.name || 'Teammate',
+                    typeof msg.filePath === 'string' ? msg.filePath : '',
+                    typeof msg.line === 'number' ? msg.line : 1,
+                  );
                 } else if (msg.type === 'ping') {
                   ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
                 }
@@ -505,6 +518,13 @@ export class CyberproofHostHub extends EventEmitter {
                 const map = this.peerShares.get(claims.roomId);
                 if (map && map.delete(claims.userId)) {
                   this.broadcastScopedRoomSummaries(claims.roomId);
+                }
+                if (this.peerActivities.get(claims.roomId)?.delete(claims.userId)) {
+                  this.broadcastToRoom(claims.roomId, {
+                    type: 'activity',
+                    roomId: claims.roomId,
+                    activities: this.getRoomPeerActivities(claims.roomId),
+                  });
                 }
               }
               this.broadcastToRoom(claims.roomId, {
@@ -675,8 +695,83 @@ export class CyberproofHostHub extends EventEmitter {
     );
     if (summary) {
       summary.peerShares = this.getRoomPeerShares(roomId);
+      summary.peerActivities = this.getRoomPeerActivities(roomId);
     }
     return summary;
+  }
+
+  getRoomPeerActivities(roomId: string): PeerActivity[] {
+    const map = this.peerActivities.get(roomId);
+    if (!map) return [];
+    const cutoff = Date.now() - 120_000;
+    const out: PeerActivity[] = [];
+    for (const [uid, act] of map.entries()) {
+      if (Date.parse(act.updatedAt) < cutoff) {
+        map.delete(uid);
+        continue;
+      }
+      out.push({ ...act });
+    }
+    return out;
+  }
+
+  setPeerActivity(roomId: string, userId: string, userName: string, filePath: string, line: number): void {
+    let map = this.peerActivities.get(roomId);
+    if (!map) {
+      map = new Map();
+      this.peerActivities.set(roomId, map);
+    }
+    const cleanFile = String(filePath || '').trim().slice(0, 180);
+    if (!cleanFile) {
+      map.delete(userId);
+    } else {
+      map.set(userId, {
+        userId,
+        userName,
+        filePath: cleanFile,
+        line: Math.max(1, Math.floor(line || 1)),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    const activities = this.getRoomPeerActivities(roomId);
+    this.broadcastToRoom(roomId, { type: 'activity', roomId, activities });
+    this.emit('room_event', roomId, { type: 'activity', activities });
+  }
+
+  createTaskAsUser(roomId: string, userId: string, title: string, assignee?: string): RoomTask {
+    const u = this.opts.store.getUser(userId);
+    const task = this.opts.store.createTask(roomId, {
+      title,
+      assignee,
+      createdByUserId: userId,
+      createdByName: u?.name || 'Member',
+    });
+    const tasks = this.opts.store.listTasks(roomId);
+    this.broadcastToRoom(roomId, { type: 'tasks_updated', roomId, tasks });
+    this.emit('room_event', roomId, { type: 'tasks_updated', tasks });
+    return task;
+  }
+
+  updateTaskAsUser(
+    roomId: string,
+    taskId: string,
+    patch: { status?: RoomTask['status']; title?: string; assignee?: string },
+  ): RoomTask | null {
+    const updated = this.opts.store.updateTask(roomId, taskId, patch);
+    if (!updated) return null;
+    const tasks = this.opts.store.listTasks(roomId);
+    this.broadcastToRoom(roomId, { type: 'tasks_updated', roomId, tasks });
+    this.emit('room_event', roomId, { type: 'tasks_updated', tasks });
+    return updated;
+  }
+
+  deleteTaskAsUser(roomId: string, taskId: string): boolean {
+    const ok = this.opts.store.deleteTask(roomId, taskId);
+    if (!ok) return false;
+    const tasks = this.opts.store.listTasks(roomId);
+    this.broadcastToRoom(roomId, { type: 'tasks_updated', roomId, tasks });
+    this.emit('room_event', roomId, { type: 'tasks_updated', tasks });
+    return true;
   }
 
   notifyRoomSummaryUpdated(roomId: string): void {
@@ -703,6 +798,7 @@ export class CyberproofHostHub extends EventEmitter {
       schedules: this.opts.store
         .listSchedules(roomId)
         .filter((s) => visibleChIds.has(s.channelId || 'general')),
+      tasks: this.opts.store.listTasks(roomId),
       status: this.roomStatuses.get(roomId) || { state: 'idle', detail: '' },
     };
   }
@@ -1355,54 +1451,60 @@ export class CyberproofHostHub extends EventEmitter {
 
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
 
-    let matchedAi = this.matchMentionedModel(room.aiModels, cleanText);
-    if (!matchedAi && preferredModelId) {
-      matchedAi = room.aiModels.find((m) => m.id === preferredModelId) || null;
-      if (!matchedAi) {
+    // Support 1-to-many concurrent human mentions (e.g. "@neon @local-coder compare approaches")!
+    let matchedModels = this.matchAllMentionedModels(room.aiModels, cleanText);
+    if (matchedModels.length === 0 && preferredModelId) {
+      let pref = room.aiModels.find((m) => m.id === preferredModelId) || null;
+      if (!pref) {
         const hostLocals = await this.getHostSharedLocalModels().catch(() => []);
         const localPick = hostLocals.find((m) => m.id === preferredModelId) || null;
         if (localPick) {
-          matchedAi = localPick;
+          pref = localPick;
           this.opts.store.addAiModelToRoom(roomId, localPick);
         }
       }
+      if (pref) matchedModels = [pref];
     }
     const wantsBaseAiAlias = /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local-coder|local|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(cleanText);
     const wantsBaseAutoReply =
-      !matchedAi &&
+      matchedModels.length === 0 &&
       channelId === 'general' &&
       Boolean(room.baseModelAutoReply) &&
       !/(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@[a-zA-Z0-9._-]+(?![a-z0-9_.-]*\.[a-z]{2,})/.test(cleanText);
 
     // Match room's Base Model (`#general` base model or `@ai` / `@local-coder` alias)
-    if (!matchedAi && (wantsBaseAiAlias || wantsBaseAutoReply)) {
+    if (matchedModels.length === 0 && (wantsBaseAiAlias || wantsBaseAutoReply)) {
+      let baseAi: AiModelDescriptor | null = null;
       if (room.baseModelId) {
-        matchedAi = room.aiModels.find((m) => m.id === room.baseModelId) || null;
+        baseAi = room.aiModels.find((m) => m.id === room.baseModelId) || null;
       }
-      if (!matchedAi) {
+      if (!baseAi) {
         const hostLocals = await this.getHostSharedLocalModels().catch(() => []);
         if (hostLocals.length > 0) {
-          matchedAi = hostLocals[0];
-          this.opts.store.addAiModelToRoom(roomId, matchedAi);
+          baseAi = hostLocals[0];
+          this.opts.store.addAiModelToRoom(roomId, baseAi);
           if (!room.baseModelId) {
-            this.opts.store.updateHostedRoom(roomId, { baseModelId: matchedAi.id });
+            this.opts.store.updateHostedRoom(roomId, { baseModelId: baseAi.id });
           }
           const summary = this.getHostedRoomSummary(roomId);
           if (summary) this.broadcastToRoom(roomId, { type: 'room_updated', room: summary });
         }
       }
+      if (baseAi) matchedModels = [baseAi];
     }
     // Per-user billing & shared Host Local AI:
-    // - Host's own messages can invoke any Host-configured AI model.
-    // - Remote teammates' messages invoke Host's shared zero-cost Local GPU models (`ollama`/`local-openai`)
-    //   concurrently on Host's GPU; cloud/paid models run on the teammate's OWN VS Code using THEIR own account!
+    // - Host's own messages can invoke any Host-configured AI model(s) concurrently.
+    // - Remote teammates' messages invoke Host's shared zero-cost Local GPU models concurrently.
     const isHostSender = verifiedUserId === room.hostUserId;
-    const isSharedLocalGpu =
-      matchedAi && (matchedAi.provider === 'ollama' || matchedAi.provider === 'local-openai');
-    if (matchedAi && (isHostSender || isSharedLocalGpu)) {
-      this.enqueueRoomAi(roomId, matchedAi, verifiedUserId, senderName, false, channelId, msg.id);
+    let triggeredCount = 0;
+    for (const mAi of matchedModels.slice(0, 4)) {
+      const isSharedLocalGpu = mAi.provider === 'ollama' || mAi.provider === 'local-openai';
+      if (isHostSender || isSharedLocalGpu) {
+        this.enqueueRoomAi(roomId, mAi, verifiedUserId, senderName, false, channelId, msg.id, 0);
+        triggeredCount += 1;
+      }
     }
-    return { message: msg, aiTriggered: Boolean(matchedAi && (isHostSender || isSharedLocalGpu)) };
+    return { message: msg, aiTriggered: triggeredCount > 0 };
   }
 
   toggleReactionAsUser(roomId: string, verifiedUserId: string, messageId: string, emoji: string) {
@@ -1549,22 +1651,45 @@ export class CyberproofHostHub extends EventEmitter {
     return { stoppedStreams, cancelledApprovals };
   }
 
-  private matchMentionedModel(models: AiModelDescriptor[], text: string): AiModelDescriptor | null {
-    if (!models.length) return null;
+  /**
+   * Matches ALL distinct AI models @mentioned in text (longest mention first, deduplicated).
+   * Used for both human 1-to-many requests and single-hop model-to-model delegation!
+   */
+  public matchAllMentionedModels(
+    models: AiModelDescriptor[],
+    text: string,
+    excludeModelId?: string,
+  ): AiModelDescriptor[] {
+    if (!models.length || !text) return [];
     const lower = text.toLowerCase();
     const sorted = [...models].sort((a, b) => b.mention.length - a.mention.length);
     const makeMentionRe = (escaped: string) =>
       new RegExp(`(?:^|[\\s.,;:!?()\\[\\]{}'"\`]|(?<=\\.[a-z0-9]{1,5}))${escaped}(?![a-z0-9_.-]*\\.[a-z]{2,})(?![a-z0-9_-])`);
+    const found: AiModelDescriptor[] = [];
+    const seenIds = new Set<string>();
+    const seenMentions = new Set<string>();
     for (const m of sorted) {
-      const escaped = m.mention.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (makeMentionRe(escaped).test(lower)) {
-        return m;
+      if (excludeModelId && m.id === excludeModelId) continue;
+      if (seenIds.has(m.id)) continue;
+      const mLow = m.mention.toLowerCase();
+      if (seenMentions.has(mLow)) continue;
+      const escaped = mLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const hit =
+        makeMentionRe(escaped).test(lower) ||
+        (m.provider === 'orchestrator' && makeMentionRe('@flash').test(lower)) ||
+        ((m.provider === 'antigravity' || m.provider === 'agy-cli') && makeMentionRe('@agy').test(lower)) ||
+        ((m.provider === 'local-openai' || m.provider === 'ollama') && makeMentionRe('@(?:local|local-coder|coder)').test(lower));
+      if (hit) {
+        seenIds.add(m.id);
+        seenMentions.add(mLow);
+        found.push(m);
       }
-      if (m.provider === 'orchestrator' && makeMentionRe('@flash').test(lower)) return m;
-      if ((m.provider === 'antigravity' || m.provider === 'agy-cli') && makeMentionRe('@agy').test(lower)) return m;
-      if ((m.provider === 'local-openai' || m.provider === 'ollama') && makeMentionRe('@(?:local|local-coder|coder)').test(lower)) return m;
     }
-    return null;
+    return found;
+  }
+
+  private matchMentionedModel(models: AiModelDescriptor[], text: string): AiModelDescriptor | null {
+    return this.matchAllMentionedModels(models, text)[0] || null;
   }
 
   private setRoomStatus(roomId: string, state: RoomStatus['state'], detail: string): void {
@@ -1599,12 +1724,14 @@ export class CyberproofHostHub extends EventEmitter {
     catchUpMode: boolean,
     channelId = 'general',
     triggerMessageId?: string,
+    delegationDepth = 0,
+    delegatedByLabel?: string,
   ): void {
     const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     if (!this.activeAiRuns.has(roomId)) {
       this.activeAiRuns.set(roomId, new Map());
     }
-    this.activeAiRuns.get(roomId)!.set(runId, `${model.label} (${triggeredByName})`);
+    this.activeAiRuns.get(roomId)!.set(runId, `${model.label} (${delegatedByLabel ? `via ${delegatedByLabel}` : triggeredByName})`);
 
     void this.executeAiInRoom(
       roomId,
@@ -1615,6 +1742,8 @@ export class CyberproofHostHub extends EventEmitter {
       channelId,
       runId,
       triggerMessageId,
+      delegationDepth,
+      delegatedByLabel,
     )
       .catch((err) => {
         const errMsg = this.opts.store.addMessage(roomId, {
@@ -1681,6 +1810,8 @@ export class CyberproofHostHub extends EventEmitter {
     channelId = 'general',
     runId = `run_${Date.now()}`,
     triggerMessageId?: string,
+    delegationDepth = 0,
+    delegatedByLabel?: string,
   ): Promise<void> {
     const room = this.opts.store.getHostedRoom(roomId);
     if (!room) return;
@@ -1911,6 +2042,17 @@ export class CyberproofHostHub extends EventEmitter {
         ? buildProjectManifest(effectiveFolder, roomId, room.filesRevision || 1)
         : null;
 
+    const otherMentions = room.aiModels
+      .filter((m) => m.id !== model.id)
+      .map((m) => `${m.mention} (${m.label})`);
+    const delegationDirective =
+      delegationDepth === 0 && otherMentions.length > 0
+        ? `Multi-Agent Delegation: You may delegate parallel sub-tasks to other AI models in this room (${otherMentions.join(', ')}) by @mentioning them in your reply (1-to-many, single hop — only delegate when explicitly helpful or requested).`
+        : delegationDepth >= 1
+          ? `Delegated Task: You were assigned this sub-task by **${delegatedByLabel || 'another AI model'}**. Complete it directly — do NOT @mention or delegate to other AI models.`
+          : '';
+    const effectiveNotes = [room.notes, delegationDirective].filter(Boolean).join('\n\n');
+
     let aiRes;
     try {
       aiRes = await runRoomAi({
@@ -1918,7 +2060,7 @@ export class CyberproofHostHub extends EventEmitter {
         roomName: room.name,
         folderPath: effectiveFolder,
         branchName: room.branchName,
-        notes: room.notes,
+        notes: effectiveNotes,
         messages: allMessages,
         secrets,
         cfg: this.opts.getAiConfig(),
@@ -2027,6 +2169,7 @@ export class CyberproofHostHub extends EventEmitter {
       senderId: model.id,
       senderName: model.label,
       modelId: model.id,
+      delegatedByModel: delegatedByLabel || null,
       billedToUserId: hostUser.id,
       billedToUserName: hostUser.name,
       tokenUsage: aiRes.usage || null,
@@ -2036,6 +2179,46 @@ export class CyberproofHostHub extends EventEmitter {
       toolEvents,
     });
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: aiMsg });
+
+    // Controlled 1-to-Many Model-to-Model @mention Delegation (STRICT depth cap = 1 — NEVER chains twice!)
+    if (delegationDepth === 0 && aiRes.content && /@[a-zA-Z0-9._-]+/.test(aiRes.content)) {
+      const freshRoom = this.opts.store.getHostedRoom(roomId) || room;
+      const candidatePool: AiModelDescriptor[] = [...freshRoom.aiModels];
+      let delegates = this.matchAllMentionedModels(candidatePool, aiRes.content, model.id);
+      // Only probe discoverModels if the reply mentions an @handle not already matched in the room
+      const rawMentions = aiRes.content.match(/(?:^|[\s.,;:!?()[\]{}'"`])@[a-zA-Z0-9._-]+/g) || [];
+      if (rawMentions.length > delegates.length) {
+        const discovered = await discoverModels(secrets, this.opts.getAiConfig(), this.opts.vsCodeLm, false).catch(() => []);
+        const seenPool = new Set(candidatePool.map((m) => m.id));
+        for (const dm of discovered) {
+          if (dm.ready && !seenPool.has(dm.id)) {
+            seenPool.add(dm.id);
+            candidatePool.push(dm);
+          }
+        }
+        delegates = this.matchAllMentionedModels(candidatePool, aiRes.content, model.id);
+      }
+      delegates = delegates.slice(0, 4);
+      const isHostOrig = triggeredByUserId === freshRoom.hostUserId;
+      for (const delModel of delegates) {
+        const isLocalShared = delModel.provider === 'ollama' || delModel.provider === 'local-openai';
+        if (!isHostOrig && !isLocalShared) continue;
+        if (!freshRoom.aiModels.some((m) => m.id === delModel.id)) {
+          this.opts.store.addAiModelToRoom(roomId, delModel);
+        }
+        this.enqueueRoomAi(
+          roomId,
+          delModel,
+          triggeredByUserId,
+          triggeredByName,
+          false,
+          channelId,
+          aiMsg.id,
+          1, // Hard depth=1 cap: delegated models can NEVER delegate further!
+          model.label,
+        );
+      }
+    }
   }
 
   // --- Hardened HTTP Router (For Remote Teammates Joining This Host) ---
@@ -2517,6 +2700,43 @@ export class CyberproofHostHub extends EventEmitter {
         sendJson(res, 200, { request });
       } catch (err) {
         sendJson(res, 403, { detail: err instanceof Error ? err.message : 'Forbidden.' });
+      }
+      return;
+    }
+
+    if (method === 'POST' && sub === 'tasks') {
+      const body = await readBodyLimited(req);
+      try {
+        const task = this.createTaskAsUser(
+          roomId,
+          claims.userId,
+          String(body.title || ''),
+          typeof body.assignee === 'string' ? body.assignee : undefined,
+        );
+        sendJson(res, 200, { task });
+      } catch (err) {
+        sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Bad request.' });
+      }
+      return;
+    }
+
+    const taskMatch = sub.match(/^tasks\/([^/]+)$/);
+    if (taskMatch && (method === 'PATCH' || method === 'DELETE')) {
+      const taskId = decodeURIComponent(taskMatch[1]);
+      if (method === 'DELETE') {
+        const deleted = this.deleteTaskAsUser(roomId, taskId);
+        sendJson(res, deleted ? 200 : 404, { deleted });
+      } else {
+        const body = await readBodyLimited(req);
+        const task = this.updateTaskAsUser(roomId, taskId, {
+          status:
+            body.status === 'todo' || body.status === 'doing' || body.status === 'done'
+              ? body.status
+              : undefined,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          assignee: typeof body.assignee === 'string' ? body.assignee : undefined,
+        });
+        sendJson(res, task ? 200 : 404, { task });
       }
       return;
     }

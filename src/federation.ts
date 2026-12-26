@@ -22,6 +22,7 @@ import type {
   RoomApproval,
   RoomBundle,
   RoomSummary,
+  RoomTask,
   SyncFilePayload,
   TunnelStatus,
   UserIdentity,
@@ -477,6 +478,65 @@ export class FederationManager extends EventEmitter {
     if (!roomKey.startsWith('local:')) {
       this.remoteClients.get(roomKey)?.sendTyping(isTyping, channelId);
     }
+  }
+
+  sendActivity(roomKey: string, filePath: string, line = 1): void {
+    const clean = String(filePath || '').trim();
+    const safeLine = Math.max(1, Math.floor(line || 1));
+    if (!clean) return;
+    if (roomKey.startsWith('local:')) {
+      const me = this.getLocalUser();
+      this.hub.setPeerActivity(roomKey.slice('local:'.length), me.id, me.name, clean, safeLine);
+      return;
+    }
+    this.remoteClients.get(roomKey)?.sendActivity(clean, safeLine);
+  }
+
+  async createTask(
+    roomKey: string,
+    title: string,
+    assignee = '',
+    _channelId = 'general',
+  ): Promise<RoomTask> {
+    if (roomKey.startsWith('local:')) {
+      return this.hub.createTaskAsUser(
+        roomKey.slice('local:'.length),
+        this.getLocalUser().id,
+        title,
+        assignee,
+      );
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    return client.createTask(title, assignee);
+  }
+
+  async updateTask(
+    roomKey: string,
+    taskId: string,
+    patch: { status?: RoomTask['status']; title?: string; assignee?: string },
+  ): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.updateTaskAsUser(
+        roomKey.slice('local:'.length),
+        taskId,
+        patch,
+      );
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.updateTask(taskId, patch);
+  }
+
+  async deleteTask(roomKey: string, taskId: string): Promise<void> {
+    if (roomKey.startsWith('local:')) {
+      this.hub.deleteTaskAsUser(roomKey.slice('local:'.length), taskId);
+      return;
+    }
+    const client = this.remoteClients.get(roomKey);
+    if (!client) throw new Error('Remote Group Chat unavailable.');
+    await client.deleteTask(taskId);
   }
 
   async createPoll(

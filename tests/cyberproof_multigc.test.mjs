@@ -2667,3 +2667,165 @@ test('18. v0.9.8: Universal System Local AI Auto-Detection (GGUF Magic Check, Un
     fs.rmSync(tmpModels, { recursive: true, force: true });
   }
 });
+
+test('19. v0.9.9: 1-to-Many Model-to-Model @mention Delegation (Strict Depth=1 Cap), Live Coding Radar, Shared Mission Board & 0ms Optimistic UI', async () => {
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+
+  // 1. Webview checks: 0ms optimistic messages, delegated badge, Live Coding Radar, Mission Board Tasks, valid JS, zero backdrop-filter
+  const html = buildChatWebviewHtml();
+  assert.ok(html.includes('optimisticMessages'), 'Webview must implement 0ms optimistic message rendering');
+  assert.ok(html.includes('delegated-badge'), 'Webview must render Delegated by badge on delegated AI replies');
+  assert.ok(html.includes('radar-bar'), 'Webview must render Live Coding Radar bar');
+  assert.ok(html.includes('id="btnTasks"'), 'Webview must include Shared Mission Board Tasks button');
+  assert.ok(html.includes("'/task'"), 'Webview must register /task slash command');
+  assert.equal(html.includes('backdrop-filter'), false, 'Webview must never use backdrop-filter');
+  const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.doesNotThrow(() => new Function(scriptMatches.map((m) => m[1]).join('\n')));
+
+  // 2. Live 1-to-Many Model-to-Model Delegation with strict depth=1 anti-loop cap + Mission Board + Radar across Host & Peer
+  const callCounts = { alpha: 0, beta: 0, gamma: 0 };
+  const mockLlm = http.createServer((req, res) => {
+    if (req.method === 'GET' && String(req.url || '').includes('/models')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'alpha' }, { id: 'beta' }, { id: 'gamma' }] }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      let body = {};
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      } catch {
+        body = {};
+      }
+      const model = String(body.model || '');
+      let reply = 'ok';
+      if (model === 'alpha') {
+        callCounts.alpha += 1;
+        reply = 'Coordinating sprint! @beta implement the API and @gamma write the tests.';
+      } else if (model === 'beta') {
+        callCounts.beta += 1;
+        // Attempt to chain back to @alpha and @gamma — MUST BE BLOCKED by depth=1 cap!
+        reply = 'API implemented! @alpha please review and @gamma verify again.';
+      } else if (model === 'gamma') {
+        callCounts.gamma += 1;
+        reply = 'Tests written! @beta looks solid.';
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: reply } }] }));
+    });
+  });
+  await new Promise((r) => mockLlm.listen(0, '127.0.0.1', r));
+  const llmPort = mockLlm.address().port;
+
+  const hostDir = mkTempDir('v99-host');
+  const peerDir = mkTempDir('v99-peer');
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    localAiUrl: `http://127.0.0.1:${llmPort}/v1`,
+    customOpenAiUrl: '',
+    customOpenAiModel: '',
+    googleCloudProject: '',
+  });
+  const mkFed = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => false,
+      getLocalAiFullPerms: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+  const host = mkFed(hostDir);
+  const peer = mkFed(peerDir);
+
+  try {
+    await host.fed.initialize('HostLead');
+    await peer.fed.initialize('PeerDev');
+
+    const room = host.fed.createHostedRoom({ name: 'SoulSquad' });
+    const baseUrl = `http://127.0.0.1:${llmPort}/v1`;
+    host.store.addAiModelToRoom(room.id, {
+      id: `local-openai:${baseUrl}|alpha`,
+      provider: 'local-openai',
+      model: `${baseUrl}|alpha`,
+      label: 'Alpha Architect',
+      mention: '@alpha',
+      ready: true,
+    });
+    host.store.addAiModelToRoom(room.id, {
+      id: `local-openai:${baseUrl}|beta`,
+      provider: 'local-openai',
+      model: `${baseUrl}|beta`,
+      label: 'Beta Builder',
+      mention: '@beta',
+      ready: true,
+    });
+    host.store.addAiModelToRoom(room.id, {
+      id: `local-openai:${baseUrl}|gamma`,
+      provider: 'local-openai',
+      model: `${baseUrl}|gamma`,
+      label: 'Gamma Tester',
+      mention: '@gamma',
+      ready: true,
+    });
+
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const joined = await peer.fed.joinRemoteRoomByToken(invite, 'PeerDev');
+    await waitFor(async () => host.hub.getOnlineUserIdsForRoom(room.id).length >= 2);
+
+    // A) Trigger 1-to-Many delegation: Human -> @alpha -> (@beta + @gamma), NO depth-2 chaining!
+    await host.fed.sendMessage(room.key, '@alpha coordinate the sprint', null, 'general', []);
+    await waitFor(async () => {
+      const msgs = host.store.listMessages(room.id).filter((m) => m.senderType === 'ai');
+      return msgs.length >= 3;
+    }, 8000);
+    // Give 300ms grace to guarantee NO depth-2 cascade fires!
+    await new Promise((r) => setTimeout(r, 300));
+    const aiMsgs = host.store.listMessages(room.id).filter((m) => m.senderType === 'ai');
+    assert.equal(aiMsgs.length, 3, 'Must fire exactly 1 primary + 2 delegated replies (strict depth=1 cap)');
+    assert.equal(callCounts.alpha, 1, '@alpha must NOT be re-triggered by @beta');
+    assert.equal(callCounts.beta, 1, '@beta must run exactly once');
+    assert.equal(callCounts.gamma, 1, '@gamma must run exactly once');
+    const alphaMsg = aiMsgs.find((m) => m.senderName === 'Alpha Architect');
+    const betaMsg = aiMsgs.find((m) => m.senderName === 'Beta Builder');
+    const gammaMsg = aiMsgs.find((m) => m.senderName === 'Gamma Tester');
+    assert.ok(alphaMsg && !alphaMsg.delegatedByModel, 'Primary model message must not have delegatedByModel');
+    assert.equal(betaMsg?.delegatedByModel, 'Alpha Architect');
+    assert.equal(gammaMsg?.delegatedByModel, 'Alpha Architect');
+
+    // B) Shared Mission Board CRUD synced between Host & Remote Peer
+    const t1 = await host.fed.createTask(room.key, 'Ship auth middleware', '@beta', 'general');
+    assert.equal(t1.status, 'todo');
+    const peerTasks1 = await waitFor(async () => {
+      const b = await peer.fed.getRoomBundle(joined.key, true);
+      return (b.tasks || []).find((t) => t.id === t1.id);
+    });
+    assert.equal(peerTasks1.title, 'Ship auth middleware');
+    await peer.fed.updateTask(joined.key, t1.id, { status: 'done' });
+    assert.equal(host.store.listTasks(room.id).find((t) => t.id === t1.id)?.status, 'done');
+    await peer.fed.deleteTask(joined.key, t1.id);
+    assert.equal(host.store.listTasks(room.id).length, 0);
+
+    // C) Live Multiplayer Coding Radar sync from Peer -> Host
+    peer.fed.sendActivity(joined.key, 'src/hub.ts', 142);
+    const seenRadar = await waitFor(async () => {
+      const acts = host.hub.getRoomPeerActivities(room.id);
+      return acts.find((a) => a.filePath === 'src/hub.ts' && a.line === 142);
+    });
+    assert.equal(seenRadar.userName, 'PeerDev');
+    assert.equal(seenRadar.line, 142);
+  } finally {
+    await peer.fed.shutdown();
+    await host.fed.shutdown();
+    await new Promise((r) => mockLlm.close(r));
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(peerDir, { recursive: true, force: true });
+  }
+});

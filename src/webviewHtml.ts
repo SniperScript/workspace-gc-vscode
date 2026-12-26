@@ -1551,6 +1551,104 @@ export function buildChatWebviewHtml(): string {
       padding: 6px 6px 2px 6px;
       font-size: 0.78em;
     }
+
+    /* Live Multiplayer Coding Radar Strip */
+    .radar-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-bottom: 1px solid var(--gc-border);
+      background: color-mix(in srgb, var(--gc-added) 6%, var(--gc-bg));
+      overflow-x: auto;
+      flex-shrink: 0;
+      position: relative;
+      z-index: 1;
+    }
+    .radar-bar::-webkit-scrollbar { height: 0; }
+    .radar-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 0.74em;
+      font-weight: 700;
+      color: var(--gc-added);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      flex-shrink: 0;
+    }
+    .radar-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: var(--gc-radius-pill);
+      border: 1px solid color-mix(in srgb, var(--gc-added) 36%, var(--gc-border));
+      background: color-mix(in srgb, var(--gc-card) 92%, var(--gc-bg));
+      color: var(--gc-fg);
+      font-size: 0.78em;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .radar-chip:hover {
+      border-color: var(--gc-link);
+      background: var(--gc-hover);
+    }
+
+    /* Delegated Model Badge & Optimistic Bubble */
+    .delegated-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: var(--gc-radius-pill);
+      border: 1px solid color-mix(in srgb, var(--gc-link) 45%, var(--gc-border));
+      background: color-mix(in srgb, var(--gc-link) 14%, transparent);
+      color: var(--gc-link);
+      font-size: 0.74em;
+      font-weight: 600;
+    }
+    .msg-row.optimistic .bubble {
+      opacity: 0.86;
+    }
+
+    /* Shared Mission Board Tasks */
+    .task-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border: 1px solid var(--gc-border);
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--gc-card) 86%, var(--gc-bg));
+      margin-top: 6px;
+    }
+    .task-row.done { opacity: 0.62; }
+    .task-row.done .task-title { text-decoration: line-through; }
+    .task-status-btn {
+      padding: 2px 8px;
+      border-radius: var(--gc-radius-pill);
+      border: 1px solid var(--gc-border);
+      background: transparent;
+      color: var(--gc-muted);
+      font-size: 0.75em;
+      font-weight: 700;
+      cursor: pointer;
+      text-transform: uppercase;
+      flex-shrink: 0;
+    }
+    .task-status-btn.doing {
+      border-color: var(--gc-warn);
+      color: var(--gc-warn);
+      background: color-mix(in srgb, var(--gc-warn) 12%, transparent);
+    }
+    .task-status-btn.done {
+      border-color: var(--gc-added);
+      color: var(--gc-added);
+      background: color-mix(in srgb, var(--gc-added) 12%, transparent);
+    }
   </style>
 </head>
 <body>
@@ -1596,6 +1694,7 @@ export function buildChatWebviewHtml(): string {
     let pendingAttachments = [];
     /** Supports multiple concurrent AI streams simultaneously (zero blocking!) */
     let liveStreams = {}; // streamId -> { roomKey, channelId, streamId, senderName, text }
+    let optimisticMessages = []; // Instant 0ms local echo bubbles reconciled when server/state confirms
     let typingPeers = {}; // userId -> { name, timer }
     let lightboxSrc = null;
     let toastMsg = '';
@@ -1684,6 +1783,9 @@ export function buildChatWebviewHtml(): string {
       home: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2 7.6L8 2.4l6 5.2M3.6 6.4v6.8h8.8V6.4"/>',
       rocket: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M9.6 2.2c2.2 0 3.9 1.6 4.1 3.8-.5 2.4-2.2 4.6-4.7 6L6 9c1.4-2.5 3.6-4.2 6-4.7zM6 9L3.6 12.4M6.8 12.2l1.4-1.4M3.6 8.2l1.4-1.4"/>',
       bell: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M8 2a3.8 3.8 0 0 0-3.8 3.8v2.4L3 10.6h10l-1.2-2.4V5.8A3.8 3.8 0 0 0 8 2zM6.6 12.6a1.5 1.5 0 0 0 2.8 0"/>',
+      checklist: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M2.4 4.4l1.5 1.5 2.5-2.7M8.2 4.6h5.4M2.4 9.6l1.5 1.5 2.5-2.7M8.2 9.8h5.4M8.2 13h4"/>',
+      radar: '<circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 8l3.8-3.4"/>',
+      delegate: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M3.2 3.4v4.4a2 2 0 0 0 2 2h7.2M9.8 7l2.8 2.8-2.8 2.8"/>',
       dot: '<circle cx="8" cy="8" r="3.2" fill="currentColor"/>',
     };
 
@@ -2163,6 +2265,45 @@ export function buildChatWebviewHtml(): string {
                 + '</div></div>'
               ).join('')
             : '<div class="muted" style="padding:14px 4px;text-align:center;">You&#39;re all caught up — no unread messages!</div>')
+          + '</div>';
+      }
+
+      if (drawer === 'tasks' && room) {
+        const tasks = (state.bundle && state.bundle.tasks) || [];
+        const openCount = tasks.filter((t) => t.status !== 'done').length;
+        const readyModels = getReadyModelsForDropdown();
+        const members = room.memberProfiles || [];
+        return '<div class="' + dCls + '">'
+          + '<div class="drawer-head"><span>' + ico('checklist', 15) + ' Team Mission Board (' + openCount + ' open)</span><button class="tbtn" data-close-drawer>' + ico('close', 14) + '</button></div>'
+          + '<div class="drawer-desc">Shared tasks synced live across all teammates. Assign to a teammate or an AI model (like <code>@local-coder</code> or <code>@neon</code>), then hit <strong>Run</strong> to dispatch straight into chat!</div>'
+          + '<div class="row">'
+          + '<input id="newTaskTitle" class="field" placeholder="e.g. Add JWT auth middleware &amp; tests..." style="flex:1;" />'
+          + '</div>'
+          + '<div class="row">'
+          + '<select id="newTaskAssignee" class="field" style="flex:1;">'
+          + '<option value="">Unassigned</option>'
+          + readyModels.slice(0, 12).map((m) => '<option value="' + esc(m.mention) + '">' + esc(m.mention) + ' (' + esc(m.label) + ')</option>').join('')
+          + members.map((p) => '<option value="@' + esc(String(p.name || '').replace(/\\s+/g, '')) + '">@' + esc(p.name) + ' (Teammate)</option>').join('')
+          + '</select>'
+          + '<button class="btn-primary" id="doCreateTask">' + ico('plus', 13) + ' Add Task</button>'
+          + '</div>'
+          + (tasks.length
+            ? tasks.map((t) => {
+                const nextStatus = t.status === 'todo' ? 'doing' : (t.status === 'doing' ? 'done' : 'todo');
+                return '<div class="task-row ' + esc(t.status) + '">'
+                  + '<button class="task-status-btn ' + esc(t.status) + '" data-cycle-task="' + esc(t.id) + '" data-next-status="' + nextStatus + '" data-tip="Click to switch status to ' + nextStatus + '">' + esc(t.status) + '</button>'
+                  + '<div style="min-width:0;flex:1;">'
+                  + '<div class="task-title" style="font-weight:500;">' + esc(t.title) + '</div>'
+                  + '<div class="muted" style="font-size:0.8em;">' + (t.assignee ? '<span class="mention-chip">' + esc(t.assignee) + '</span> · ' : '') + 'by ' + esc(t.createdByName) + '</div>'
+                  + '</div>'
+                  + '<div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">'
+                  + (t.status !== 'done'
+                    ? '<button class="btn-sec" style="padding:3px 8px;font-size:0.8em;" data-run-task="' + esc(t.id) + '" data-task-name="' + esc(t.title) + '" data-run-assignee="' + esc(t.assignee || '') + '" data-tip="Dispatch this task directly to AI in the current channel">' + ico('play', 11) + ' Run</button>'
+                    : '')
+                  + '<button class="tbtn" data-del-task="' + esc(t.id) + '" data-tip="Delete task">' + ico('trash', 12) + '</button>'
+                  + '</div></div>';
+              }).join('')
+            : '<div class="muted" style="padding:14px 4px;text-align:center;">No mission tasks yet — add one above or type <code>/task Build login page</code> in chat!</div>')
           + '</div>';
       }
 
@@ -2664,9 +2805,13 @@ export function buildChatWebviewHtml(): string {
     function renderMessages(bundle) {
       const chId = state.activeChannelId || 'general';
       const isSolo = chId === 'solo';
-      const rawMessages = isSolo
+      const rawBaseMessages = isSolo
         ? (state.soloMessages || [])
         : (bundle.messages || []).filter((m) => (m.channelId || 'general') === chId);
+      const pendingLocalEchoes = optimisticMessages.filter(
+        (om) => om.roomKey === state.activeRoomKey && (om.channelId || 'general') === chId,
+      );
+      const rawMessages = pendingLocalEchoes.length ? rawBaseMessages.concat(pendingLocalEchoes) : rawBaseMessages;
       const qSearch = searchOpen ? searchQuery.trim().toLowerCase() : '';
       const messages = qSearch
         ? rawMessages.filter((m) =>
@@ -2744,7 +2889,7 @@ export function buildChatWebviewHtml(): string {
           (Date.parse(m.createdAt) - Date.parse(prevRenderedMsg.createdAt) < 180_000),
         );
         prevRenderedMsg = m;
-        const rowCls = (isMe ? 'me' : (isAi ? (m.isError ? 'ai err' : 'ai') : 'other')) + (isGrouped ? ' grouped' : '');
+        const rowCls = (isMe ? 'me' : (isAi ? (m.isError ? 'ai err' : 'ai') : 'other')) + (isGrouped ? ' grouped' : '') + (m._optimistic ? ' optimistic' : '');
         const quoted = m.replyToId ? byId.get(m.replyToId) : null;
         const isSenderOwner = m.senderId === bundle.room.hostUserId;
         const isSenderAdmin = m.senderId && admins.includes(m.senderId);
@@ -2802,11 +2947,12 @@ export function buildChatWebviewHtml(): string {
               + (!isMe
                 ? '<span style="color:' + (isAi ? 'var(--gc-link)' : avatarColor(m.senderName)) + '">' + esc(m.senderName) + '</span>'
                   + (isSenderOwner ? '<span class="badge owner">Owner</span>' : isSenderAdmin ? '<span class="badge admin">Admin</span>' : '')
+                  + (isAi && m.delegatedByModel ? '<span class="delegated-badge" data-tip="1-hop model-to-model @mention delegation">' + ico('delegate', 11) + ' Delegated by ' + esc(m.delegatedByModel) + '</span>' : '')
                   + (isAi && m.billedToUserName ? '<span class="muted" style="font-weight:400;">' + esc(m.billedToUserName) + (m.tokenUsage && m.tokenUsage.totalTokens ? ' · ' + m.tokenUsage.totalTokens.toLocaleString() + ' tok' : '') + '</span>' : '')
                 : '<span style="color:var(--gc-link)">You</span>')
               + (m.pinned ? '<span style="color:var(--gc-link);">' + ico('pin', 12) + '</span>' : '')
               + '</span>'
-              + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + ico('check', 12) + '</span>' : '') + '</span>'
+              + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + (m._optimistic ? ico('clock', 11) : ico('check', 12)) + '</span>' : '') + '</span>'
               + '</div>'
             : '')
           + (quoted ? '<div class="reply-quote" data-jump-msg="' + esc(quoted.id) + '" data-tip="Jump to original message"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
@@ -2974,6 +3120,7 @@ export function buildChatWebviewHtml(): string {
         + '<button class="tbtn ' + (snowEnabled ? 'active' : '') + '" id="btnToggleSnow" data-tip="' + (snowEnabled ? 'Disable ambient snow' : 'Enable Antigravity snow') + '">' + ico('snowflake', 14) + '</button>'
         + (room ? '<button class="tbtn ' + (searchOpen ? 'active' : '') + '" id="btnToggleSearch" data-tip="Search messages in this channel (Ctrl+F)">' + ico('search', 14) + '</button>' : '')
         + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">' + ico('folder', 14) + ' Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
+        + (room ? '<button class="tbtn ' + (drawer === 'tasks' ? 'active' : '') + '" id="btnTasks" data-drawer="tasks" data-tip="Shared Team Mission Board — assign tasks to teammates or AI &amp; 1-click Run">' + ico('checklist', 14) + ' Tasks' + (bundle && bundle.tasks && bundle.tasks.filter((t) => t.status !== 'done').length ? ' (' + bundle.tasks.filter((t) => t.status !== 'done').length + ')' : '') + '</button>' : '')
         + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" data-tip="Live Cross-Platform Antigravity Usage">'
         + ringSvg(quotaBadge.pct, quotaBadge.disabled, 16)
         + '<span>' + esc(quotaBadge.text) + '</span></button>'
@@ -3007,6 +3154,23 @@ export function buildChatWebviewHtml(): string {
             ? '<button class="base-ai-pill ' + (baseAuto ? '' : 'off') + '" id="btnToggleBaseAuto" data-tip="' + (amAdmin ? 'Click to toggle automatic base AI replies in #general (when ON, messages reply automatically without @mention)' : 'Base AI for #general (Admin controls Auto ON/OFF)') + '">' + ico('zap', 12) + ' Base: ' + esc(baseMention) + ' · Auto: ' + (baseAuto ? 'ON' : 'OFF') + '</button>'
             : '')
           + '</div>';
+
+        // Live Multiplayer Coding Radar Strip (click any teammate's active file:line to jump straight there in VS Code!)
+        const radarPeers = (room.peerActivities || []).filter((a) => a && a.userId !== state.myUserId && a.filePath);
+        if (radarPeers.length) {
+          html += '<div class="radar-bar">'
+            + '<span class="radar-label">' + ico('radar', 12) + ' Live</span>'
+            + radarPeers.map((a) => {
+                const base = String(a.filePath || '').split(/[\\/]/).pop() || a.filePath;
+                const loc = base + (a.line ? ':' + a.line : '');
+                return '<button class="radar-chip" data-jump-peer-file="' + esc(a.filePath) + '" data-jump-peer-line="' + esc(a.line || 1) + '" data-tip="Click to jump to ' + esc(a.userName) + ' at ' + esc(a.filePath) + (a.line ? ':' + a.line : '') + '">'
+                  + '<span class="dot"></span>'
+                  + '<strong>' + esc(a.userName) + '</strong>'
+                  + '<span class="mono muted">' + esc(loc) + '</span>'
+                  + '</button>';
+              }).join('')
+            + '</div>';
+        }
       }
 
       // In-Chat Search Bar
@@ -3250,6 +3414,7 @@ export function buildChatWebviewHtml(): string {
     }
 
     const SLASH_COMMANDS = [
+      { mention: '/task', label: 'Add a shared Mission Board task (/task title) or open board', provider: 'command' },
       { mention: '/stop', label: 'Force-stop all ongoing AI tasks & stuck approvals', provider: 'command' },
       { mention: '/diff', label: 'Insert current unstaged Git diff into chat', provider: 'command' },
       { mention: '/git', label: 'Insert current Git branch & status into chat', provider: 'command' },
@@ -3368,7 +3533,19 @@ export function buildChatWebviewHtml(): string {
     }
 
     function runSlashCommand(cmd) {
-      const clean = cmd.toLowerCase().trim();
+      const trimmed = String(cmd || '').trim();
+      const clean = trimmed.toLowerCase();
+      if (clean === '/task') { drawer = 'tasks'; render(); return true; }
+      if (clean.startsWith('/task ')) {
+        const title = trimmed.slice(6).trim();
+        if (title) {
+          vscode.postMessage({ type: 'createTask', channelId: state.activeChannelId || 'general', title, assignee: '' });
+          drawer = 'tasks';
+          render();
+          showToast('Added task to Mission Board!');
+          return true;
+        }
+      }
       if (clean === '/stop') { liveStreams = {}; vscode.postMessage({ type: 'forceStopAll' }); render(); return true; }
       if (clean === '/diff') { vscode.postMessage({ type: 'insertGitSnippet', mode: 'diff' }); return true; }
       if (clean === '/git') { vscode.postMessage({ type: 'insertGitSnippet', mode: 'status' }); return true; }
@@ -3409,16 +3586,39 @@ export function buildChatWebviewHtml(): string {
       usageFlyoutOpen = false;
       openTierFamily = '';
       const selModel = getSelectedModelObj();
+      const targetChannelId = state.activeChannelId || 'general';
       if (input) { input.value = ''; input.style.height = 'auto'; }
+      // 0ms Optimistic local echo so sent text appears immediately with zero perceived lag!
+      const clientMsgId = 'opt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+      optimisticMessages.push({
+        id: clientMsgId,
+        _optimistic: true,
+        _sentAtMs: Date.now(),
+        roomKey: state.activeRoomKey,
+        channelId: targetChannelId,
+        senderType: 'human',
+        senderId: state.myUserId,
+        senderName: (state.localUser && state.localUser.name) || 'You',
+        content: text,
+        attachments: atts,
+        replyToId: rId,
+        createdAt: new Date().toISOString(),
+        reactions: {},
+      });
       vscode.postMessage({
         type: 'sendMessage',
-        channelId: state.activeChannelId || 'general',
+        clientMsgId,
+        channelId: targetChannelId,
         content: text,
         attachments: atts,
         replyToId: rId,
         preferredModelId: selModel ? selModel.id : undefined,
       });
       render();
+      const streamEl = document.getElementById('stream');
+      if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+      const nextInp = document.getElementById('msgInput');
+      if (nextInp) nextInp.focus();
     }
 
     function bindEvents() {
@@ -4249,6 +4449,67 @@ export function buildChatWebviewHtml(): string {
         btn.addEventListener('click', () => vscode.postMessage({ type: 'deleteSchedule', scheduleId: btn.getAttribute('data-del-sched') }));
       });
 
+      // Live Coding Radar click-to-jump + Shared Mission Board tasks
+      document.querySelectorAll('[data-jump-peer-file]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'jumpToPeerActivity',
+            filePath: btn.getAttribute('data-jump-peer-file'),
+            line: Number(btn.getAttribute('data-jump-peer-line') || '1'),
+          });
+        });
+      });
+
+      const doCreateTask = document.getElementById('doCreateTask');
+      if (doCreateTask) {
+        doCreateTask.addEventListener('click', () => {
+          const title = ((document.getElementById('newTaskTitle') || {}).value || '').trim();
+          const assignee = ((document.getElementById('newTaskAssignee') || {}).value || '').trim();
+          if (!title) return showToast('Enter a task title.');
+          vscode.postMessage({
+            type: 'createTask',
+            channelId: state.activeChannelId || 'general',
+            title,
+            assignee,
+          });
+          const inp = document.getElementById('newTaskTitle');
+          if (inp) inp.value = '';
+        });
+      }
+
+      document.querySelectorAll('[data-cycle-task]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'updateTask',
+            taskId: btn.getAttribute('data-cycle-task'),
+            status: btn.getAttribute('data-next-status'),
+          });
+        });
+      });
+
+      document.querySelectorAll('[data-run-task]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          drawer = null;
+          vscode.postMessage({
+            type: 'runTaskWithAi',
+            channelId: state.activeChannelId || 'general',
+            taskId: btn.getAttribute('data-run-task'),
+            title: btn.getAttribute('data-task-name'),
+            assignee: btn.getAttribute('data-run-assignee'),
+          });
+          render();
+        });
+      });
+
+      document.querySelectorAll('[data-del-task]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'deleteTask',
+            taskId: btn.getAttribute('data-del-task'),
+          });
+        });
+      });
+
       // Message & Code Actions
       document.querySelectorAll('[data-rx-msg]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -4442,6 +4703,7 @@ export function buildChatWebviewHtml(): string {
         }
         if (prevKey !== state.activeRoomKey) {
           liveStreams = {};
+          optimisticMessages = [];
           typingPeers = {};
           selectedFilePeerId = '';
           peerManifests = {};
@@ -4449,6 +4711,24 @@ export function buildChatWebviewHtml(): string {
           seenMsgIds = new Set();
           initializedSeenRoom = '';
           showJumpBtn = false;
+        }
+        // Reconcile 0ms optimistic messages once confirmed in bundle or soloMessages (or expired after 15s)
+        if (optimisticMessages.length) {
+          const nowMs = Date.now();
+          const confirmedRoomMsgs = (state.bundle && state.bundle.messages) || [];
+          const confirmedSoloMsgs = state.soloMessages || [];
+          optimisticMessages = optimisticMessages.filter((om) => {
+            if (nowMs - (om._sentAtMs || 0) > 15_000) return false;
+            const pool = om.channelId === 'solo' ? confirmedSoloMsgs : confirmedRoomMsgs;
+            const matched = pool.some((m) =>
+              m.senderType === 'human' &&
+              m.senderId === state.myUserId &&
+              (m.channelId || 'general') === (om.channelId || 'general') &&
+              String(m.content || '').trim() === String(om.content || '').trim() &&
+              Math.abs(Date.parse(m.createdAt) - (om._sentAtMs || 0)) < 20_000,
+            );
+            return !matched;
+          });
         }
         // Track unread counts for inactive channels when new messages arrive
         const incomingMsgs = (state.bundle && state.bundle.messages) || [];
