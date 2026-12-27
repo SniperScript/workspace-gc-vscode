@@ -991,18 +991,43 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const isRemoteRoom = !roomKey.startsWith('local:');
     const hostSharedLocals = isRemoteRoom ? await federation.fetchHostSharedLocalModels(roomKey).catch(() => []) : [];
 
+    // In remote rooms, distinguish LIVE local servers from unstarted on-disk Ollama/GGUF entries so friends always route to the Host's live GPU!
+    const isLiveLocal = (m: AiModelDescriptor | null) =>
+      Boolean(m && (m.provider === 'local-openai' || m.provider === 'ollama') && !/auto-starts/i.test(m.note || ''));
+    const remoteHasSharedLocal = federation.isRoomLiveConnected(roomKey) && hostSharedLocals.length > 0;
+
     // PRIORITY #1 in Solo AI: explicit dropdown pick -> @mention -> Local GPU Coding AI -> Antigravity/Gemini!
     let picked = matchMentionedLocalModel(myModels, userText);
     let useHostSharedLocal = false;
 
-    if (!picked && preferredModelId) {
-      picked = readyModels.find((m) => m.id === preferredModelId) || null;
-      if (!picked && channelId === 'solo') {
-        const hl = hostSharedLocals.find((m) => m.id === preferredModelId);
-        if (hl) {
-          picked = hl;
+    // If friend matched an UNSTARTED on-disk local model while the Host has that exact live shared model, use the Host's live GPU!
+    if (isRemoteRoom && remoteHasSharedLocal && picked && (picked.provider === 'ollama' || picked.provider === 'local-openai') && !isLiveLocal(picked)) {
+      const hostMatch =
+        hostSharedLocals.find((h) => h.id === picked!.id || h.model === picked!.model || h.mention.toLowerCase() === picked!.mention.toLowerCase()) ||
+        null;
+      if (hostMatch) {
+        if (channelId === 'solo') {
+          picked = hostMatch;
           useHostSharedLocal = true;
+        } else {
+          // Shared channel: defer to the Host hub instead of failing on friend's unstarted 127.0.0.1:11434!
+          return;
         }
+      }
+    }
+
+    if (!picked && preferredModelId) {
+      const hostPref = remoteHasSharedLocal ? hostSharedLocals.find((m) => m.id === preferredModelId) : undefined;
+      if (hostPref && channelId !== 'solo') {
+        // Host hub executes its own shared local GPU model for the whole room
+        return;
+      }
+      const localPref = readyModels.find((m) => m.id === preferredModelId) || null;
+      if (localPref && (isLiveLocal(localPref) || !hostPref)) {
+        picked = localPref;
+      } else if (hostPref && channelId === 'solo') {
+        picked = hostPref;
+        useHostSharedLocal = true;
       }
     }
 
@@ -1012,17 +1037,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         picked = matchedHostLocal;
         useHostSharedLocal = true;
       } else {
-        const myLocalGpu = readyModels.find((m) => m.provider === 'local-openai' || m.provider === 'ollama');
-        if (myLocalGpu) {
-          picked = myLocalGpu;
+        const myLiveLocalGpu = readyModels.find((m) => isLiveLocal(m));
+        const myLocalGpu = myLiveLocalGpu || readyModels.find((m) => m.provider === 'local-openai' || m.provider === 'ollama');
+        if (myLiveLocalGpu) {
+          picked = myLiveLocalGpu;
         } else if (hostSharedLocals.length > 0) {
           picked = hostSharedLocals[0];
           useHostSharedLocal = true;
+        } else if (myLocalGpu) {
+          picked = myLocalGpu;
         } else {
           picked = readyModels.find((m) => m.provider === 'agy-cli') || readyModels.find((m) => m.provider === 'orchestrator') || readyModels[0] || null;
         }
       }
-    } else if (channelId === 'solo' && picked && isRemoteRoom && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/i.test(userText) && hostSharedLocals.length > 0 && picked.provider !== 'local-openai' && picked.provider !== 'ollama') {
+    } else if (channelId === 'solo' && picked && isRemoteRoom && /(?:^|\s)@(local|local-coder|coder)(?:\b|$)/i.test(userText) && hostSharedLocals.length > 0 && !isLiveLocal(picked)) {
       picked = hostSharedLocals[0];
       useHostSharedLocal = true;
     }
@@ -1031,7 +1059,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       channelId !== 'solo' &&
       isRemoteRoom &&
       /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local|local-coder|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(userText);
-    const remoteHasSharedLocal = federation.isRoomLiveConnected(roomKey) && hostSharedLocals.length > 0;
+
+    // If Host is online and exposes a shared local GPU model that matches the friend's @mention in a shared channel, let the Host run it (avoid friend-side `fetch failed`)!
+    if (channelId !== 'solo' && isRemoteRoom && remoteHasSharedLocal) {
+      const hostMentionMatch = matchMentionedLocalModel(hostSharedLocals, userText);
+      if (hostMentionMatch && (!picked || !isLiveLocal(picked))) {
+        return;
+      }
+    }
 
     // If Host is offline (or active Co-Host has no shared local GPU model), fall back to this member's own local AI so @ai / @local still works!
     if (!picked && wantsSharedBaseAlias && !remoteHasSharedLocal) {
@@ -1359,7 +1394,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         surface.webview.postMessage({ type: 'toast', message: `Stopped ${picked.label}.` });
         return;
       }
-      const errText = `**${picked.label}** error: ${err instanceof Error ? err.message : String(err)}`;
+      const errObj = err as { cause?: { code?: string; message?: string } };
+      const errCause = errObj?.cause?.code || errObj?.cause?.message || '';
+      const errDetail = (err instanceof Error ? err.message : String(err)) + (errCause && !(err instanceof Error && err.message.includes(errCause)) ? ` (${errCause})` : '');
+      const errText = `**${picked.label}** error: ${errDetail}`;
       emitStream(errText, true);
       if (channelId === 'solo') {
         store.addSoloMessage(roomKey, {

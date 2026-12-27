@@ -1839,12 +1839,15 @@ export class CyberproofHostHub extends EventEmitter {
       delegatedByLabel,
     )
       .catch((err) => {
+        const errObj = err as { cause?: { code?: string; message?: string } };
+        const errCause = errObj?.cause?.code || errObj?.cause?.message || '';
+        const errDetail = (err instanceof Error ? err.message : String(err)) + (errCause && !(err instanceof Error && err.message.includes(errCause)) ? ` (${errCause})` : '');
         const errMsg = this.opts.store.addMessage(roomId, {
           channelId,
           senderType: 'system',
           senderId: null,
           senderName: 'System',
-          content: `**${model.label}** error: ${err instanceof Error ? err.message : String(err)}`,
+          content: `**${model.label}** error: ${errDetail}`,
         });
         this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: errMsg });
       })
@@ -3294,8 +3297,11 @@ export class CyberproofHostHub extends EventEmitter {
         });
         res.end(rawText);
       } catch (err) {
+        const errObj = err as { cause?: { code?: string; message?: string } };
+        const errCause = errObj?.cause?.code || errObj?.cause?.message || '';
+        const errDetail = (err instanceof Error ? err.message : String(err)) + (errCause && !(err instanceof Error && err.message.includes(errCause)) ? ` (${errCause})` : '');
         sendJson(res, 502, {
-          detail: `Host Local GPU AI proxy error: ${err instanceof Error ? err.message : String(err)}`,
+          detail: `Host Local GPU AI proxy error: ${errDetail}`,
         });
       }
       return;

@@ -3170,3 +3170,129 @@ test('21. v1.0.0: 3-Way File Merge & Conflict Guard, Checkpoints & Rollback, Liv
     fs.rmSync(peerStoreDir, { recursive: true, force: true });
   }
 });
+
+test('22. v1.0.1: Ollama NDJSON Streaming (thinking + content), Host-Shared Ollama for Remote Friends & Diagnostic Fetch Errors', async () => {
+  const { runRoomAi } = require('../out/ai.js');
+
+  const streamPayloads = [];
+  const ollamaMock = http.createServer((req, res) => {
+    if (req.url === '/api/tags') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ models: [{ name: 'qwen3.5:9b' }] }));
+      return;
+    }
+    if (req.url === '/api/chat' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        const body = JSON.parse(raw || '{}');
+        streamPayloads.push(body);
+        assert.equal(body.stream, true, 'Ollama loop must use stream: true to avoid cold-load fetch failed drops');
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(JSON.stringify({ message: { role: 'assistant', thinking: 'Checking user prompt...' } }) + '\n');
+        res.write(JSON.stringify({ message: { role: 'assistant', content: 'Hello ' } }) + '\n');
+        res.write(JSON.stringify({ message: { role: 'assistant', content: 'from streamed qwen3.5!' }, done: true, prompt_eval_count: 14, eval_count: 7 }) + '\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => ollamaMock.listen(0, '127.0.0.1', r));
+  const oPort = ollamaMock.address().port;
+
+  try {
+    const deltas = [];
+    const res = await runRoomAi({
+      model: {
+        id: 'ollama:qwen3.5:9b',
+        provider: 'ollama',
+        model: 'qwen3.5:9b',
+        label: 'Local Ollama · qwen3.5:9b',
+        mention: '@qwen3.5:9b',
+        ready: true,
+      },
+      roomName: 'OllamaTest',
+      folderPath: '',
+      branchName: 'main',
+      notes: '',
+      messages: [
+        {
+          id: 'm1',
+          roomId: 'r1',
+          channelId: 'general',
+          senderType: 'human',
+          senderId: 'u1',
+          senderName: 'Friend',
+          content: '@qwen3.5:9b say hi',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      secrets: emptySecrets(),
+      cfg: {
+        ollamaUrl: `http://127.0.0.1:${oPort}`,
+        lmStudioUrl: 'http://127.0.0.1:65530/v1',
+        customOpenAiUrl: '',
+        customOpenAiModel: '',
+        googleCloudProject: '',
+      },
+      catchUpMode: false,
+      allowAutoTools: false,
+      invokeTool: async () => ({ ok: false, output: '' }),
+      onStatus: () => {},
+      onStreamDelta: (d) => deltas.push(d),
+    });
+
+    assert.equal(res.content, 'Hello from streamed qwen3.5!');
+    assert.ok(deltas.length >= 2, 'Expected live streaming deltas');
+    assert.ok(res.thoughts.includes('Checking user prompt'), 'Expected thinking chunks to be preserved');
+    assert.equal(res.usage?.totalTokens, 21);
+
+    // Verify diagnostic network error when server is unreachable (never opaque bare "fetch failed")
+    await assert.rejects(
+      () =>
+        runRoomAi({
+          model: {
+            id: 'ollama:qwen3.5:9b',
+            provider: 'ollama',
+            model: 'qwen3.5:9b',
+            label: 'Local Ollama · qwen3.5:9b',
+            mention: '@qwen3.5:9b',
+            ready: true,
+          },
+          roomName: 'OllamaDown',
+          folderPath: '',
+          branchName: 'main',
+          notes: '',
+          messages: [
+            {
+              id: 'm2',
+              roomId: 'r1',
+              channelId: 'general',
+              senderType: 'human',
+              senderId: 'u1',
+              senderName: 'Friend',
+              content: '@qwen3.5:9b ping',
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          secrets: emptySecrets(),
+          cfg: {
+            ollamaUrl: 'http://127.0.0.1:65531',
+            lmStudioUrl: 'http://127.0.0.1:65530/v1',
+            customOpenAiUrl: '',
+            customOpenAiModel: '',
+            googleCloudProject: '',
+          },
+          catchUpMode: false,
+          allowAutoTools: false,
+          invokeTool: async () => ({ ok: false, output: '' }),
+          onStatus: () => {},
+        }),
+      /127\.0\.0\.1:65531/,
+    );
+  } finally {
+    await new Promise((r) => ollamaMock.close(r));
+  }
+});

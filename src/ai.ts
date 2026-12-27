@@ -1979,6 +1979,21 @@ export async function runGeminiLoop(opts: {
   };
 }
 
+function describeFetchError(err: unknown, endpoint: string): string {
+  const e = err as { name?: string; message?: string; cause?: { code?: string; message?: string; address?: string; port?: number } };
+  const baseMsg = e instanceof Error ? e.message : String(err);
+  const cause = e?.cause;
+  if (cause && (cause.code || cause.message)) {
+    const addr = cause.address ? ` (${cause.address}${cause.port ? `:${cause.port}` : ''})` : '';
+    const detail = [cause.code, cause.message].filter(Boolean).join(' - ');
+    return `${baseMsg}: ${detail}${addr} while calling ${endpoint}`;
+  }
+  if (/fetch failed/i.test(baseMsg)) {
+    return `${baseMsg} while calling ${endpoint} (check that the local server is running and reachable)`;
+  }
+  return baseMsg;
+}
+
 async function runOllamaLoop(opts: {
   baseUrl: string;
   modelId: string;
@@ -2004,34 +2019,105 @@ async function runOllamaLoop(opts: {
 
   for (let step = 0; step < 8; step += 1) {
     opts.onStatus('thinking', `Local ${opts.modelId} streaming...`);
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: opts.modelId, messages, stream: false, ...(tools ? { tools } : {}) }),
-      signal: opts.signal,
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: opts.modelId, messages, stream: true, ...(tools ? { tools } : {}) }),
+        signal: opts.signal,
+      });
+    } catch (err) {
+      if (opts.signal?.aborted || (err instanceof Error && /abort/i.test(err.name))) throw err;
+      throw new Error(describeFetchError(err, endpoint));
+    }
     if (!resp.ok) {
       throw new Error(formatApiError('Ollama', resp.status, await resp.text()));
     }
-    const data = (await resp.json()) as {
-      prompt_eval_count?: number;
-      eval_count?: number;
-      message?: {
-        role: string;
-        content?: string;
-        tool_calls?: Array<{ function?: { name: string; arguments?: unknown } }>;
+
+    // Stream NDJSON chunks so thinking/cold-loading models (like qwen3.5:9b) send headers immediately & never time out!
+    const contentParts: string[] = [];
+    const thinkingParts: string[] = [];
+    const toolCalls: Array<{ function?: { name: string; arguments?: unknown } }> = [];
+    let fullContent = '';
+
+    const handleLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      let chunk: {
+        error?: string;
+        prompt_eval_count?: number;
+        eval_count?: number;
+        message?: {
+          role?: string;
+          content?: string;
+          thinking?: string;
+          tool_calls?: Array<{ function?: { name: string; arguments?: unknown } }>;
+        };
       };
+      try {
+        chunk = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (chunk.error) {
+        throw new Error(`Ollama error: ${chunk.error}`);
+      }
+      if (typeof chunk.prompt_eval_count === 'number') promptTokens += chunk.prompt_eval_count;
+      if (typeof chunk.eval_count === 'number') completionTokens += chunk.eval_count;
+      const m = chunk.message;
+      if (!m) return;
+      if (m.thinking) {
+        thinkingParts.push(m.thinking);
+      }
+      if (m.content) {
+        contentParts.push(m.content);
+        fullContent += m.content;
+        opts.onStreamDelta?.(m.content, fullContent);
+      }
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        for (const tc of m.tool_calls) toolCalls.push(tc);
+      }
     };
-    promptTokens += Number(data.prompt_eval_count || 0);
-    completionTokens += Number(data.eval_count || 0);
-    const msg = data.message || { role: 'assistant', content: '' };
-    if (msg.content) opts.onStreamDelta?.(msg.content, msg.content);
+
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() || '';
+          for (const ln of lines) handleLine(ln);
+        }
+        buf += decoder.decode();
+        if (buf.trim()) handleLine(buf);
+      } catch (err) {
+        if (opts.signal?.aborted || (err instanceof Error && /abort/i.test(err.name))) throw err;
+        throw new Error(describeFetchError(err, endpoint));
+      }
+    } else {
+      const rawText = await resp.text();
+      for (const ln of rawText.split('\n')) handleLine(ln);
+    }
+
+    if (thinkingParts.length > 0) {
+      const compact = thinkingParts.join('').trim();
+      if (compact) opts.thoughts.push(compact.slice(0, 2000));
+    }
+    const msg: Record<string, unknown> = {
+      role: 'assistant',
+      content: fullContent,
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+    };
     messages.push(msg);
 
-    const calls = msg.tool_calls || [];
-    if (calls.length === 0) {
+    if (toolCalls.length === 0) {
       return {
-        content: (msg.content || '').trim() || 'Done.',
+        content: fullContent.trim() || 'Done.',
         thoughts: opts.thoughts.join('\n'),
         usage: {
           promptTokens,
@@ -2041,7 +2127,7 @@ async function runOllamaLoop(opts: {
         },
       };
     }
-    for (const tc of calls) {
+    for (const tc of toolCalls) {
       const name = tc.function?.name || '';
       let args: Record<string, unknown> = {};
       if (typeof tc.function?.arguments === 'string') {
