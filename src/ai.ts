@@ -2011,7 +2011,7 @@ async function runOllamaLoop(opts: {
     { role: 'system', content: opts.systemPrompt },
     ...opts.history.map((h) => ({ role: h.role, content: h.text })),
   ];
-  const tools = opts.hasFolder
+  let tools: Array<{ type: string; function: unknown }> | undefined = opts.hasFolder
     ? ROOM_TOOL_SPECS.map((fn) => ({ type: 'function', function: fn }))
     : undefined;
   let promptTokens = 0;
@@ -2030,6 +2030,21 @@ async function runOllamaLoop(opts: {
     } catch (err) {
       if (opts.signal?.aborted || (err instanceof Error && /abort/i.test(err.name))) throw err;
       throw new Error(describeFetchError(err, endpoint));
+    }
+    // Some Ollama models (or older builds) return HTTP 400 when `tools` is passed — auto-retry cleanly without tools!
+    if (!resp.ok && resp.status === 400 && tools) {
+      tools = undefined;
+      try {
+        resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: opts.modelId, messages, stream: true }),
+          signal: opts.signal,
+        });
+      } catch (err) {
+        if (opts.signal?.aborted || (err instanceof Error && /abort/i.test(err.name))) throw err;
+        throw new Error(describeFetchError(err, endpoint));
+      }
     }
     if (!resp.ok) {
       throw new Error(formatApiError('Ollama', resp.status, await resp.text()));
