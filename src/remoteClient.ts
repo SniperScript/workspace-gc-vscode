@@ -12,11 +12,14 @@ import type {
   RoomApproval,
   RoomArtifact,
   RoomBundle,
+  RoomCheckpointSummary,
   RoomStatus,
   RoomSummary,
   RoomTask,
   ScheduledPrompt,
+  SyncConflictRecord,
   SyncFilePayload,
+  TerminalRunCard,
   UserIdentity,
 } from './types';
 
@@ -555,6 +558,7 @@ export class RemoteRoomClient extends EventEmitter {
     thoughts?: string;
     toolEvents?: ChatMessage['toolEvents'];
     tokenUsage?: ChatMessage['tokenUsage'];
+    checkpoint?: RoomCheckpointSummary | null;
     clientMsgId?: string;
   }): Promise<ChatMessage> {
     const base = this.getActiveBaseUrl();
@@ -748,9 +752,36 @@ export class RemoteRoomClient extends EventEmitter {
     }
   }
 
-  sendActivity(filePath: string, line: number): void {
+  async postTerminalRun(
+    channelId: string,
+    terminalRun: TerminalRunCard,
+    clientMsgId?: string,
+    targetPrimary = false,
+  ): Promise<ChatMessage> {
+    const base = targetPrimary ? this.getPrimaryBaseUrl() : this.getActiveBaseUrl();
+    const token = targetPrimary ? this.record.memberToken : this.getActiveMemberToken();
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/terminal-run`,
+      {
+        method: 'POST',
+        headers: buildHeaders(token),
+        body: JSON.stringify({ channelId, terminalRun, clientMsgId }),
+      },
+      targetPrimary ? 1 : 3,
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Failed to post terminal run (${resp.status})`);
+    }
+    const data = (await resp.json()) as { message: ChatMessage };
+    this.mergeMessage(data.message);
+    this.emit('event', { type: 'message_created', message: data.message });
+    return data.message;
+  }
+
+  sendActivity(filePath: string, line: number, endLine?: number, column?: number): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'activity', filePath, line }));
+      this.ws.send(JSON.stringify({ type: 'activity', filePath, line, endLine, column }));
     }
   }
 
@@ -1052,7 +1083,9 @@ export class RemoteRoomClient extends EventEmitter {
     return (await resp.json()) as { revision: number; files: SyncFilePayload[] };
   }
 
-  async pushSyncBatch(files: SyncFilePayload[]): Promise<{ revision: number; written: string[]; deleted: string[] }> {
+  async pushSyncBatch(
+    files: SyncFilePayload[],
+  ): Promise<{ revision: number; written: string[]; deleted: string[]; merged?: string[]; conflicts?: SyncConflictRecord[] }> {
     const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/sync/push`,
@@ -1066,7 +1099,13 @@ export class RemoteRoomClient extends EventEmitter {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
       throw new Error(err.detail || `Push sync failed (${resp.status})`);
     }
-    return (await resp.json()) as { revision: number; written: string[]; deleted: string[] };
+    return (await resp.json()) as {
+      revision: number;
+      written: string[];
+      deleted: string[];
+      merged?: string[];
+      conflicts?: SyncConflictRecord[];
+    };
   }
 
   async updateRoomSettings(patch: {
@@ -1229,6 +1268,7 @@ export class RemoteRoomClient extends EventEmitter {
     thoughts?: string;
     toolEvents?: ChatMessage['toolEvents'];
     tokenUsage?: ChatMessage['tokenUsage'];
+    checkpoint?: RoomCheckpointSummary | null;
     clientMsgId?: string;
   }): Promise<ChatMessage> {
     const base = this.getPrimaryBaseUrl();

@@ -190,7 +190,38 @@ export interface PeerActivity {
   userName: string;
   filePath: string;
   line: number;
+  endLine?: number;
+  column?: number;
   updatedAt: string;
+}
+
+export interface TerminalRunCard {
+  id: string;
+  command: string;
+  cwdLabel: string;
+  output: string;
+  exitCode: number | null;
+  durationMs: number;
+  ranByName: string;
+  running?: boolean;
+}
+
+export interface RoomCheckpointSummary {
+  id: string;
+  roomKey: string;
+  label: string;
+  createdBy: string;
+  filePaths: string[];
+  manual?: boolean;
+  createdAt: string;
+}
+
+export interface SyncConflictRecord {
+  path: string;
+  localContent: string;
+  remoteContent: string;
+  mergedWithMarkers: string;
+  detectedAt: string;
 }
 
 export interface RoomTask {
@@ -229,6 +260,8 @@ export interface ChatMessage {
   poll?: ChatPoll | null;
   thoughts?: string;
   toolEvents?: ToolEventRecord[];
+  checkpoint?: RoomCheckpointSummary | null;
+  terminalRun?: TerminalRunCard | null;
   replyToId?: string | null;
   reactions?: Record<string, string[]>;
   pinned?: boolean;
@@ -296,6 +329,8 @@ export interface SyncFilePayload {
   encoding: 'utf8' | 'base64';
   deleted?: boolean;
   sha256?: string;
+  /** Optional common-ancestor UTF-8 content when pushing against a diverged remote hash */
+  baseContent?: string;
 }
 
 export interface SyncStatus {
@@ -385,6 +420,8 @@ export interface PendingOutboxItem {
   thoughts?: string;
   toolEvents?: ChatMessage['toolEvents'];
   tokenUsage?: ChatMessage['tokenUsage'];
+  checkpoint?: RoomCheckpointSummary | null;
+  terminalRun?: TerminalRunCard | null;
   isError?: boolean;
   createdAt: string;
 }

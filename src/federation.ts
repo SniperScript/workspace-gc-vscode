@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { EventEmitter } from 'events';
 import { CyberproofHostHub } from './hub';
+import { writeMergeBase } from './mergeEngine';
 import { performRemoteJoin, RemoteRoomClient } from './remoteClient';
 import { decodeInviteToken, encodeInviteToken } from './security';
 import { WorkspaceGcStore } from './store';
@@ -21,9 +22,12 @@ import type {
   ProjectSyncManifest,
   RoomApproval,
   RoomBundle,
+  RoomCheckpointSummary,
   RoomSummary,
   RoomTask,
+  SyncConflictRecord,
   SyncFilePayload,
+  TerminalRunCard,
   TunnelStatus,
   UserIdentity,
 } from './types';
@@ -40,6 +44,53 @@ export class FederationManager extends EventEmitter {
   private readonly remoteClients = new Map<string, RemoteRoomClient>();
   private readonly lastSyncedPathsByRoom = new Map<string, Set<string>>();
   private readonly reconcilingRooms = new Set<string>();
+  private readonly activeConflictsByRoom = new Map<string, SyncConflictRecord[]>();
+
+  getRoomConflicts(roomKey: string): SyncConflictRecord[] {
+    return this.activeConflictsByRoom.get(roomKey) || [];
+  }
+
+  private recordRoomConflicts(roomKey: string, incoming: SyncConflictRecord[]): void {
+    if (!incoming || incoming.length === 0) return;
+    const prev = this.activeConflictsByRoom.get(roomKey) || [];
+    const byPath = new Map<string, SyncConflictRecord>();
+    for (const c of prev) byPath.set(c.path, c);
+    for (const c of incoming) byPath.set(c.path, c);
+    const mergedList = Array.from(byPath.values());
+    this.activeConflictsByRoom.set(roomKey, mergedList);
+    this.emit('changed', roomKey, { type: 'sync_conflicts', conflicts: mergedList });
+  }
+
+  async resolveRoomConflict(
+    roomKey: string,
+    relPath: string,
+    choice: 'ours' | 'theirs' | 'markers',
+  ): Promise<void> {
+    const list = this.activeConflictsByRoom.get(roomKey) || [];
+    const found = list.find((c) => c.path === relPath);
+    if (!found) return;
+    const chosenText =
+      choice === 'ours'
+        ? found.localContent
+        : choice === 'theirs'
+          ? found.remoteContent
+          : found.mergedWithMarkers;
+    const localDir = roomKey.startsWith('local:')
+      ? this.store.getHostedRoom(roomKey.slice('local:'.length))?.folderPath || ''
+      : this.store.getJoinedRemoteRoom(roomKey)?.localFolderPath || '';
+    if (localDir && fs.existsSync(localDir)) {
+      writeJailedSyncPayloads(localDir, [{ path: relPath, content: chosenText, encoding: 'utf8' }]);
+      writeMergeBase(localDir, relPath, chosenText);
+    }
+    const remaining = list.filter((c) => c.path !== relPath);
+    this.activeConflictsByRoom.set(roomKey, remaining);
+    if (roomKey.startsWith('local:')) {
+      this.hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), [relPath]);
+    } else if (choice !== 'theirs') {
+      await this.syncPushRemoteRoom(roomKey, [relPath]).catch(() => {});
+    }
+    this.emit('changed', roomKey, { type: 'sync_conflicts', conflicts: remaining });
+  }
 
   constructor(
     public readonly store: WorkspaceGcStore,
@@ -530,6 +581,7 @@ export class FederationManager extends EventEmitter {
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
       tokenUsage?: ChatMessage['tokenUsage'];
+      checkpoint?: RoomCheckpointSummary | null;
     },
   ): Promise<ChatMessage> {
     const client = this.remoteClients.get(roomKey);
@@ -554,6 +606,7 @@ export class FederationManager extends EventEmitter {
         thoughts: payload.thoughts,
         toolEvents: payload.toolEvents,
         tokenUsage: payload.tokenUsage,
+        checkpoint: payload.checkpoint || null,
         isError: payload.isError,
         createdAt: nowIso,
       });
@@ -575,6 +628,7 @@ export class FederationManager extends EventEmitter {
       content: payload.content,
       thoughts: payload.thoughts || '',
       toolEvents: payload.toolEvents || [],
+      checkpoint: payload.checkpoint || null,
       replyToId: payload.replyToId || null,
       reactions: {},
       pinned: false,
@@ -631,15 +685,19 @@ export class FederationManager extends EventEmitter {
       if (!client.isUsingCoHost()) break;
       try {
         if (item.kind === 'user_message') {
-          await client.sendMessage(
-            item.content,
-            item.replyToId || null,
-            item.channelId || 'general',
-            item.senderName || me.name,
-            item.attachments || [],
-            item.preferredModelId,
-            item.id,
-          );
+          if (item.terminalRun) {
+            await client.postTerminalRun(item.channelId || 'general', item.terminalRun, item.id, false);
+          } else {
+            await client.sendMessage(
+              item.content,
+              item.replyToId || null,
+              item.channelId || 'general',
+              item.senderName || me.name,
+              item.attachments || [],
+              item.preferredModelId,
+              item.id,
+            );
+          }
         } else {
           await client.postAiReply({
             channelId: item.channelId || 'general',
@@ -651,6 +709,7 @@ export class FederationManager extends EventEmitter {
             thoughts: item.thoughts,
             toolEvents: item.toolEvents,
             tokenUsage: item.tokenUsage,
+            checkpoint: item.checkpoint || null,
             clientMsgId: item.id,
           });
         }
@@ -687,14 +746,18 @@ export class FederationManager extends EventEmitter {
         if (client.isUsingCoHost()) break;
         try {
           if (item.kind === 'user_message') {
-            await client.sendMessageToPrimary({
-              content: item.content,
-              replyToId: item.replyToId || null,
-              channelId: item.channelId || 'general',
-              attachments: item.attachments,
-              clientMsgId: item.id,
-              preferredModelId: item.preferredModelId,
-            });
+            if (item.terminalRun) {
+              await client.postTerminalRun(item.channelId || 'general', item.terminalRun, item.id, true);
+            } else {
+              await client.sendMessageToPrimary({
+                content: item.content,
+                replyToId: item.replyToId || null,
+                channelId: item.channelId || 'general',
+                attachments: item.attachments,
+                clientMsgId: item.id,
+                preferredModelId: item.preferredModelId,
+              });
+            }
           } else {
             await client.postAiReplyToPrimary({
               channelId: item.channelId || 'general',
@@ -706,6 +769,7 @@ export class FederationManager extends EventEmitter {
               thoughts: item.thoughts,
               toolEvents: item.toolEvents,
               tokenUsage: item.tokenUsage,
+              checkpoint: item.checkpoint || null,
               clientMsgId: item.id,
             });
           }
@@ -862,16 +926,115 @@ export class FederationManager extends EventEmitter {
     }
   }
 
-  sendActivity(roomKey: string, filePath: string, line = 1): void {
+  sendActivity(roomKey: string, filePath: string, line = 1, endLine?: number, column?: number): void {
     const clean = String(filePath || '').trim();
     const safeLine = Math.max(1, Math.floor(line || 1));
+    const safeEndLine = typeof endLine === 'number' ? Math.max(safeLine, Math.floor(endLine)) : undefined;
+    const safeColumn = typeof column === 'number' ? Math.max(1, Math.floor(column)) : undefined;
     if (!clean) return;
     if (roomKey.startsWith('local:')) {
       const me = this.getLocalUser();
-      this.hub.setPeerActivity(roomKey.slice('local:'.length), me.id, me.name, clean, safeLine);
+      this.hub.setPeerActivity(
+        roomKey.slice('local:'.length),
+        me.id,
+        me.name,
+        clean,
+        safeLine,
+        safeEndLine,
+        safeColumn,
+      );
       return;
     }
-    this.remoteClients.get(roomKey)?.sendActivity(clean, safeLine);
+    this.remoteClients.get(roomKey)?.sendActivity(clean, safeLine, safeEndLine, safeColumn);
+  }
+
+  async postTerminalRun(
+    roomKey: string,
+    channelId: string,
+    terminalRun: TerminalRunCard,
+  ): Promise<ChatMessage> {
+    const me = this.getLocalUser();
+    if (roomKey.startsWith('local:')) {
+      return this.hub.postTerminalRunAsUser(
+        roomKey.slice('local:'.length),
+        me.id,
+        channelId,
+        terminalRun,
+      );
+    }
+    const client = this.remoteClients.get(roomKey);
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!client || !rec) throw new Error('Remote Group Chat unavailable.');
+
+    const clientMsgId = `cli_term_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    const enqueueTerm = () => {
+      this.store.enqueueRemoteOutbox(roomKey, {
+        id: clientMsgId,
+        roomKey,
+        kind: 'user_message',
+        channelId,
+        content: `Ran \`${terminalRun.command}\` (exit ${terminalRun.exitCode ?? 'null'})`,
+        senderName: me.name,
+        terminalRun,
+        createdAt: nowIso,
+      });
+      const updatedRec = this.store.getJoinedRemoteRoom(roomKey);
+      if (updatedRec) client.updateRecord(updatedRec);
+    };
+    if (!client.isPrimaryConnected()) enqueueTerm();
+    if (!client.isConnected() && !client.isUsingCoHost()) {
+      const switched = await client.tryFailoverToCoHost().catch(() => false);
+      if (!switched) {
+        const offlineTermMsg: ChatMessage = {
+          id: clientMsgId,
+          roomId: rec.remoteRoomId,
+          channelId,
+          senderType: 'human',
+          senderId: rec.myRemoteUserId,
+          senderName: me.name,
+          content: `Ran \`${terminalRun.command}\` (exit ${terminalRun.exitCode ?? 'null'})`,
+          terminalRun,
+          reactions: {},
+          pinned: false,
+          clientMsgId,
+          pendingSync: true,
+          createdAt: nowIso,
+        };
+        client.appendLocalOfflineMessage(offlineTermMsg);
+        this.emit('changed', roomKey, { type: 'message_created', message: offlineTermMsg });
+        return offlineTermMsg;
+      }
+    }
+    try {
+      const posted = await client.postTerminalRun(channelId, terminalRun, clientMsgId, false);
+      if (client.isPrimaryConnected()) {
+        this.store.removeRemoteOutboxItem(roomKey, clientMsgId);
+        const updatedRec = this.store.getJoinedRemoteRoom(roomKey);
+        if (updatedRec) client.updateRecord(updatedRec);
+      }
+      return posted;
+    } catch {
+      enqueueTerm();
+      const offlineTermMsg: ChatMessage = {
+        id: clientMsgId,
+        roomId: rec.remoteRoomId,
+        channelId,
+        senderType: 'human',
+        senderId: rec.myRemoteUserId,
+        senderName: me.name,
+        content: `Ran \`${terminalRun.command}\` (exit ${terminalRun.exitCode ?? 'null'})`,
+        terminalRun,
+        reactions: {},
+        pinned: false,
+        clientMsgId,
+        pendingSync: true,
+        createdAt: nowIso,
+      };
+      client.appendLocalOfflineMessage(offlineTermMsg);
+      this.emit('changed', roomKey, { type: 'message_created', message: offlineTermMsg });
+      return offlineTermMsg;
+    }
   }
 
   async createTask(
@@ -1272,10 +1435,25 @@ export class FederationManager extends EventEmitter {
     if (curBatch.length > 0) batches.push(curBatch);
 
     let pulledCount = 0;
+    let mergedCount = 0;
+    const allConflicts: SyncConflictRecord[] = [];
     for (const chunk of batches) {
       const batch = await client.pullSyncBatch(chunk);
-      const res = writeJailedSyncPayloads(localDir, batch.files || []);
+      const res = writeJailedSyncPayloads(localDir, batch.files || [], {
+        enableThreeWayMerge: true,
+        oursLabel: 'yours (local)',
+        theirsLabel: 'team (remote)',
+      });
       pulledCount += res.written.length;
+      mergedCount += res.merged.length;
+      if (res.conflicts.length > 0) allConflicts.push(...res.conflicts);
+    }
+    if (allConflicts.length > 0) {
+      this.recordRoomConflicts(roomKey, allConflicts);
+    }
+    if (mergedCount > 0) {
+      // Push merged result back so Host & teammates receive our 3-way merged file too!
+      this.syncPushRemoteRoom(roomKey, undefined, localDir).catch(() => {});
     }
 
     let deletedCount = 0;
@@ -1379,13 +1557,32 @@ export class FederationManager extends EventEmitter {
 
     let pushedCount = 0;
     let deletedCount = 0;
+    let mergedOnHostCount = 0;
     let revision = manifest?.revision || 0;
+    const pushConflicts: SyncConflictRecord[] = [];
     try {
       for (const chunk of chunks) {
         const res = await client.pushSyncBatch(chunk);
         pushedCount += res.written.length;
         deletedCount += res.deleted.length;
+        mergedOnHostCount += res.merged?.length || 0;
         revision = res.revision;
+        const conflictPaths = new Set((res.conflicts || []).map((c) => c.path));
+        if (res.conflicts && res.conflicts.length > 0) {
+          pushConflicts.push(...res.conflicts);
+        }
+        for (const p of chunk) {
+          if (!p.deleted && p.encoding === 'utf8' && !conflictPaths.has(p.path)) {
+            writeMergeBase(localDir, p.path, p.content);
+          }
+        }
+      }
+      if (pushConflicts.length > 0) {
+        this.recordRoomConflicts(roomKey, pushConflicts);
+      }
+      if (mergedOnHostCount > 0) {
+        // Host auto-merged our edit with a teammate's edit — pull the combined file into localDir!
+        await this.syncPullRemoteRoom(roomKey, localDir).catch(() => {});
       }
       if (client.isPrimaryConnected()) {
         this.store.clearPendingFileChanges(roomKey);

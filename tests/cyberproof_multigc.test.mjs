@@ -2998,3 +2998,175 @@ test('20. v0.9.10: Host-Offline Continuity (Live Co-Host Failover, Multi-Peer Ch
     fs.rmSync(peerCProj, { recursive: true, force: true });
   }
 });
+
+test('21. v1.0.0: 3-Way File Merge & Conflict Guard, Checkpoints & Rollback, Live Terminal Cards, Follow Mode & Webview Contract', async () => {
+  const { threeWayMergeText, writeMergeBase } = require('../out/mergeEngine.js');
+  const {
+    capturePreState,
+    finalizeCheckpoint,
+    listCheckpoints,
+    getCheckpointDiffPreview,
+    rollbackCheckpoint,
+  } = require('../out/checkpoints.js');
+  const { writeJailedSyncPayloads } = require('../out/syncEngine.js');
+  const { buildChatWebviewHtml } = require('../out/webviewHtml.js');
+
+  // 1. Smart 3-Way Line Merge: non-overlapping edits merge cleanly!
+  const base = ['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7', 'L8', 'L9', 'L10'].join('\n');
+  const ours = ['L1', 'L2_OURS', 'L3', 'L4', 'L5', 'L6', 'L7', 'L8', 'L9', 'L10'].join('\n');
+  const theirs = ['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7', 'L8', 'L9_THEIRS', 'L10'].join('\n');
+  const cleanRes = threeWayMergeText(base, ours, theirs, { ours: 'Alice', theirs: 'Bob' });
+  assert.equal(cleanRes.clean, true);
+  assert.equal(cleanRes.conflictCount, 0);
+  assert.ok(cleanRes.mergedText.includes('L2_OURS') && cleanRes.mergedText.includes('L9_THEIRS'));
+
+  // Overlapping divergent edits flag a conflict with markers
+  const oursClash = ['L1', 'L2', 'L3', 'L4', 'L5_ALICE', 'L6', 'L7', 'L8', 'L9', 'L10'].join('\n');
+  const theirsClash = ['L1', 'L2', 'L3', 'L4', 'L5_BOB', 'L6', 'L7', 'L8', 'L9', 'L10'].join('\n');
+  const clashRes = threeWayMergeText(base, oursClash, theirsClash, { ours: 'Alice', theirs: 'Bob' });
+  assert.equal(clashRes.clean, false);
+  assert.equal(clashRes.conflictCount, 1);
+  assert.ok(clashRes.mergedText.includes('<<<<<<< Alice'));
+  assert.ok(clashRes.mergedText.includes('>>>>>>> Bob'));
+
+  // writeJailedSyncPayloads integrates 3-way merge & preserves local file on conflict!
+  const syncProj = mkTempDir('v100-merge');
+  const ckptProj = mkTempDir('v100-ckpt');
+  const hostStoreDir = mkTempDir('v100-host');
+  const peerStoreDir = mkTempDir('v100-peer');
+
+  const mkNode = (d) => {
+    const s = new WorkspaceGcStore(d);
+    const h = new CyberproofHostHub({
+      store: s,
+      preferredPort: 0,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: () => ({
+        ollamaUrl: 'http://127.0.0.1:65530',
+        lmStudioUrl: 'http://127.0.0.1:65530/v1',
+        customOpenAiUrl: '',
+        customOpenAiModel: '',
+        googleCloudProject: '',
+      }),
+      getRequireSelfApproval: () => false,
+      getLocalAiFullPerms: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    return { store: s, hub: h, fed: new FederationManager(s, h) };
+  };
+
+  const host = mkNode(hostStoreDir);
+  const peer = mkNode(peerStoreDir);
+
+  try {
+    const sharedFile = path.join(syncProj, 'shared.ts');
+    fs.writeFileSync(sharedFile, ours, 'utf8');
+    writeMergeBase(syncProj, 'shared.ts', base);
+
+    const mergedOut = writeJailedSyncPayloads(
+      syncProj,
+      [{ path: 'shared.ts', content: theirs, encoding: 'utf8' }],
+      { enableThreeWayMerge: true, oursLabel: 'host', theirsLabel: 'peer' },
+    );
+    assert.deepEqual(mergedOut.merged, ['shared.ts']);
+    assert.equal(mergedOut.conflicts.length, 0);
+    const onDiskMerged = fs.readFileSync(sharedFile, 'utf8');
+    assert.ok(onDiskMerged.includes('L2_OURS') && onDiskMerged.includes('L9_THEIRS'));
+
+    // Now test conflict guard (must NOT overwrite local disk file!)
+    fs.writeFileSync(sharedFile, oursClash, 'utf8');
+    writeMergeBase(syncProj, 'shared.ts', base);
+    const conflictOut = writeJailedSyncPayloads(
+      syncProj,
+      [{ path: 'shared.ts', content: theirsClash, encoding: 'utf8' }],
+      { enableThreeWayMerge: true, oursLabel: 'host', theirsLabel: 'peer' },
+    );
+    assert.equal(conflictOut.conflicts.length, 1);
+    assert.equal(fs.readFileSync(sharedFile, 'utf8'), oursClash, 'Local file must stay untouched on conflict');
+
+    // 2. Checkpoints & 1-Click Rollback
+    fs.writeFileSync(path.join(ckptProj, 'app.ts'), 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(ckptProj, 'legacy.ts'), 'export const old = true;\n', 'utf8');
+    const pre = capturePreState(ckptProj);
+
+    fs.writeFileSync(path.join(ckptProj, 'app.ts'), 'export const v = 999;\n', 'utf8');
+    fs.writeFileSync(path.join(ckptProj, 'extra.ts'), 'export const added = true;\n', 'utf8');
+    fs.rmSync(path.join(ckptProj, 'legacy.ts'));
+
+    const cp = finalizeCheckpoint({
+      folderPath: ckptProj,
+      roomKey: 'local:test',
+      label: 'Test AI Edit',
+      createdBy: 'Gemini Helium',
+      beforeMap: pre,
+    });
+    assert.ok(cp);
+    assert.equal(cp.filePaths.length, 3);
+    assert.equal(listCheckpoints(ckptProj).length, 1);
+    const preview = getCheckpointDiffPreview(ckptProj, cp.id);
+    assert.ok(preview.includes('modified: app.ts'));
+    assert.ok(preview.includes('created: extra.ts'));
+    assert.ok(preview.includes('deleted: legacy.ts'));
+
+    const rb = rollbackCheckpoint(ckptProj, cp.id);
+    assert.ok(rb.restored.includes('app.ts') && rb.restored.includes('legacy.ts'));
+    assert.ok(rb.removed.includes('extra.ts'));
+    assert.equal(fs.readFileSync(path.join(ckptProj, 'app.ts'), 'utf8'), 'export const v = 1;\n');
+    assert.equal(fs.readFileSync(path.join(ckptProj, 'legacy.ts'), 'utf8'), 'export const old = true;\n');
+    assert.equal(fs.existsSync(path.join(ckptProj, 'extra.ts')), false);
+
+    // 3. Terminal Run Card round-trip across Host <-> Remote Peer
+    await host.fed.initialize('HostOne');
+    await peer.fed.initialize('PeerTwo');
+    const room = host.fed.createHostedRoom({ name: 'V100-Room', folderPath: syncProj });
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), host.hub.getPort());
+    const joined = await peer.fed.joinRemoteRoomByToken(invite, 'PeerTwo');
+
+    const postedTerm = await peer.fed.postTerminalRun(joined.key, 'general', {
+      id: 'term_test_1',
+      command: 'npm test',
+      cwdLabel: 'v100-merge',
+      output: 'FAIL: assertion error on line 42',
+      exitCode: 1,
+      durationMs: 312,
+      ranByName: 'PeerTwo',
+    });
+    assert.equal(postedTerm.terminalRun?.exitCode, 1);
+    const hostTermMsg = host.store.listMessages(room.id).find((m) => m.terminalRun?.id === 'term_test_1');
+    assert.ok(hostTermMsg);
+    assert.equal(hostTermMsg.terminalRun?.command, 'npm test');
+
+    // 4. Webview UI contract + valid JS syntax + zero raw emojis
+    const html = buildChatWebviewHtml();
+    for (const token of [
+      'data-view-ckpt',
+      'data-rollback-ckpt',
+      'data-ask-ai-fix',
+      'data-follow-peer',
+      'data-jump-code',
+      'data-diff-code',
+      'data-apply-code',
+      'data-conflict-diff',
+      'btnRecap',
+      'btnRunCmd',
+      '/recap',
+      '/run',
+      '/checkpoint',
+      'term-card',
+    ]) {
+      assert.ok(html.includes(token), `Expected "${token}" in v1.0.0 webview HTML`);
+    }
+    const scriptMatches = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.ok(scriptMatches.length >= 1, 'Expected inline webview script');
+    // Ensure generated script compiles cleanly with zero syntax errors
+    new Function(scriptMatches.map((m) => m[1]).join('\n'));
+    assert.equal(/[\p{Extended_Pictographic}\u2600-\u27BF]/u.test(html), false, 'Webview HTML must contain zero raw emojis');
+  } finally {
+    await peer.fed.shutdown().catch(() => {});
+    await host.fed.shutdown().catch(() => {});
+    fs.rmSync(syncProj, { recursive: true, force: true });
+    fs.rmSync(ckptProj, { recursive: true, force: true });
+    fs.rmSync(hostStoreDir, { recursive: true, force: true });
+    fs.rmSync(peerStoreDir, { recursive: true, force: true });
+  }
+});

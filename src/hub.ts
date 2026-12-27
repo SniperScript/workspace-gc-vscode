@@ -12,6 +12,7 @@ import {
   type VsCodeLmBridge,
 } from './ai';
 import { buildToolPreview, executeRoomTool, READ_ONLY_TOOLS } from './executor';
+import { capturePreState, finalizeCheckpoint } from './checkpoints';
 import {
   constantTimeEqual,
   encodeInviteToken,
@@ -42,11 +43,13 @@ import type {
   ProviderSecrets,
   RoomApproval,
   RoomBundle,
+  RoomCheckpointSummary,
   RoomStatus,
   RoomSummary,
   RoomTask,
   ScheduledPrompt,
   SyncFilePayload,
+  TerminalRunCard,
   TunnelProviderName,
   TunnelStatus,
 } from './types';
@@ -505,6 +508,8 @@ export class CyberproofHostHub extends EventEmitter {
                     user?.name || 'Teammate',
                     typeof msg.filePath === 'string' ? msg.filePath : '',
                     typeof msg.line === 'number' ? msg.line : 1,
+                    typeof msg.endLine === 'number' ? msg.endLine : undefined,
+                    typeof msg.column === 'number' ? msg.column : undefined,
                   );
                 } else if (msg.type === 'cohost_register') {
                   const rawUrl = String(msg.url || '').trim().replace(/\/+$/, '');
@@ -752,7 +757,15 @@ export class CyberproofHostHub extends EventEmitter {
     return out;
   }
 
-  setPeerActivity(roomId: string, userId: string, userName: string, filePath: string, line: number): void {
+  setPeerActivity(
+    roomId: string,
+    userId: string,
+    userName: string,
+    filePath: string,
+    line: number,
+    endLine?: number,
+    column?: number,
+  ): void {
     let map = this.peerActivities.get(roomId);
     if (!map) {
       map = new Map();
@@ -762,17 +775,60 @@ export class CyberproofHostHub extends EventEmitter {
     if (!cleanFile) {
       map.delete(userId);
     } else {
+      const startLine = Math.max(1, Math.floor(line || 1));
       map.set(userId, {
         userId,
         userName,
         filePath: cleanFile,
-        line: Math.max(1, Math.floor(line || 1)),
+        line: startLine,
+        endLine: typeof endLine === 'number' ? Math.max(startLine, Math.floor(endLine)) : undefined,
+        column: typeof column === 'number' ? Math.max(1, Math.floor(column)) : undefined,
         updatedAt: new Date().toISOString(),
       });
     }
     const activities = this.getRoomPeerActivities(roomId);
     this.broadcastToRoom(roomId, { type: 'activity', roomId, activities });
     this.emit('room_event', roomId, { type: 'activity', activities });
+  }
+
+  postTerminalRunAsUser(
+    roomId: string,
+    verifiedUserId: string,
+    channelId: string,
+    card: TerminalRunCard,
+    clientMsgId?: string,
+  ): ChatMessage {
+    const room = this.opts.store.getHostedRoom(roomId);
+    if (!room) throw new Error('Group Chat not found.');
+    if (!room.members.includes(verifiedUserId) || room.revokedUserIds.includes(verifiedUserId)) {
+      throw new Error('Unauthorized sender for this Group Chat.');
+    }
+    if (!this.opts.store.canUserAccessChannel(roomId, channelId, verifiedUserId)) {
+      throw new Error('Forbidden: You are not a member of this sub-group channel.');
+    }
+    const sender = this.opts.store.getUser(verifiedUserId);
+    const safeCard: TerminalRunCard = {
+      id: String(card.id || makeId('term')).slice(0, 64),
+      command: String(card.command || '').slice(0, 600),
+      cwdLabel: String(card.cwdLabel || '').slice(0, 120),
+      output: String(card.output || '').slice(0, 24000),
+      exitCode: typeof card.exitCode === 'number' ? card.exitCode : null,
+      durationMs: Math.max(0, Number(card.durationMs || 0)),
+      ranByName: sender?.name || String(card.ranByName || 'Member'),
+      running: Boolean(card.running),
+    };
+    const msg = this.opts.store.addMessage(roomId, {
+      channelId,
+      senderType: 'human',
+      senderId: verifiedUserId,
+      senderName: sender?.name || 'Member',
+      content: `Ran \`${safeCard.command}\` (exit ${safeCard.exitCode ?? 'null'})`,
+      terminalRun: safeCard,
+      clientMsgId,
+    });
+    this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: msg });
+    this.emit('room_event', roomId, { type: 'message_created', message: msg });
+    return msg;
   }
 
   createTaskAsUser(roomId: string, userId: string, title: string, assignee?: string): RoomTask {
@@ -2078,6 +2134,8 @@ export class CyberproofHostHub extends EventEmitter {
       isCliDiskAgent && effectiveFolder
         ? buildProjectManifest(effectiveFolder, roomId, room.filesRevision || 1)
         : null;
+    const preCheckpointState =
+      effectiveFolder && fs.existsSync(effectiveFolder) ? capturePreState(effectiveFolder) : null;
 
     const otherMentions = room.aiModels
       .filter((m) => m.id !== model.id)
@@ -2200,6 +2258,17 @@ export class CyberproofHostHub extends EventEmitter {
       });
     }
 
+    const checkpoint =
+      preCheckpointState && effectiveFolder && fs.existsSync(effectiveFolder)
+        ? finalizeCheckpoint({
+            folderPath: effectiveFolder,
+            roomKey: `local:${roomId}`,
+            label: `${model.label} edit`,
+            createdBy: model.label,
+            beforeMap: preCheckpointState,
+          })
+        : null;
+
     const aiMsg = this.opts.store.addMessage(roomId, {
       channelId,
       senderType: 'ai',
@@ -2214,6 +2283,7 @@ export class CyberproofHostHub extends EventEmitter {
       replyToId: triggerMessageId || null,
       thoughts: aiRes.thoughts,
       toolEvents,
+      checkpoint,
     });
     this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: aiMsg });
 
@@ -2492,10 +2562,40 @@ export class CyberproofHostHub extends EventEmitter {
         content: String(body.content || ''),
         thoughts: String(body.thoughts || ''),
         toolEvents: Array.isArray(body.toolEvents) ? (body.toolEvents as []) : [],
+        checkpoint:
+          body.checkpoint && typeof body.checkpoint === 'object'
+            ? (body.checkpoint as RoomCheckpointSummary)
+            : null,
         clientMsgId: typeof body.clientMsgId === 'string' ? body.clientMsgId : undefined,
       });
       this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: aiMsg });
       sendJson(res, 200, { message: aiMsg });
+      return;
+    }
+
+    if (method === 'POST' && sub === 'terminal-run') {
+      const body = await readBodyLimited(req);
+      const channelId = typeof body.channelId === 'string' ? body.channelId : 'general';
+      if (!this.opts.store.canUserAccessChannel(roomId, channelId, claims.userId)) {
+        sendJson(res, 403, { detail: 'Forbidden: not a member of this sub-group.' });
+        return;
+      }
+      const rawCard =
+        body.terminalRun && typeof body.terminalRun === 'object'
+          ? (body.terminalRun as TerminalRunCard)
+          : null;
+      if (!rawCard || !rawCard.command) {
+        sendJson(res, 400, { detail: 'terminalRun payload with command is required.' });
+        return;
+      }
+      const termMsg = this.postTerminalRunAsUser(
+        roomId,
+        claims.userId,
+        channelId,
+        rawCard,
+        typeof body.clientMsgId === 'string' ? body.clientMsgId : undefined,
+      );
+      sendJson(res, 200, { message: termMsg });
       return;
     }
 
@@ -2532,6 +2632,7 @@ export class CyberproofHostHub extends EventEmitter {
             senderName: memberUser?.name || String(raw.senderName || 'Member'),
             content: String(raw.content || ''),
             attachments: sanitizeAttachments(raw.attachments),
+            terminalRun: raw.terminalRun || null,
             replyToId: typeof raw.replyToId === 'string' ? raw.replyToId : null,
             clientMsgId: dedupId,
             createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
@@ -2555,6 +2656,7 @@ export class CyberproofHostHub extends EventEmitter {
             content: String(raw.content || ''),
             thoughts: typeof raw.thoughts === 'string' ? raw.thoughts : '',
             toolEvents: Array.isArray(raw.toolEvents) ? raw.toolEvents : [],
+            checkpoint: raw.checkpoint || null,
             replyToId: typeof raw.replyToId === 'string' ? raw.replyToId : null,
             clientMsgId: dedupId,
             createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
@@ -2999,8 +3101,13 @@ export class CyberproofHostHub extends EventEmitter {
       const body = await readBodyLimited(req);
       const rawFiles = Array.isArray(body.files) ? (body.files as SyncFilePayload[]) : [];
       try {
+        const senderUser = this.opts.store.getUser(claims.userId);
         const result = await this.withFileLock(`${roomId}:__sync_batch__`, () =>
-          writeJailedSyncPayloads(room.folderPath, rawFiles),
+          writeJailedSyncPayloads(room.folderPath, rawFiles, {
+            enableThreeWayMerge: true,
+            oursLabel: 'host',
+            theirsLabel: senderUser?.name || 'teammate',
+          }),
         );
         const changed = [...result.written, ...result.deleted];
         if (room.isCoHostReplica && (result.written.length > 0 || result.deleted.length > 0)) {

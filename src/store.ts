@@ -1301,6 +1301,8 @@ export class WorkspaceGcStore {
       attachments?: ChatMessage['attachments'];
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
+      checkpoint?: ChatMessage['checkpoint'];
+      terminalRun?: ChatMessage['terminalRun'];
     },
   ): ChatMessage {
     if (!this.data.soloMessages[roomKey]) this.data.soloMessages[roomKey] = [];
@@ -1320,6 +1322,8 @@ export class WorkspaceGcStore {
       attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
       thoughts: input.thoughts || '',
       toolEvents: input.toolEvents || [],
+      checkpoint: input.checkpoint || null,
+      terminalRun: input.terminalRun || null,
       reactions: {},
       pinned: false,
       createdAt: new Date().toISOString(),
@@ -1409,6 +1413,8 @@ export class WorkspaceGcStore {
       poll?: ChatPoll | null;
       thoughts?: string;
       toolEvents?: ChatMessage['toolEvents'];
+      checkpoint?: ChatMessage['checkpoint'];
+      terminalRun?: ChatMessage['terminalRun'];
       replyToId?: string | null;
       clientMsgId?: string;
       createdAt?: string;
@@ -1438,6 +1444,8 @@ export class WorkspaceGcStore {
       poll: input.poll || null,
       thoughts: input.thoughts || '',
       toolEvents: input.toolEvents || [],
+      checkpoint: input.checkpoint || null,
+      terminalRun: input.terminalRun || null,
       replyToId: input.replyToId || null,
       reactions: {},
       pinned: false,

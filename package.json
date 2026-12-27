@@ -2,7 +2,7 @@
   "name": "workspace-gc",
   "displayName": "Workspace — Group Chat",
   "description": "Cyberproof multiplayer coding group chats inside VS Code — shared Local GPU AI, live file explorer, offline auto push/pull sync, concurrent multi-user rooms, WhatsApp admin, polls & Antigravity quota.",
-  "version": "0.9.10",
+  "version": "1.0.0",
   "publisher": "sniperscript",
   "license": "MIT",
   "repository": {
@@ -103,6 +103,16 @@
         "icon": "$(comment-discussion)"
       },
       {
+        "command": "workspaceGc.sendDiagnosticsToChat",
+        "title": "Group Chat: Send File Errors / Problems to Active Group Chat",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "workspaceGc.stopFollowingPeer",
+        "title": "Group Chat: Stop Following Teammate",
+        "icon": "$(eye-closed)"
+      },
+      {
         "command": "workspaceGc.leaveOrDeleteRoom",
         "title": "Group Chat: Leave or Delete Group Chat",
         "icon": "$(trash)"
@@ -197,7 +207,11 @@
         {
           "command": "workspaceGc.sendSelectionToChat",
           "when": "editorHasSelection",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "workspaceGc.sendDiagnosticsToChat",
+          "group": "navigation@2"
         }
       ]
     },
@@ -207,6 +221,12 @@
         "key": "ctrl+shift+g",
         "mac": "cmd+shift+g",
         "when": "editorHasSelection"
+      },
+      {
+        "command": "workspaceGc.sendDiagnosticsToChat",
+        "key": "ctrl+shift+e",
+        "mac": "cmd+shift+e",
+        "when": "editorTextFocus"
       }
     ],
     "configuration": {
@@ -329,7 +349,7 @@
     "build": "node esbuild.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test tests/cyberproof_multigc.test.mjs",
-    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-0.9.10.vsix"
+    "package": "node esbuild.mjs && npx --yes @vscode/vsce package --no-dependencies -o workspace-gc-1.0.0.vsix"
   },
   "dependencies": {
     "diff": "^7.0.0",

@@ -1358,6 +1358,112 @@ export function buildChatWebviewHtml(): string {
     .tool-trace summary::-webkit-details-marker { display: none; }
     .tool-trace summary:hover { color: var(--gc-fg); }
 
+    /* v1.0.0: Checkpoints, Terminal Run Cards, Conflict Guard, Recap & Follow */
+    .ckpt-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 7px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--gc-border) 80%, transparent);
+      background: color-mix(in srgb, var(--gc-card) 60%, transparent);
+      font-size: 0.78em;
+    }
+    .ckpt-bar strong { color: var(--gc-fg); font-weight: 600; }
+    .ckpt-list {
+      margin-top: 8px;
+      border-top: 1px solid color-mix(in srgb, var(--gc-border) 70%, transparent);
+      padding-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .term-card {
+      margin-top: 6px;
+      border-radius: 10px;
+      border: 1px solid color-mix(in srgb, var(--gc-border) 90%, transparent);
+      background: color-mix(in srgb, var(--gc-bg) 88%, #000 12%);
+      overflow: hidden;
+      font-size: 0.82em;
+    }
+    .term-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 10px;
+      background: color-mix(in srgb, var(--gc-card) 85%, transparent);
+      border-bottom: 1px solid color-mix(in srgb, var(--gc-border) 70%, transparent);
+      cursor: pointer;
+    }
+    .term-cmd { font-family: var(--vscode-editor-font-family, monospace); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .term-badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.75em;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .term-badge.ok { color: var(--gc-added); background: color-mix(in srgb, var(--gc-added) 16%, transparent); }
+    .term-badge.err { color: var(--gc-deleted); background: color-mix(in srgb, var(--gc-deleted) 16%, transparent); }
+    .term-out {
+      margin: 0;
+      padding: 8px 10px;
+      max-height: 220px;
+      overflow: auto;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 0.86em;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--gc-fg);
+    }
+    .term-foot {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      padding: 5px 8px;
+      border-top: 1px solid color-mix(in srgb, var(--gc-border) 60%, transparent);
+      background: color-mix(in srgb, var(--gc-card) 55%, transparent);
+    }
+    .conflict-banner {
+      margin: 6px 10px 0;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--gc-warn);
+      background: color-mix(in srgb, var(--gc-warn) 12%, var(--gc-card));
+      font-size: 0.82em;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .recap-card {
+      margin: 6px 10px 0;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--gc-accent);
+      background: color-mix(in srgb, var(--gc-accent) 9%, var(--gc-card));
+      font-size: 0.84em;
+    }
+    .radar-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .radar-follow-btn {
+      border: 1px solid color-mix(in srgb, var(--gc-border) 80%, transparent);
+      background: transparent;
+      color: var(--gc-muted);
+      border-radius: 999px;
+      padding: 2px 6px;
+      font-size: 0.72em;
+      cursor: pointer;
+    }
+    .radar-follow-btn:hover { color: var(--gc-fg); border-color: var(--gc-accent); }
+    .radar-follow-btn.active { color: var(--gc-bg); background: var(--gc-accent); border-color: var(--gc-accent); font-weight: 600; }
+
     /* Antigravity Model Picker Pill & Floating Model/Usage Popover */
     .model-picker-btn {
       display: inline-flex;
@@ -1706,6 +1812,7 @@ export function buildChatWebviewHtml(): string {
     let lastTypingSent = 0;
     let searchOpen = false;
     let searchQuery = '';
+    let recapDigest = null;
     let unreadByChannel = {};
     let seenMsgIds = new Set();
     let initializedSeenRoom = '';
@@ -1786,6 +1893,9 @@ export function buildChatWebviewHtml(): string {
       checklist: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M2.4 4.4l1.5 1.5 2.5-2.7M8.2 4.6h5.4M2.4 9.6l1.5 1.5 2.5-2.7M8.2 9.8h5.4M8.2 13h4"/>',
       radar: '<circle cx="8" cy="8" r="5.6" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path stroke="currentColor" stroke-width="1.4" stroke-linecap="round" d="M8 8l3.8-3.4"/>',
       delegate: '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" d="M3.2 3.4v4.4a2 2 0 0 0 2 2h7.2M9.8 7l2.8 2.8-2.8 2.8"/>',
+      eye: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/>',
+      history: '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M2.6 8a5.4 5.4 0 1 0 1.6-3.8L2.5 5.9M2.5 2.6v3.3h3.3M8 5v3.2l2.1 1.3"/>',
+      terminal: '<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M4.6 6.2L6.8 8l-2.2 1.8M8.2 9.8h3.2"/>',
       dot: '<circle cx="8" cy="8" r="3.2" fill="currentColor"/>',
     };
 
@@ -2073,16 +2183,34 @@ export function buildChatWebviewHtml(): string {
     function renderMarkdown(rawText) {
       const text = String(rawText || '');
       const parts = text.split(/(\`\`\`[\\s\\S]*?\`\`\`)/g);
-      return parts.map((part) => {
+      return parts.map((part, idx) => {
         if (part.startsWith('\`\`\`') && part.endsWith('\`\`\`')) {
           const inner = part.slice(3, -3);
           const nl = inner.indexOf('\\n');
           const lang = nl >= 0 ? inner.slice(0, nl).trim() : 'code';
           const code = nl >= 0 ? inner.slice(nl + 1) : inner;
           const b64 = btoa(unescape(encodeURIComponent(code)));
+          let fileRef = '';
+          let refStart = 0;
+          let refEnd = 0;
+          if (idx > 0) {
+            const prevTxt = String(parts[idx - 1] || '').trimEnd();
+            const fMatch = prevTxt.match(/\`([^\`\\n]+\\.[a-zA-Z0-9]{1,8})(?::(\\d+)(?:-(\\d+))?)?\`[\\s:]*$/);
+            if (fMatch) {
+              fileRef = fMatch[1];
+              refStart = fMatch[2] ? Number(fMatch[2]) : 0;
+              refEnd = fMatch[3] ? Number(fMatch[3]) : refStart;
+            }
+          }
+          const locAttrs = fileRef
+            ? ' data-file-ref="' + esc(fileRef) + '" data-line-start="' + refStart + '" data-line-end="' + refEnd + '"'
+            : '';
           return '<div class="code-wrap">'
-            + '<div class="code-head"><span>' + esc(lang || 'code') + '</span>'
+            + '<div class="code-head"><span>' + esc(fileRef ? fileRef + (refStart ? ':' + refStart + (refEnd > refStart ? '-' + refEnd : '') : '') + ' · ' + (lang || 'code') : (lang || 'code')) + '</span>'
             + '<div class="code-actions">'
+            + (fileRef ? '<button class="code-btn" data-jump-code="1"' + locAttrs + ' data-tip="Jump to file &amp; line in VS Code">Jump</button>' : '')
+            + (fileRef ? '<button class="code-btn" data-diff-code="' + b64 + '"' + locAttrs + ' data-tip="Preview diff against file on disk">Diff</button>' : '')
+            + (fileRef ? '<button class="code-btn" data-apply-code="' + b64 + '"' + locAttrs + ' data-tip="Apply snippet directly to file &amp; sync">Apply</button>' : '')
             + '<button class="code-btn" data-copy-code="' + b64 + '" data-tip="Copy code block">Copy</button>'
             + '<button class="code-btn" data-insert-code="' + b64 + '" data-tip="Insert at editor cursor">Insert</button>'
             + '<button class="code-btn" data-save-code="' + b64 + '" data-save-lang="' + esc(lang || '') + '" data-tip="Save directly as a file in your project">Save</button>'
@@ -2377,6 +2505,7 @@ export function buildChatWebviewHtml(): string {
           + '<button class="btn-sec" id="doUploadFolder" data-tip="Upload an entire local folder into ' + (activePeer ? esc(activePeer.userName) + '&#39;s shared folder' : 'the Host project folder') + '">' + ico('folder', 13) + ' Upload Folder</button>'
           + (!activePeer ? '<button class="btn-sec" id="doSyncPull" data-tip="Pull latest changes from Host">' + ico('download', 13) + ' Pull</button>' : '')
           + (!activePeer ? '<button class="btn-sec" id="doSyncPush" data-tip="Push your local edits to Host">' + ico('upload', 13) + ' Push</button>' : '')
+          + (!activePeer ? '<button class="btn-sec" id="doCreateCheckpoint" data-tip="Save a manual restore checkpoint of current files">' + ico('history', 13) + ' Checkpoint</button>' : '')
           + (!activePeer && mf && mf.hasGitRemote ? '<button class="btn-sec" id="doGitSync" data-tip="Git pull &amp; push remote repo">' + ico('git', 13) + ' Git Sync</button>' : '')
           + '<button class="btn-sec" id="doRefreshFiles" data-tip="Refresh file listing">' + ico('refresh', 13) + '</button>'
           + '</div>'
@@ -2402,6 +2531,22 @@ export function buildChatWebviewHtml(): string {
                 : (allFiles.length ? 'No matching files.' : 'Folder is empty — upload files or ask @local-coder to scaffold your project!'))
               + '</div>')
           + '</div>'
+          + (!activePeer && state.checkpoints && state.checkpoints.length
+            ? '<div class="ckpt-list">'
+              + '<div class="muted" style="font-weight:600;display:flex;align-items:center;gap:5px;">' + ico('history', 12) + ' Checkpoints (' + state.checkpoints.length + ')</div>'
+              + state.checkpoints.slice(0, 6).map((cp) =>
+                  '<div class="card-row" style="padding:5px 8px;">'
+                  + '<div style="min-width:0;flex:1;">'
+                  + '<div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(cp.label) + '</div>'
+                  + '<div class="muted" style="font-size:0.76em;">' + esc(cp.filePaths.length) + ' file(s) · ' + esc(fmtTime(cp.createdAt)) + '</div>'
+                  + '</div>'
+                  + '<div style="display:flex;gap:4px;flex-shrink:0;">'
+                  + '<button class="btn-sec" data-view-ckpt="' + esc(cp.id) + '" style="padding:2px 6px;font-size:0.75em;">Diff</button>'
+                  + '<button class="btn-sec" data-rollback-ckpt="' + esc(cp.id) + '" style="padding:2px 6px;font-size:0.75em;">Rollback</button>'
+                  + '</div></div>'
+                ).join('')
+              + '</div>'
+            : '')
           + '</div>';
       }
 
@@ -2930,6 +3075,36 @@ export function buildChatWebviewHtml(): string {
             ).join('') + '</div></details>'
           : '';
 
+        const checkpointHtml = m.checkpoint
+          ? '<div class="ckpt-bar">'
+            + ico('history', 12, 'color:var(--gc-link)')
+            + '<strong>Checkpoint</strong>'
+            + '<span class="muted">' + esc((m.checkpoint.filePaths || []).length) + ' file(s) changed</span>'
+            + '<button class="code-btn" data-view-ckpt="' + esc(m.checkpoint.id) + '" data-tip="Open Before vs After diff in VS Code">View Diff</button>'
+            + '<button class="code-btn" data-rollback-ckpt="' + esc(m.checkpoint.id) + '" data-tip="Restore files to before this AI edit &amp; sync">Rollback</button>'
+            + '</div>'
+          : '';
+
+        const tr = m.terminalRun;
+        const termFailed = Boolean(tr && tr.exitCode !== null && tr.exitCode !== 0);
+        const termB64 = tr ? btoa(unescape(encodeURIComponent('Fix this failing command \`' + tr.command + '\` (exit ' + tr.exitCode + '):\\n\`\`\`\\n' + String(tr.output || '').slice(-3000) + '\\n\`\`\`'))) : '';
+        const termCardHtml = tr
+          ? '<div class="term-card">'
+            + '<details ' + (termFailed ? 'open' : '') + '>'
+            + '<summary class="term-head">'
+            + '<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">' + ico('terminal', 13, 'color:var(--gc-link)') + '<span class="term-cmd">' + esc(tr.command) + '</span></span>'
+            + '<span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">'
+            + '<span class="muted" style="font-size:0.76em;">' + Math.round(Number(tr.durationMs || 0)) + 'ms</span>'
+            + '<span class="term-badge ' + (termFailed ? 'err' : 'ok') + '">EXIT ' + esc(tr.exitCode === null ? '?' : tr.exitCode) + '</span>'
+            + '</span></summary>'
+            + '<pre class="term-out">' + esc(tr.output || '(no output)') + '</pre>'
+            + '</details>'
+            + '<div class="term-foot">'
+            + '<button class="code-btn" data-copy-code="' + btoa(unescape(encodeURIComponent(String(tr.output || '')))) + '">Copy Log</button>'
+            + (termFailed ? '<button class="code-btn" style="color:var(--gc-link);border-color:var(--gc-accent);" data-ask-ai-fix="' + termB64 + '">' + ico('sparkle', 11) + ' Ask AI to Fix</button>' : '')
+            + '</div></div>'
+          : '';
+
         const senderProf = !isAi && !isMe ? getMemberProfile(m.senderId, m.senderName) : null;
         html += '<div class="msg-row ' + rowCls + '" data-msg-id="' + esc(m.id) + '">'
           + (!isMe
@@ -2956,8 +3131,9 @@ export function buildChatWebviewHtml(): string {
               + '</div>'
             : '')
           + (quoted ? '<div class="reply-quote" data-jump-msg="' + esc(quoted.id) + '" data-tip="Jump to original message"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
-          + (m.poll ? pollHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>')
+          + (m.poll ? pollHtml : (m.terminalRun ? termCardHtml : '<div class="msg-body">' + renderMarkdown(m.content) + '</div>'))
           + imgsHtml
+          + checkpointHtml
           + toolsHtml
           + '</div>'
           + '<div class="msg-actions ' + (rxEntries.length ? 'has-rx' : '') + '">'
@@ -3125,6 +3301,7 @@ export function buildChatWebviewHtml(): string {
         + '<button class="tbtn ' + (snowEnabled ? 'active' : '') + '" id="btnToggleSnow" data-tip="' + (snowEnabled ? 'Disable ambient snow' : 'Enable Antigravity snow') + '">' + ico('snowflake', 14) + '</button>'
         + (room ? '<button class="tbtn ' + (searchOpen ? 'active' : '') + '" id="btnToggleSearch" data-tip="Search messages in this channel (Ctrl+F)">' + ico('search', 14) + '</button>' : '')
         + (room ? '<button class="tbtn ' + (drawer === 'files' ? 'active' : '') + '" data-drawer="files" data-tip="Shared Project Files &amp; Offline Mirror Sync">' + ico('folder', 14) + ' Files' + (state.projectManifest && state.projectManifest.files ? ' (' + state.projectManifest.files.filter((f) => f.type === 'file').length + ')' : '') + '</button>' : '')
+        + (room ? '<button class="tbtn" id="btnRecap" data-tip="Show /recap digest of missed messages, files &amp; tasks">' + ico('history', 13) + ' Recap</button>' : '')
         + (room ? '<button class="tbtn ' + (drawer === 'tasks' ? 'active' : '') + '" id="btnTasks" data-drawer="tasks" data-tip="Shared Team Mission Board — assign tasks to teammates or AI &amp; 1-click Run">' + ico('checklist', 14) + ' Tasks' + (bundle && bundle.tasks && bundle.tasks.filter((t) => t.status !== 'done').length ? ' (' + bundle.tasks.filter((t) => t.status !== 'done').length + ')' : '') + '</button>' : '')
         + '<button class="tbtn quota-btn ' + (drawer === 'usage' ? 'active' : '') + '" data-drawer="usage" data-tip="Live Cross-Platform Antigravity Usage">'
         + ringSvg(quotaBadge.pct, quotaBadge.disabled, 16)
@@ -3160,7 +3337,7 @@ export function buildChatWebviewHtml(): string {
             : '')
           + '</div>';
 
-        // Live Multiplayer Coding Radar Strip (click any teammate's active file:line to jump straight there in VS Code!)
+        // Live Multiplayer Coding Radar Strip (Jump to file:line OR Follow teammate live!)
         const radarPeers = (room.peerActivities || []).filter((a) => a && a.userId !== state.myUserId && a.filePath);
         if (radarPeers.length) {
           html += '<div class="radar-bar">'
@@ -3168,12 +3345,47 @@ export function buildChatWebviewHtml(): string {
             + radarPeers.map((a) => {
                 const base = String(a.filePath || '').split(/[\\/]/).pop() || a.filePath;
                 const loc = base + (a.line ? ':' + a.line : '');
-                return '<button class="radar-chip" data-jump-peer-file="' + esc(a.filePath) + '" data-jump-peer-line="' + esc(a.line || 1) + '" data-tip="Click to jump to ' + esc(a.userName) + ' at ' + esc(a.filePath) + (a.line ? ':' + a.line : '') + '">'
+                const isFollowing = state.followingUserId === a.userId;
+                return '<span class="radar-item">'
+                  + '<button class="radar-chip" data-jump-peer-file="' + esc(a.filePath) + '" data-jump-peer-line="' + esc(a.line || 1) + '" data-tip="Click to jump to ' + esc(a.userName) + ' at ' + esc(a.filePath) + (a.line ? ':' + a.line : '') + '">'
                   + '<span class="dot"></span>'
                   + '<strong>' + esc(a.userName) + '</strong>'
                   + '<span class="mono muted">' + esc(loc) + '</span>'
-                  + '</button>';
+                  + '</button>'
+                  + '<button class="radar-follow-btn ' + (isFollowing ? 'active' : '') + '" data-follow-peer="' + esc(a.userId) + '" data-follow-name="' + esc(a.userName) + '" data-tip="' + (isFollowing ? 'Stop following ' + esc(a.userName) : 'Follow ' + esc(a.userName) + ' live across files') + '">' + (isFollowing ? 'Following' : 'Follow') + '</button>'
+                  + '</span>';
               }).join('')
+            + '</div>';
+        }
+
+        // Smart 3-Way Merge Conflict Guard Banner
+        const activeConflicts = state.syncConflicts || [];
+        if (activeConflicts.length) {
+          html += '<div class="conflict-banner">'
+            + '<div style="display:flex;align-items:center;gap:6px;font-weight:700;color:var(--gc-warn);">' + ico('warning', 13) + ' Sync Conflict Detected (' + activeConflicts.length + ' file' + (activeConflicts.length === 1 ? '' : 's') + ') — local copy kept safe</div>'
+            + activeConflicts.map((c) =>
+                '<div class="row-between" style="gap:6px;">'
+                + '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(c.path) + '</span>'
+                + '<span style="display:flex;gap:4px;flex-shrink:0;">'
+                + '<button class="code-btn" data-conflict-diff="' + esc(c.path) + '">Diff</button>'
+                + '<button class="code-btn" data-conflict-resolve="' + esc(c.path) + '" data-choice="ours">Keep Mine</button>'
+                + '<button class="code-btn" data-conflict-resolve="' + esc(c.path) + '" data-choice="theirs">Accept Team</button>'
+                + '<button class="code-btn" data-conflict-resolve="' + esc(c.path) + '" data-choice="markers">Markers</button>'
+                + '</span></div>'
+              ).join('')
+            + '</div>';
+        }
+
+        // Dismissible /recap Digest Card
+        if (recapDigest && recapDigest.roomKey === state.activeRoomKey) {
+          html += '<div class="recap-card">'
+            + '<div class="row-between" style="margin-bottom:6px;">'
+            + '<span style="display:inline-flex;align-items:center;gap:6px;font-weight:700;">' + ico('history', 13, 'color:var(--gc-link)') + ' Catch-Up Recap</span>'
+            + '<span style="display:flex;gap:4px;">'
+            + '<button class="code-btn" id="btnRecapAi">AI Summary</button>'
+            + '<button class="code-btn" id="btnCloseRecap">Close</button>'
+            + '</span></div>'
+            + '<div class="msg-body">' + renderMarkdown(recapDigest.markdown) + '</div>'
             + '</div>';
         }
       }
@@ -3383,6 +3595,7 @@ export function buildChatWebviewHtml(): string {
             : '')
           + '<button class="pill-mini" id="btnPickImage" data-tip="Attach image or screenshot (or press Ctrl+V)">' + ico('image', 12) + ' Image</button>'
           + '<button class="pill-mini" id="btnAddSel" data-tip="Insert code: editor selection, file, or blank block">' + ico('code', 12) + ' Code</button>'
+          + '<button class="pill-mini" id="btnRunCmd" data-tip="Run a command locally &amp; share live terminal output card (/run)">' + ico('terminal', 12) + ' Run</button>'
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="poll" data-tip="Create interactive group poll">' + ico('poll', 12) + ' Poll</button>' : '')
           + (state.activeChannelId !== 'solo' ? '<button class="pill-mini" data-drawer="schedule" data-tip="Schedule AI prompts">' + ico('clock', 12) + ' Schedule</button>' : '')
           + '</div>'
@@ -3419,6 +3632,10 @@ export function buildChatWebviewHtml(): string {
     }
 
     const SLASH_COMMANDS = [
+      { mention: '/recap', label: 'Instant catch-up digest of missed messages, files & tasks', provider: 'command' },
+      { mention: '/recap ai', label: 'Generate AI-summarized catch-up digest', provider: 'command' },
+      { mention: '/run', label: 'Run a project command & post a live shared terminal card (/run npm test)', provider: 'command' },
+      { mention: '/checkpoint', label: 'Save a manual rollback checkpoint of current project files', provider: 'command' },
       { mention: '/task', label: 'Add a shared Mission Board task (/task title) or open board', provider: 'command' },
       { mention: '/stop', label: 'Force-stop all ongoing AI tasks & stuck approvals', provider: 'command' },
       { mention: '/diff', label: 'Insert current unstaged Git diff into chat', provider: 'command' },
@@ -3540,6 +3757,25 @@ export function buildChatWebviewHtml(): string {
     function runSlashCommand(cmd) {
       const trimmed = String(cmd || '').trim();
       const clean = trimmed.toLowerCase();
+      if (clean === '/recap' || clean === '/recap ai') {
+        vscode.postMessage({ type: 'requestRecap', channelId: state.activeChannelId || 'general', useAi: clean === '/recap ai' });
+        return true;
+      }
+      if (clean === '/checkpoint') {
+        vscode.postMessage({ type: 'createManualCheckpoint' });
+        return true;
+      }
+      if (clean === '/run') {
+        vscode.postMessage({ type: 'runSharedTerminal', channelId: state.activeChannelId || 'general' });
+        return true;
+      }
+      if (clean.startsWith('/run ')) {
+        const cmdStr = trimmed.slice(5).trim();
+        if (cmdStr) {
+          vscode.postMessage({ type: 'runSharedTerminal', channelId: state.activeChannelId || 'general', command: cmdStr });
+          return true;
+        }
+      }
       if (clean === '/task') { drawer = 'tasks'; render(); return true; }
       if (clean.startsWith('/task ')) {
         const title = trimmed.slice(6).trim();
@@ -4465,6 +4701,80 @@ export function buildChatWebviewHtml(): string {
         });
       });
 
+      document.querySelectorAll('[data-follow-peer]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'toggleFollowPeer',
+            userId: btn.getAttribute('data-follow-peer'),
+            userName: btn.getAttribute('data-follow-name'),
+          });
+        });
+      });
+
+      // v1.0.0: Recap, Shared Terminal, Checkpoints, Code Jump/Diff/Apply & Conflict Guard
+      const btnRecap = document.getElementById('btnRecap');
+      if (btnRecap) btnRecap.addEventListener('click', () => vscode.postMessage({ type: 'requestRecap', channelId: state.activeChannelId || 'general', useAi: false }));
+      const btnRecapAi = document.getElementById('btnRecapAi');
+      if (btnRecapAi) btnRecapAi.addEventListener('click', () => vscode.postMessage({ type: 'requestRecap', channelId: state.activeChannelId || 'general', useAi: true }));
+      const btnCloseRecap = document.getElementById('btnCloseRecap');
+      if (btnCloseRecap) btnCloseRecap.addEventListener('click', () => { recapDigest = null; render(); });
+      const btnRunCmd = document.getElementById('btnRunCmd');
+      if (btnRunCmd) btnRunCmd.addEventListener('click', () => vscode.postMessage({ type: 'runSharedTerminal', channelId: state.activeChannelId || 'general' }));
+      const doCreateCheckpoint = document.getElementById('doCreateCheckpoint');
+      if (doCreateCheckpoint) doCreateCheckpoint.addEventListener('click', () => vscode.postMessage({ type: 'createManualCheckpoint' }));
+
+      document.querySelectorAll('[data-view-ckpt]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({ type: 'viewCheckpointDiff', checkpointId: btn.getAttribute('data-view-ckpt') }));
+      });
+      document.querySelectorAll('[data-rollback-ckpt]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({ type: 'rollbackCheckpoint', checkpointId: btn.getAttribute('data-rollback-ckpt'), channelId: state.activeChannelId || 'general' }));
+      });
+      document.querySelectorAll('[data-ask-ai-fix]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const txt = decodeURIComponent(escape(atob(btn.getAttribute('data-ask-ai-fix'))));
+          draftText = txt;
+          render();
+          const inp = document.getElementById('msgInput');
+          if (inp) { inp.value = txt; inp.focus(); }
+        });
+      });
+      document.querySelectorAll('[data-jump-code]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({
+          type: 'jumpToCodeLocation',
+          relPath: btn.getAttribute('data-file-ref'),
+          startLine: Number(btn.getAttribute('data-line-start') || '1'),
+          endLine: Number(btn.getAttribute('data-line-end') || '1'),
+        }));
+      });
+      document.querySelectorAll('[data-diff-code]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({
+          type: 'previewCodeBlockDiff',
+          relPath: btn.getAttribute('data-file-ref'),
+          startLine: Number(btn.getAttribute('data-line-start') || '0'),
+          endLine: Number(btn.getAttribute('data-line-end') || '0'),
+          code: decodeURIComponent(escape(atob(btn.getAttribute('data-diff-code')))),
+        }));
+      });
+      document.querySelectorAll('[data-apply-code]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({
+          type: 'applyCodeBlockToFile',
+          relPath: btn.getAttribute('data-file-ref'),
+          startLine: Number(btn.getAttribute('data-line-start') || '0'),
+          endLine: Number(btn.getAttribute('data-line-end') || '0'),
+          code: decodeURIComponent(escape(atob(btn.getAttribute('data-apply-code')))),
+        }));
+      });
+      document.querySelectorAll('[data-conflict-diff]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({ type: 'openConflictDiff', relPath: btn.getAttribute('data-conflict-diff') }));
+      });
+      document.querySelectorAll('[data-conflict-resolve]').forEach((btn) => {
+        btn.addEventListener('click', () => vscode.postMessage({
+          type: 'resolveConflict',
+          relPath: btn.getAttribute('data-conflict-resolve'),
+          choice: btn.getAttribute('data-choice'),
+        }));
+      });
+
       const doCreateTask = document.getElementById('doCreateTask');
       if (doCreateTask) {
         doCreateTask.addEventListener('click', () => {
@@ -4803,6 +5113,9 @@ export function buildChatWebviewHtml(): string {
           }
           updateStatusLineOnly();
         }
+      } else if (msg.type === 'recapDigest') {
+        recapDigest = msg.payload || null;
+        render();
       } else if (msg.type === 'appendDraft') {
         const inp = document.getElementById('msgInput');
         const cur = inp ? inp.value : draftText;

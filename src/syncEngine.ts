@@ -4,8 +4,18 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { getActiveBranch } from './executor';
+import {
+  CHECKPOINT_DIR,
+} from './checkpoints';
+import {
+  deleteMergeBase,
+  MERGE_BASE_DIR,
+  readMergeBase,
+  threeWayMergeText,
+  writeMergeBase,
+} from './mergeEngine';
 import { isSensitiveFilePath, resolveJailedPath } from './security';
-import type { ProjectFileEntry, ProjectSyncManifest, SyncFilePayload } from './types';
+import type { ProjectFileEntry, ProjectSyncManifest, SyncConflictRecord, SyncFilePayload } from './types';
 
 const SYNC_IGNORED_DIRS = new Set([
   '.git',
@@ -15,6 +25,8 @@ const SYNC_IGNORED_DIRS = new Set([
   '__pycache__',
   '.pytest_cache',
   '.workspace-worktrees',
+  CHECKPOINT_DIR,
+  MERGE_BASE_DIR,
   'dist',
   'out',
   '.next',
@@ -181,12 +193,15 @@ export function readJailedFileForSync(folderPath: string, relPath: string): Sync
 export function writeJailedSyncPayloads(
   folderPath: string,
   payloads: SyncFilePayload[],
-): { written: string[]; deleted: string[] } {
+  opts: { enableThreeWayMerge?: boolean; oursLabel?: string; theirsLabel?: string } = {},
+): { written: string[]; deleted: string[]; merged: string[]; conflicts: SyncConflictRecord[] } {
   if (!folderPath || !fs.existsSync(folderPath)) {
     throw new Error('No project folder bound.');
   }
   const written: string[] = [];
   const deleted: string[] = [];
+  const merged: string[] = [];
+  const conflicts: SyncConflictRecord[] = [];
 
   for (const item of payloads.slice(0, 120)) {
     const cleanRel = String(item.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
@@ -198,27 +213,71 @@ export function writeJailedSyncPayloads(
         fs.rmSync(target, { force: true });
         deleted.push(cleanRel);
       }
+      deleteMergeBase(folderPath, cleanRel);
       continue;
     }
 
-    const buf =
-      item.encoding === 'base64'
-        ? Buffer.from(String(item.content || ''), 'base64')
-        : Buffer.from(String(item.content || ''), 'utf8');
+    const isBase64 = item.encoding === 'base64';
+    const incomingText = isBase64 ? '' : String(item.content || '');
+    const buf = isBase64
+      ? Buffer.from(String(item.content || ''), 'base64')
+      : Buffer.from(incomingText, 'utf8');
     if (buf.length > MAX_SYNC_FILE_BYTES) continue;
 
-    // Skip identical write to prevent fs.watch echo loops
+    // Skip identical write to prevent fs.watch echo loops (and refresh merge base if missing)
     if (fs.existsSync(target) && fs.statSync(target).isFile()) {
-      const existingHash = sha256Buffer(fs.readFileSync(target));
-      if (existingHash === sha256Buffer(buf)) continue;
+      const existingBuf = fs.readFileSync(target);
+      const existingHash = sha256Buffer(existingBuf);
+      if (existingHash === sha256Buffer(buf)) {
+        if (!isBase64 && readMergeBase(folderPath, cleanRel) === null) {
+          writeMergeBase(folderPath, cleanRel, incomingText);
+        }
+        continue;
+      }
+
+      // Smart 3-Way Merge when both local disk and incoming payload diverged from common base!
+      if (opts.enableThreeWayMerge && !isBase64 && !isLikelyBinary(existingBuf)) {
+        const diskText = existingBuf.toString('utf8');
+        const baseText =
+          typeof item.baseContent === 'string'
+            ? item.baseContent
+            : readMergeBase(folderPath, cleanRel);
+        if (baseText !== null && baseText !== diskText && baseText !== incomingText) {
+          const mergeRes = threeWayMergeText(baseText, diskText, incomingText, {
+            ours: opts.oursLabel || 'local',
+            theirs: opts.theirsLabel || 'incoming',
+          });
+          if (mergeRes.clean) {
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, mergeRes.mergedText, 'utf8');
+            writeMergeBase(folderPath, cleanRel, mergeRes.mergedText);
+            written.push(cleanRel);
+            merged.push(cleanRel);
+            continue;
+          } else {
+            // Preserve local disk file intact instead of clobbering, and record conflict for diff resolution!
+            conflicts.push({
+              path: cleanRel,
+              localContent: diskText,
+              remoteContent: incomingText,
+              mergedWithMarkers: mergeRes.mergedText,
+              detectedAt: new Date().toISOString(),
+            });
+            continue;
+          }
+        }
+      }
     }
 
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, buf);
+    if (!isBase64) {
+      writeMergeBase(folderPath, cleanRel, incomingText);
+    }
     written.push(cleanRel);
   }
 
-  return { written, deleted };
+  return { written, deleted, merged, conflicts };
 }
 
 export function diffProjectManifests(
@@ -336,8 +395,22 @@ export function collectLocalPayloadsForPush(
       }
       if (!fs.statSync(full).isFile()) continue;
       const payload = readJailedFileForSync(localFolderPath, cleanRel);
-      if (remoteHashes.get(cleanRel) !== payload.sha256) {
+      const remoteHash = remoteHashes.get(cleanRel);
+      if (remoteHash !== payload.sha256) {
+        if (payload.encoding === 'utf8') {
+          const baseText = readMergeBase(localFolderPath, cleanRel);
+          if (
+            baseText !== null &&
+            baseText.length <= 256_000 &&
+            remoteHash &&
+            sha256Buffer(Buffer.from(baseText, 'utf8')) !== remoteHash
+          ) {
+            payload.baseContent = baseText;
+          }
+        }
         out.push(payload);
+      } else if (payload.encoding === 'utf8' && readMergeBase(localFolderPath, cleanRel) === null) {
+        writeMergeBase(localFolderPath, cleanRel, payload.content);
       }
     } catch {
       // skip invalid file

@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -28,6 +28,14 @@ import {
   downloadVsixToDir,
   type GithubReleaseUpdateInfo,
 } from './autoUpdater';
+import {
+  capturePreState,
+  createManualCheckpoint,
+  finalizeCheckpoint,
+  getCheckpointFiles,
+  listCheckpoints,
+  rollbackCheckpoint,
+} from './checkpoints';
 import { executeRoomTool, READ_ONLY_TOOLS } from './executor';
 import { FederationManager } from './federation';
 import { CyberproofHostHub } from './hub';
@@ -36,6 +44,7 @@ import {
   getLocalAiRuntimeStatus,
   type LocalAiRuntimeStatus,
 } from './localAiRuntime';
+import { writeMergeBase } from './mergeEngine';
 import { isSensitiveFilePath, resolveJailedPath } from './security';
 import { WorkspaceGcStore } from './store';
 import {
@@ -50,11 +59,13 @@ import { RoomsTreeProvider } from './treeView';
 import type {
   AiModelDescriptor,
   ChatAttachment,
+  PeerActivity,
   ProjectSyncManifest,
   ProviderSecrets,
   ResolvedVsCodeTheme,
   RoomApproval,
   SyncStatus,
+  TerminalRunCard,
   TunnelProviderName,
 } from './types';
 import { buildChatWebviewHtml } from './webviewHtml';
@@ -1129,6 +1140,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         localFolder && fs.existsSync(localFolder)
           ? buildProjectManifest(localFolder, roomKey, bundle?.room.filesRevision || 1)
           : null;
+      const preCheckpointState =
+        localFolder && fs.existsSync(localFolder) ? capturePreState(localFolder) : null;
 
       const combinedNotes =
         channelId === 'solo' && soloCrossGroupCtx
@@ -1300,6 +1313,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         });
       }
 
+      const checkpoint =
+        preCheckpointState && localFolder && fs.existsSync(localFolder)
+          ? finalizeCheckpoint({
+              folderPath: localFolder,
+              roomKey,
+              label: `${picked.label} edit`,
+              createdBy: picked.label,
+              beforeMap: preCheckpointState,
+            })
+          : null;
+
       if (channelId === 'solo') {
         store.addSoloMessage(roomKey, {
           senderType: 'ai',
@@ -1312,6 +1336,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           content: aiRes.content,
           thoughts: aiRes.thoughts,
           toolEvents,
+          checkpoint,
         });
       } else {
         await federation.postRemoteAiReply(roomKey, {
@@ -1323,6 +1348,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           thoughts: aiRes.thoughts,
           toolEvents,
           tokenUsage: aiRes.usage,
+          checkpoint,
         });
       }
       await broadcastAllSurfaces(false);
@@ -1380,6 +1406,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       ? await discoverModels(secrets, readAiConfig(), vsCodeLmBridge, forceRefresh)
       : undefined;
 
+    const mirrorPathForTarget = targetKey ? getLocalFolderForRoom(targetKey) : '';
+    const roomCheckpoints =
+      mirrorPathForTarget && fs.existsSync(mirrorPathForTarget)
+        ? listCheckpoints(mirrorPathForTarget).slice(0, 15)
+        : [];
+    const roomConflicts = targetKey ? federation.getRoomConflicts(targetKey) : [];
+
     surface.webview.postMessage({
       type: 'state',
       payload: {
@@ -1392,7 +1425,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         localAiStatus: cachedLocalAiStatus,
         projectManifest: targetKey ? manifestByRoom.get(targetKey) || null : null,
         syncStatus: targetKey ? syncStatusByRoom.get(targetKey) || null : null,
-        localMirrorPath: targetKey ? getLocalFolderForRoom(targetKey) : '',
+        localMirrorPath: mirrorPathForTarget,
+        checkpoints: roomCheckpoints,
+        syncConflicts: roomConflicts,
+        followingUserId,
         myUserId: targetKey ? federation.getMyUserIdForRoom(targetKey) : federation.getLocalUser().id,
         localUser: federation.getLocalUser(),
         bundle,
@@ -1511,6 +1547,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       );
       return;
     }
+    if (ev && ev.type === 'activity') {
+      if (roomKey === activeRoomKey && Array.isArray(ev.activities)) {
+        renderPeerEditorDecorations(ev.activities as PeerActivity[], roomKey, true);
+      }
+    }
     if (ev && ev.type === 'message_created' && ev.message && typeof ev.message === 'object') {
       handleIncomingUnreadMessage(roomKey, ev.message as Record<string, unknown>);
     }
@@ -1519,6 +1560,355 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   federation.on('tunnel_changed', () => {
     broadcastAllSurfaces(false).catch(() => {});
   });
+
+  // --- v1.0.0: Live Collaborator Editor Gutter Decorations & "Follow Teammate" Camera ---
+  const peerPalette = ['#22d3ee', '#34d399', '#fbbf24', '#a78bfa', '#fb7185', '#38bdf8'];
+  const peerDecorationTypes = peerPalette.map((hex) =>
+    vscode.window.createTextEditorDecorationType({
+      isWholeLine: true,
+      backgroundColor: `${hex}14`,
+      borderWidth: '0 0 0 3px',
+      borderStyle: 'solid',
+      borderColor: hex,
+      overviewRulerColor: hex,
+      overviewRulerLane: vscode.OverviewRulerLane.Right,
+    }),
+  );
+  let followingUserId: string | null = null;
+  let followingUserName = '';
+  let lastFollowedTargetSig = '';
+  const followStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 98);
+  followStatusItem.command = 'workspaceGc.stopFollowingPeer';
+  const updateFollowStatusItem = () => {
+    if (followingUserId) {
+      followStatusItem.text = `$(eye) Following ${followingUserName || 'Teammate'}`;
+      followStatusItem.tooltip = 'Click to stop following teammate cursor';
+      followStatusItem.show();
+    } else {
+      followStatusItem.hide();
+    }
+  };
+  context.subscriptions.push(followStatusItem, ...peerDecorationTypes);
+
+  const hashPeerColorIdx = (uid: string): number => {
+    let h = 0;
+    for (let i = 0; i < uid.length; i += 1) h = (h * 31 + uid.charCodeAt(i)) >>> 0;
+    return h % peerDecorationTypes.length;
+  };
+
+  let latestActivitiesCache: PeerActivity[] = [];
+  const renderPeerEditorDecorations = (
+    activities: PeerActivity[],
+    roomKey: string,
+    triggerFollowJump = false,
+  ) => {
+    latestActivitiesCache = activities;
+    const roomFolder = getLocalFolderForRoom(roomKey) || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+    const myId = roomKey ? federation.getMyUserIdForRoom(roomKey) : federation.getLocalUser().id;
+    const others = activities.filter((a) => a.userId && a.userId !== myId && a.filePath);
+
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (editor.document.uri.scheme !== 'file' || !roomFolder) {
+        for (const dt of peerDecorationTypes) editor.setDecorations(dt, []);
+        continue;
+      }
+      const rel = path.relative(roomFolder, editor.document.uri.fsPath).replace(/\\/g, '/');
+      const buckets: vscode.DecorationOptions[][] = peerDecorationTypes.map(() => []);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        for (const act of others) {
+          if (act.filePath.replace(/\\/g, '/') !== rel) continue;
+          const idx = hashPeerColorIdx(act.userId);
+          const color = peerPalette[idx];
+          const maxLine = Math.max(0, editor.document.lineCount - 1);
+          const startL = Math.min(maxLine, Math.max(0, (act.line || 1) - 1));
+          const endL = Math.min(maxLine, Math.max(startL, (act.endLine || act.line || 1) - 1));
+          const lineRange = new vscode.Range(startL, 0, endL, editor.document.lineAt(endL).text.length);
+          const rangeLabel = endL > startL ? `L${startL + 1}-${endL + 1}` : `L${startL + 1}`;
+          buckets[idx].push({
+            range: lineRange,
+            hoverMessage: new vscode.MarkdownString(`**${act.userName}** is editing \`${act.filePath}\` (${rangeLabel})`),
+            renderOptions: {
+              after: {
+                contentText: `  [${act.userName} ${rangeLabel}]`,
+                color,
+                fontStyle: 'italic',
+              },
+            },
+          });
+        }
+      }
+      for (let i = 0; i < peerDecorationTypes.length; i += 1) {
+        editor.setDecorations(peerDecorationTypes[i], buckets[i]);
+      }
+    }
+
+    if (triggerFollowJump && followingUserId && roomFolder && fs.existsSync(roomFolder)) {
+      const targetAct = others.find((a) => a.userId === followingUserId);
+      if (targetAct) {
+        const sig = `${targetAct.filePath}:${targetAct.line}`;
+        if (sig !== lastFollowedTargetSig) {
+          lastFollowedTargetSig = sig;
+          try {
+            const full = resolveJailedPath(roomFolder, targetAct.filePath);
+            if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+              vscode.workspace.openTextDocument(full).then((doc) => {
+                const pos = new vscode.Position(Math.max(0, (targetAct.line || 1) - 1), Math.max(0, (targetAct.column || 1) - 1));
+                vscode.window.showTextDocument(doc, {
+                  viewColumn: vscode.ViewColumn.One,
+                  preserveFocus: true,
+                  preview: true,
+                  selection: new vscode.Range(pos, pos),
+                }).then((ed) => {
+                  ed.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+                }, () => {});
+              }, () => {});
+            }
+          } catch {
+            // ignore unmapped peer file
+          }
+        }
+      }
+    }
+  };
+
+  // --- v1.0.0: Shared Live Terminal Runner (/run <cmd>) & /recap Missed-Activity Digest ---
+  const lastRecapAtByRoom = new Map<string, string>();
+  const stripAnsi = (s: string): string =>
+    s.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '').replace(/\r\n/g, '\n');
+
+  const runSharedTerminalCommand = async (
+    roomKey: string,
+    channelId: string,
+    rawCommand: string,
+    surface: BoundWebviewSurface,
+  ) => {
+    const command = String(rawCommand || '').trim();
+    if (!command) return;
+    if (!vscode.workspace.isTrusted) {
+      surface.webview.postMessage({
+        type: 'toast',
+        message: 'Workspace must be Trusted in VS Code to run shared terminal commands.',
+      });
+      return;
+    }
+    const cwd =
+      getLocalFolderForRoom(roomKey) ||
+      vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ||
+      os.homedir();
+    const cwdLabel = path.basename(cwd) || cwd;
+    const me = federation.getLocalUser();
+    const runId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const streamId = `term_stream_${runId}`;
+    const startedAt = Date.now();
+
+    const emitLiveTerm = (txt: string, done: boolean) => {
+      const formatted = `Running \`${command}\` in \`${cwdLabel}\`...\n\`\`\`text\n${txt.slice(-4000)}\n\`\`\``;
+      surface.webview.postMessage({
+        type: 'streamDelta',
+        payload: {
+          roomKey,
+          channelId,
+          streamId,
+          senderName: `${me.name} (Terminal)`,
+          text: done ? '' : formatted,
+          done,
+        },
+      });
+      if (channelId !== 'solo' && !roomKey.startsWith('local:')) {
+        federation.sendRemoteAiStream(roomKey, {
+          channelId,
+          streamId,
+          senderName: `${me.name} (Terminal)`,
+          text: done ? '' : formatted,
+          done,
+        });
+      }
+    };
+
+    emitLiveTerm('(starting process...)', false);
+    const result = await new Promise<{ output: string; exitCode: number | null }>((resolve) => {
+      let buf = '';
+      let settled = false;
+      let lastStream = 0;
+      const child = spawn(command, { cwd, shell: true, windowsHide: true });
+      const timer = setTimeout(() => {
+        if (!settled) {
+          buf += '\n[Timed out after 60s]';
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+        }
+      }, 60_000);
+      const onChunk = (chunk: Buffer) => {
+        const clean = stripAnsi(chunk.toString('utf8'));
+        if (buf.length < 24_000) {
+          buf = (buf + clean).slice(0, 24_000);
+        }
+        const now = Date.now();
+        if (now - lastStream >= 140) {
+          lastStream = now;
+          emitLiveTerm(buf, false);
+        }
+      };
+      child.stdout?.on('data', onChunk);
+      child.stderr?.on('data', onChunk);
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        resolve({ output: `${buf}\n${err.message}`.trim(), exitCode: 1 });
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        resolve({ output: buf.trim() || '(no output)', exitCode: code });
+      });
+    });
+
+    emitLiveTerm('', true);
+    const card: TerminalRunCard = {
+      id: runId,
+      command,
+      cwdLabel,
+      output: result.output,
+      exitCode: result.exitCode,
+      durationMs: Date.now() - startedAt,
+      ranByName: me.name,
+      running: false,
+    };
+    if (channelId === 'solo') {
+      store.addSoloMessage(roomKey, {
+        senderType: 'human',
+        senderId: me.id,
+        senderName: me.name,
+        content: `Ran \`${command}\` (exit ${result.exitCode ?? 'null'})`,
+        terminalRun: card,
+      });
+    } else {
+      await federation.postTerminalRun(roomKey, channelId, card);
+    }
+    await broadcastAllSurfaces(false);
+  };
+
+  const buildAndSendRecap = async (
+    roomKey: string,
+    channelId: string,
+    useAi: boolean,
+    surface: BoundWebviewSurface,
+  ) => {
+    const bundle = await federation.getRoomBundle(roomKey, false);
+    if (!bundle) return;
+    const prevCutoff = lastRecapAtByRoom.get(roomKey) || '';
+    const allChanMsgs =
+      channelId === 'solo'
+        ? store.listSoloMessages(roomKey)
+        : (bundle.messages || []).filter((m) => (m.channelId || 'general') === channelId);
+    const recentMsgs = prevCutoff
+      ? allChanMsgs.filter((m) => m.createdAt > prevCutoff)
+      : allChanMsgs.slice(-25);
+    const targetMsgs = recentMsgs.length > 0 ? recentMsgs : allChanMsgs.slice(-15);
+
+    const meName = federation.getLocalUser().name.toLowerCase();
+    const mentionsOfMe = targetMsgs.filter((m) => m.content.toLowerCase().includes(`@${meName}`));
+    const aiRuns = targetMsgs.filter((m) => m.senderType === 'ai');
+    const termRuns = targetMsgs.filter((m) => Boolean(m.terminalRun));
+    const scopeKey = channelId === 'solo' ? `solo:${roomKey}` : `${roomKey}:${channelId}`;
+    const mem = store.refreshChannelMemoryFromMessages(scopeKey, allChanMsgs);
+    const recentFacts = (mem.fileFacts || []).slice(-12);
+    const localDir = getLocalFolderForRoom(roomKey);
+    const ckpts = localDir && fs.existsSync(localDir) ? listCheckpoints(localDir).slice(0, 5) : [];
+    const tasks = bundle.tasks || [];
+    const openTasks = tasks.filter((t) => t.status !== 'done');
+    const doneTasks = tasks.filter((t) => t.status === 'done');
+
+    const lines: string[] = [];
+    lines.push(`### Recap for #${bundle.room.name} (${channelId === 'solo' ? 'Private Solo' : '#' + channelId})`);
+    lines.push(
+      `- **Activity Window:** ${targetMsgs.length} message(s), ${aiRuns.length} AI reply/replies, ${termRuns.length} terminal run(s)` +
+        (mentionsOfMe.length > 0 ? `, **${mentionsOfMe.length} mention(s) of you**` : ''),
+    );
+    if (recentFacts.length > 0) {
+      lines.push(
+        `- **Files Touched:** ` +
+          recentFacts.map((f) => `\`${f.path}\` (${f.action} by ${f.by})`).join(', '),
+      );
+    }
+    if (ckpts.length > 0) {
+      lines.push(
+        `- **Recent Checkpoints:** ` +
+          ckpts.map((c) => `**${c.label}** (${c.filePaths.length} file(s))`).join(' | '),
+      );
+    }
+    if (tasks.length > 0) {
+      lines.push(
+        `- **Mission Board:** ${openTasks.length} open (${openTasks.slice(0, 4).map((t) => `\`${t.title}\` [${t.status}]`).join(', ') || 'none'}), ${doneTasks.length} completed`,
+      );
+    }
+    const highlights = targetMsgs
+      .filter((m) => m.senderType !== 'system')
+      .slice(-6)
+      .map((m) => `  - **${m.senderName}:** ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`);
+    if (highlights.length > 0) {
+      lines.push(`- **Recent Highlights:**\n${highlights.join('\n')}`);
+    }
+
+    if (useAi && targetMsgs.length > 0) {
+      try {
+        const secrets = await readSecrets();
+        const ready = (await discoverModels(secrets, readAiConfig(), vsCodeLmBridge)).filter((m) => m.ready);
+        const picked = ready[0];
+        if (picked) {
+          surface.webview.postMessage({ type: 'toast', message: `Generating AI recap with ${picked.label}...` });
+          const aiSummary = await runRoomAi({
+            model: picked,
+            roomName: bundle.room.name,
+            folderPath: localDir,
+            branchName: bundle.room.branchName || 'main',
+            notes: 'Produce a concise 4-bullet developer catch-up summary of key decisions, code edits, and next steps. Do not call any tools.',
+            messages: [
+              ...targetMsgs.slice(-20),
+              {
+                id: 'recap_req',
+                roomId: bundle.room.id,
+                channelId,
+                senderType: 'human',
+                senderId: federation.getLocalUser().id,
+                senderName: federation.getLocalUser().name,
+                content: 'Summarize what happened in this channel, what files changed, and any blockers or action items in 4 short bullets.',
+                createdAt: new Date().toISOString(),
+              },
+            ],
+            secrets,
+            cfg: readAiConfig(),
+            catchUpMode: true,
+            allowAutoTools: false,
+            vsCodeLm: vsCodeLmBridge,
+            onStatus: () => {},
+            invokeTool: async () => ({ ok: false, output: 'Read-only recap.' }),
+          });
+          if (aiSummary.content) {
+            lines.push(`\n**AI Executive Digest (${picked.label}):**\n${aiSummary.content.trim()}`);
+          }
+        }
+      } catch {
+        // Keep deterministic digest if AI call fails
+      }
+    }
+
+    lastRecapAtByRoom.set(roomKey, new Date().toISOString());
+    surface.webview.postMessage({
+      type: 'recapDigest',
+      payload: {
+        roomKey,
+        channelId,
+        markdown: lines.join('\n'),
+        generatedAt: new Date().toISOString(),
+      },
+    });
+  };
 
   let lastRadarSentAt = 0;
   let lastRadarSig = '';
@@ -1529,18 +1919,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const fsPath = ed.document.uri.fsPath;
     const rel = path.relative(roomFolder, fsPath).replace(/\\/g, '/');
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
-    const line = (ed.selection?.active?.line ?? 0) + 1;
-    const sig = `${activeRoomKey}|${rel}|${line}`;
+    const startLine = (ed.selection?.start?.line ?? 0) + 1;
+    const endLine = (ed.selection?.end?.line ?? startLine - 1) + 1;
+    const col = (ed.selection?.active?.character ?? 0) + 1;
+    const sig = `${activeRoomKey}|${rel}|${startLine}:${endLine}`;
     const now = Date.now();
     if (sig === lastRadarSig && now - lastRadarSentAt < 15_000) return;
-    if (now - lastRadarSentAt < 2500 && sig.startsWith(`${activeRoomKey}|${rel}|`)) return;
+    if (now - lastRadarSentAt < 1800 && sig.startsWith(`${activeRoomKey}|${rel}|`)) return;
     lastRadarSentAt = now;
     lastRadarSig = sig;
-    federation.sendActivity(activeRoomKey, rel, line);
+    federation.sendActivity(activeRoomKey, rel, startLine, endLine, col);
   };
 
   context.subscriptions.push(
     vscode.window.onDidChangeActiveColorTheme(() => broadcastTheme()),
+    vscode.window.onDidChangeVisibleTextEditors(() => {
+      if (activeRoomKey && latestActivitiesCache.length > 0) {
+        renderPeerEditorDecorations(latestActivitiesCache, activeRoomKey, false);
+      }
+    }),
     vscode.window.onDidChangeActiveTextEditor((ed) => {
       if (ed && ed.document.uri.scheme === 'file') {
         lastActiveTextEditor = ed;
@@ -2179,6 +2576,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           );
         } else if (msg.type === 'sendMessage' && roomKey) {
           const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          const rawText = String(msg.content || '').trim();
+          // v1.0.0 Slash Commands: `/recap [ai]` and `/run <command>`
+          if (/^\/recap(?:\s+(ai))?$/i.test(rawText)) {
+            const wantsAi = /^\/recap\s+ai$/i.test(rawText);
+            await buildAndSendRecap(roomKey, chId, wantsAi, surface);
+            return;
+          }
+          const runMatch = rawText.match(/^\/run\s+([\s\S]+)$/i);
+          if (runMatch) {
+            runSharedTerminalCommand(roomKey, chId, runMatch[1], surface).catch((err) => {
+              surface.webview.postMessage({
+                type: 'toast',
+                message: `Terminal run error: ${err instanceof Error ? err.message : String(err)}`,
+              });
+            });
+            return;
+          }
           const attachments = Array.isArray(msg.attachments) ? (msg.attachments as ChatAttachment[]) : [];
           const preferredModelId = typeof msg.preferredModelId === 'string' ? msg.preferredModelId : undefined;
           if (chId === 'solo') {
@@ -2668,6 +3082,226 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           } catch {
             vscode.window.showInformationMessage('Copied prompt to clipboard.');
           }
+        } else if (msg.type === 'requestRecap' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          await buildAndSendRecap(roomKey, chId, Boolean(msg.useAi), surface);
+        } else if (msg.type === 'runSharedTerminal' && roomKey) {
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          const cmdInput =
+            typeof msg.command === 'string' && msg.command.trim()
+              ? msg.command.trim()
+              : await vscode.window.showInputBox({
+                  title: 'Run Shared Project Command',
+                  prompt: 'Executes in your bound project folder and posts a live output card to this channel',
+                  placeHolder: 'npm test',
+                });
+          if (cmdInput) {
+            runSharedTerminalCommand(roomKey, chId, cmdInput, surface).catch(() => {});
+          }
+        } else if (msg.type === 'toggleFollowPeer') {
+          const targetId = String(msg.userId || '').trim();
+          const targetName = String(msg.userName || 'Teammate').trim();
+          if (!targetId || followingUserId === targetId) {
+            followingUserId = null;
+            followingUserName = '';
+            lastFollowedTargetSig = '';
+          } else {
+            followingUserId = targetId;
+            followingUserName = targetName;
+            lastFollowedTargetSig = '';
+            if (roomKey && latestActivitiesCache.length > 0) {
+              renderPeerEditorDecorations(latestActivitiesCache, roomKey, true);
+            }
+          }
+          updateFollowStatusItem();
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'createManualCheckpoint' && roomKey) {
+          const localDir = getLocalFolderForRoom(roomKey);
+          if (!localDir || !fs.existsSync(localDir)) {
+            throw new Error('Bind or sync a project folder first to create a checkpoint.');
+          }
+          const labelInput = await vscode.window.showInputBox({
+            title: 'Create Project Checkpoint',
+            placeHolder: 'Before refactoring auth middleware',
+            value: `Checkpoint ${new Date().toLocaleTimeString()}`,
+          });
+          if (!labelInput) return;
+          const created = createManualCheckpoint({
+            folderPath: localDir,
+            roomKey,
+            label: labelInput,
+            createdBy: federation.getLocalUser().name,
+          });
+          if (!created) throw new Error('Project folder has no trackable files yet.');
+          surface.webview.postMessage({
+            type: 'toast',
+            message: `Saved checkpoint "${created.label}" (${created.filePaths.length} files).`,
+          });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'viewCheckpointDiff' && roomKey) {
+          const localDir = getLocalFolderForRoom(roomKey);
+          const ckptId = String(msg.checkpointId || '');
+          if (!localDir || !ckptId) return;
+          const files = getCheckpointFiles(localDir, ckptId);
+          if (files.length === 0) {
+            throw new Error('Checkpoint files are only stored on the machine where the checkpoint was created.');
+          }
+          let target = files[0];
+          if (files.length > 1) {
+            const picked = await vscode.window.showQuickPick(
+              files.map((f) => ({
+                label: f.path,
+                description: f.before === null ? 'created' : f.after === null ? 'deleted' : 'modified',
+                file: f,
+              })),
+              { title: `Inspect Checkpoint Diff (${files.length} files)` },
+            );
+            if (!picked) return;
+            target = picked.file;
+          }
+          const leftUri = vscode.Uri.parse(`${diffScheme}:/checkpoint-before/${encodeURIComponent(ckptId)}/${target.path}`);
+          const rightUri = vscode.Uri.parse(`${diffScheme}:/checkpoint-after/${encodeURIComponent(ckptId)}/${target.path}`);
+          diffProvider.setDocument(leftUri, target.before ?? '');
+          diffProvider.setDocument(rightUri, target.after ?? '');
+          await vscode.commands.executeCommand(
+            'vscode.diff',
+            leftUri,
+            rightUri,
+            `${target.path} (Before <-> After Checkpoint)`,
+          );
+        } else if (msg.type === 'rollbackCheckpoint' && roomKey) {
+          const localDir = getLocalFolderForRoom(roomKey);
+          const ckptId = String(msg.checkpointId || '');
+          if (!localDir || !ckptId) return;
+          const confirm = await vscode.window.showWarningMessage(
+            'Roll back project files to before this checkpoint and sync to the group?',
+            { modal: true },
+            'Rollback Files',
+          );
+          if (confirm !== 'Rollback Files') return;
+          suppressWatchUntil.set(roomKey, Date.now() + 3000);
+          const res = rollbackCheckpoint(localDir, ckptId);
+          for (const p of res.restored) {
+            try {
+              const full = resolveJailedPath(localDir, p);
+              if (fs.existsSync(full)) writeMergeBase(localDir, p, fs.readFileSync(full, 'utf8'));
+            } catch {
+              // ignore binary
+            }
+          }
+          if (roomKey.startsWith('local:')) {
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), res.restored, res.removed);
+          } else {
+            await federation.syncPushRemoteRoom(roomKey, res.restored, localDir, res.removed).catch(() => {});
+          }
+          await refreshManifestAndSync(roomKey, false);
+          const chId = String(msg.channelId || getActiveChannel(roomKey) || 'general');
+          if (chId !== 'solo') {
+            await federation
+              .sendMessage(
+                roomKey,
+                `Rolled back checkpoint \`${ckptId}\` (${res.restored.length} restored, ${res.removed.length} removed).`,
+                null,
+                chId,
+                [],
+              )
+              .catch(() => {});
+          }
+          surface.webview.postMessage({
+            type: 'toast',
+            message: `Rolled back ${res.restored.length} file(s) and removed ${res.removed.length} created file(s).`,
+          });
+          await broadcastAllSurfaces(false);
+        } else if (msg.type === 'jumpToCodeLocation' && roomKey) {
+          const rawRef = String(msg.relPath || '').trim();
+          const localDir = getLocalFolderForRoom(roomKey) || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          if (!rawRef || !localDir) return;
+          const cleanPath = rawRef.replace(/:\d+(?:-\d+)?$/, '');
+          const startL = Math.max(1, Number(msg.startLine || 1));
+          const endL = Math.max(startL, Number(msg.endLine || startL));
+          const full = resolveJailedPath(localDir, cleanPath);
+          if (!fs.existsSync(full)) throw new Error(`File not found in room folder: ${cleanPath}`);
+          const doc = await vscode.workspace.openTextDocument(full);
+          const sPos = new vscode.Position(Math.min(doc.lineCount - 1, startL - 1), 0);
+          const eLineIdx = Math.min(doc.lineCount - 1, endL - 1);
+          const ePos = new vscode.Position(eLineIdx, doc.lineAt(eLineIdx).text.length);
+          const ed = await vscode.window.showTextDocument(doc, {
+            viewColumn: vscode.ViewColumn.One,
+            selection: new vscode.Range(sPos, ePos),
+          });
+          ed.revealRange(new vscode.Range(sPos, ePos), vscode.TextEditorRevealType.InCenter);
+        } else if (msg.type === 'previewCodeBlockDiff' && roomKey) {
+          const rawRef = String(msg.relPath || '').trim().replace(/:\d+(?:-\d+)?$/, '');
+          const snippetCode = String(msg.code || '');
+          const localDir = getLocalFolderForRoom(roomKey) || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          if (!rawRef || !localDir) return;
+          const full = resolveJailedPath(localDir, rawRef);
+          const currentText = fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : '';
+          let proposedText = snippetCode;
+          const startL = Number(msg.startLine || 0);
+          const endL = Number(msg.endLine || 0);
+          if (currentText && startL >= 1 && endL >= startL) {
+            const lines = currentText.replace(/\r\n/g, '\n').split('\n');
+            if (startL <= lines.length + 1) {
+              lines.splice(startL - 1, Math.max(0, endL - startL + 1), ...snippetCode.replace(/\r\n/g, '\n').split('\n'));
+              proposedText = lines.join('\n');
+            }
+          }
+          const leftUri = vscode.Uri.parse(`${diffScheme}:/code-current/${rawRef}`);
+          const rightUri = vscode.Uri.parse(`${diffScheme}:/code-proposed/${rawRef}`);
+          diffProvider.setDocument(leftUri, currentText);
+          diffProvider.setDocument(rightUri, proposedText);
+          await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, `${rawRef} (Current <-> Chat Snippet)`);
+        } else if (msg.type === 'applyCodeBlockToFile' && roomKey) {
+          const rawRef = String(msg.relPath || '').trim().replace(/:\d+(?:-\d+)?$/, '');
+          const snippetCode = String(msg.code || '');
+          const localDir = getLocalFolderForRoom(roomKey) || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          if (!rawRef || !localDir) throw new Error('Bind a project folder before applying code blocks.');
+          const full = resolveJailedPath(localDir, rawRef);
+          const currentText = fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : '';
+          let nextText = snippetCode;
+          const startL = Number(msg.startLine || 0);
+          const endL = Number(msg.endLine || 0);
+          if (currentText && startL >= 1 && endL >= startL) {
+            const lines = currentText.replace(/\r\n/g, '\n').split('\n');
+            if (startL <= lines.length + 1) {
+              lines.splice(startL - 1, Math.max(0, endL - startL + 1), ...snippetCode.replace(/\r\n/g, '\n').split('\n'));
+              nextText = lines.join('\n');
+            }
+          }
+          suppressWatchUntil.set(roomKey, Date.now() + 2500);
+          writeJailedSyncPayloads(localDir, [{ path: rawRef, content: nextText, encoding: 'utf8' }]);
+          writeMergeBase(localDir, rawRef, nextText);
+          if (roomKey.startsWith('local:')) {
+            hub.notifyHostedFilesChanged(roomKey.slice('local:'.length), [rawRef]);
+          } else {
+            await federation.syncPushRemoteRoom(roomKey, [rawRef], localDir).catch(() => {});
+          }
+          await refreshManifestAndSync(roomKey, false);
+          const doc = await vscode.workspace.openTextDocument(full);
+          await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One });
+          surface.webview.postMessage({ type: 'toast', message: `Applied snippet to ${rawRef} & synced!` });
+        } else if (msg.type === 'openConflictDiff' && roomKey) {
+          const relPath = String(msg.relPath || '');
+          const conflict = federation.getRoomConflicts(roomKey).find((c) => c.path === relPath);
+          if (!conflict) return;
+          const leftUri = vscode.Uri.parse(`${diffScheme}:/conflict-local/${relPath}`);
+          const rightUri = vscode.Uri.parse(`${diffScheme}:/conflict-remote/${relPath}`);
+          diffProvider.setDocument(leftUri, conflict.localContent);
+          diffProvider.setDocument(rightUri, conflict.remoteContent);
+          await vscode.commands.executeCommand(
+            'vscode.diff',
+            leftUri,
+            rightUri,
+            `Conflict: ${relPath} (Yours <-> Teammate)`,
+          );
+        } else if (msg.type === 'resolveConflict' && roomKey) {
+          const relPath = String(msg.relPath || '');
+          const choice = msg.choice === 'ours' || msg.choice === 'theirs' ? msg.choice : 'markers';
+          await federation.resolveRoomConflict(roomKey, relPath, choice);
+          await refreshManifestAndSync(roomKey, false);
+          await broadcastAllSurfaces(false);
+          surface.webview.postMessage({ type: 'toast', message: `Resolved conflict on ${relPath} (${choice}).` });
         }
       } catch (err) {
         surface.webview.postMessage({
@@ -2982,16 +3616,116 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await broadcastAllSurfaces(true);
     }),
 
+    vscode.commands.registerCommand('workspaceGc.stopFollowingPeer', async () => {
+      followingUserId = null;
+      followingUserName = '';
+      lastFollowedTargetSig = '';
+      updateFollowStatusItem();
+      await broadcastAllSurfaces(false);
+    }),
+
     vscode.commands.registerCommand('workspaceGc.sendSelectionToChat', async () => {
-      const ed = vscode.window.activeTextEditor;
+      const ed = vscode.window.activeTextEditor || lastActiveTextEditor;
       if (!ed) return;
       const sel = ed.document.getText(ed.selection);
       if (!sel) return;
-      const rel = vscode.workspace.asRelativePath(ed.document.uri);
-      const snippet = `\`${rel}\`\n\`\`\`${ed.document.languageId}\n${sel}\n\`\`\``;
-      await vscode.commands.executeCommand('workspaceGc.chatView.focus');
+      const roomFolder = activeRoomKey ? getLocalFolderForRoom(activeRoomKey) : '';
+      const rel =
+        roomFolder && ed.document.uri.fsPath.startsWith(path.resolve(roomFolder) + path.sep)
+          ? path.relative(roomFolder, ed.document.uri.fsPath).replace(/\\/g, '/')
+          : vscode.workspace.asRelativePath(ed.document.uri).replace(/\\/g, '/');
+      const startL = ed.selection.start.line + 1;
+      const endL = ed.selection.end.line + 1;
+      const rangeTag = endL > startL ? `${rel}:${startL}-${endL}` : `${rel}:${startL}`;
+      const diags = vscode.languages
+        .getDiagnostics(ed.document.uri)
+        .filter(
+          (d) =>
+            (d.severity === vscode.DiagnosticSeverity.Error ||
+              d.severity === vscode.DiagnosticSeverity.Warning) &&
+            d.range.end.line >= ed.selection.start.line &&
+            d.range.start.line <= ed.selection.end.line,
+        )
+        .slice(0, 6);
+      const diagLines =
+        diags.length > 0
+          ? '\nDiagnostics:\n' +
+            diags
+              .map(
+                (d) =>
+                  `- [${d.severity === vscode.DiagnosticSeverity.Error ? 'Error' : 'Warn'} L${d.range.start.line + 1}] ${d.message}`,
+              )
+              .join('\n')
+          : '';
+      const snippet = `\`${rangeTag}\`\n\`\`\`${ed.document.languageId}\n${sel}\n\`\`\`${diagLines}`;
+      await vscode.commands.executeCommand('workspaceGc.chatView.focus').then(undefined, () => {});
       for (const s of surfaces) {
-        if (!s.pinnedRoomKey) s.webview.postMessage({ type: 'appendDraft', text: snippet });
+        if (!s.pinnedRoomKey || s.pinnedRoomKey === activeRoomKey) {
+          s.webview.postMessage({ type: 'appendDraft', text: snippet });
+        }
+      }
+    }),
+
+    vscode.commands.registerCommand('workspaceGc.sendDiagnosticsToChat', async () => {
+      const ed = vscode.window.activeTextEditor || lastActiveTextEditor;
+      const targetUri = ed?.document.uri;
+      let entries: Array<{ uri: vscode.Uri; diags: vscode.Diagnostic[] }> = [];
+      if (targetUri) {
+        const fileDiags = vscode.languages
+          .getDiagnostics(targetUri)
+          .filter(
+            (d) =>
+              d.severity === vscode.DiagnosticSeverity.Error ||
+              d.severity === vscode.DiagnosticSeverity.Warning,
+          );
+        if (fileDiags.length > 0) entries.push({ uri: targetUri, diags: fileDiags.slice(0, 6) });
+      }
+      if (entries.length === 0) {
+        entries = vscode.languages
+          .getDiagnostics()
+          .map(([uri, ds]) => ({
+            uri,
+            diags: ds.filter(
+              (d) =>
+                d.severity === vscode.DiagnosticSeverity.Error ||
+                d.severity === vscode.DiagnosticSeverity.Warning,
+            ),
+          }))
+          .filter((e) => e.diags.length > 0)
+          .slice(0, 3);
+      }
+      if (entries.length === 0) {
+        vscode.window.showInformationMessage('No active Errors or Warnings found in the current file or workspace.');
+        return;
+      }
+      const roomFolder = activeRoomKey ? getLocalFolderForRoom(activeRoomKey) : '';
+      const blocks: string[] = [];
+      for (const item of entries) {
+        const rel =
+          roomFolder && item.uri.fsPath.startsWith(path.resolve(roomFolder) + path.sep)
+            ? path.relative(roomFolder, item.uri.fsPath).replace(/\\/g, '/')
+            : vscode.workspace.asRelativePath(item.uri).replace(/\\/g, '/');
+        const doc = await vscode.workspace.openTextDocument(item.uri).then((d) => d, () => null);
+        for (const d of item.diags.slice(0, 4)) {
+          const errLine = d.range.start.line + 1;
+          let ctxBlock = '';
+          if (doc) {
+            const from = Math.max(0, d.range.start.line - 1);
+            const to = Math.min(doc.lineCount - 1, d.range.end.line + 1);
+            const slice = doc.getText(new vscode.Range(from, 0, to, doc.lineAt(to).text.length));
+            ctxBlock = `\n\`${rel}:${from + 1}-${to + 1}\`\n\`\`\`${doc.languageId}\n${slice}\n\`\`\``;
+          }
+          blocks.push(
+            `- **[${d.severity === vscode.DiagnosticSeverity.Error ? 'Error' : 'Warn'} ${rel}:${errLine}]** ${d.message}${ctxBlock}`,
+          );
+        }
+      }
+      const draft = `Compiler / Editor Problems:\n${blocks.join('\n')}`;
+      await vscode.commands.executeCommand('workspaceGc.chatView.focus').then(undefined, () => {});
+      for (const s of surfaces) {
+        if (!s.pinnedRoomKey || s.pinnedRoomKey === activeRoomKey) {
+          s.webview.postMessage({ type: 'appendDraft', text: draft });
+        }
       }
     }),
 
