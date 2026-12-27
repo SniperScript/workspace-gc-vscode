@@ -2952,7 +2952,7 @@ export function buildChatWebviewHtml(): string {
                 : '<span style="color:var(--gc-link)">You</span>')
               + (m.pinned ? '<span style="color:var(--gc-link);">' + ico('pin', 12) + '</span>' : '')
               + '</span>'
-              + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (isMe ? '<span class="ticks">' + (m._optimistic ? ico('clock', 11) : ico('check', 12)) + '</span>' : '') + '</span>'
+              + '<span class="msg-time-top">' + fmtTime(m.createdAt) + (m.editedAt ? '<span class="edited-tag">(edited)</span>' : '') + (m.pendingSync ? '<span class="edited-tag">(queued)</span>' : '') + (isMe ? '<span class="ticks">' + (m._optimistic || m.pendingSync ? ico('clock', 11) : ico('check', 12)) + '</span>' : '') + '</span>'
               + '</div>'
             : '')
           + (quoted ? '<div class="reply-quote" data-jump-msg="' + esc(quoted.id) + '" data-tip="Jump to original message"><strong>' + esc(quoted.senderName) + ':</strong> ' + esc(quoted.content.slice(0, 90)) + '</div>' : '')
@@ -3113,6 +3113,11 @@ export function buildChatWebviewHtml(): string {
             + '<span class="dot ' + (room.connected ? '' : 'off') + '"></span>'
             + '<span>' + (room.onlineUserIds || []).length + '/' + (room.members || []).length + '</span>'
             + '<span>▾</span></button>'
+            + (room.kind === 'remote' && room.activeCoHostName
+                ? '<span class="info-chip" style="border-color:var(--gc-warn);color:var(--gc-warn);" data-tip="Primary Host is offline — connected live via Co-Host ' + esc(room.activeCoHostName) + '. Messages &amp; file edits will auto-sync back when Host returns.">' + ico('clock', 11) + '<span>Co-Host: ' + esc(room.activeCoHostName) + (room.pendingOutboxCount ? ' (' + room.pendingOutboxCount + ')' : '') + '</span></span>'
+                : room.kind === 'remote' && !room.connected
+                  ? '<span class="info-chip" style="border-color:var(--gc-warn);color:var(--gc-warn);" data-tip="Primary Host is offline — local chat, AI models &amp; file edits remain active and will auto-sync on reconnect.">' + ico('clock', 11) + '<span>Offline Mode' + (room.pendingOutboxCount ? ' (' + room.pendingOutboxCount + ' queued)' : '') + '</span></span>'
+                  : '')
           : '')
         + '</div>'
         + '<div class="icon-row">'

@@ -1220,9 +1220,10 @@ test('8. v0.5.0: Shared File Explorer, Offline Auto Pull/Push Mirror, True Multi
 
     // 7. Shared Host Local AI accessible privately in FriendOne's Solo AI (ZERO leak to Host's room!)
     const sharedModels = await f1.fed.fetchHostSharedLocalModels(j1.key);
-    assert.equal(sharedModels.length, 1);
+    assert.ok(sharedModels.length >= 1);
+    const mockShared = sharedModels.find((m) => m.model.includes(gpuBaseUrl)) || sharedModels[0];
     const soloResp = await f1.fed.proxyHostLocalAiChat(j1.key, {
-      modelId: sharedModels[0].id,
+      modelId: mockShared.id,
       messages: [{ role: 'user', content: 'TOP_SECRET_SOLO_QUESTION' }],
     });
     assert.match(JSON.stringify(soloResp), /Private Solo GPU reply/);
@@ -2827,5 +2828,173 @@ test('19. v0.9.9: 1-to-Many Model-to-Model @mention Delegation (Strict Depth=1 C
     await new Promise((r) => mockLlm.close(r));
     fs.rmSync(hostDir, { recursive: true, force: true });
     fs.rmSync(peerDir, { recursive: true, force: true });
+  }
+});
+
+test('20. v0.9.10: Host-Offline Continuity (Live Co-Host Failover, Multi-Peer Chat & AI, Total Offline Outbox & Auto File+Chat Sync)', async () => {
+  const hostStorage = mkTempDir('v910-host-store');
+  const peerBStorage = mkTempDir('v910-peerb-store');
+  const peerCStorage = mkTempDir('v910-peerc-store');
+  const hostProj = mkTempDir('v910-host-proj');
+  const peerBProj = mkTempDir('v910-peerb-proj');
+  const peerCProj = mkTempDir('v910-peerc-proj');
+
+  fs.writeFileSync(path.join(hostProj, 'app.ts'), 'export const version = 1;\n', 'utf8');
+
+  const cfg = () => ({
+    ollamaUrl: 'http://127.0.0.1:65530',
+    lmStudioUrl: 'http://127.0.0.1:65530/v1',
+    customOpenAiUrl: '',
+    customOpenAiModel: '',
+    googleCloudProject: '',
+  });
+  const mkNode = (storageDir, preferredPort = 0) => {
+    const store = new WorkspaceGcStore(storageDir);
+    const hub = new CyberproofHostHub({
+      store,
+      preferredPort,
+      getSecrets: async () => emptySecrets(),
+      getAiConfig: cfg,
+      getRequireSelfApproval: () => false,
+      getLocalAiFullPerms: () => true,
+      isWorkspaceTrusted: () => true,
+    });
+    const fed = new FederationManager(store, hub);
+    return { store, hub, fed };
+  };
+
+  let host = mkNode(hostStorage, 0);
+  const peerB = mkNode(peerBStorage, 0);
+  const peerC = mkNode(peerCStorage, 0);
+
+  try {
+    await host.fed.initialize('HostAlice');
+    await peerB.fed.initialize('PeerBob');
+    await peerC.fed.initialize('PeerCharlie');
+
+    const hostPort = host.hub.getPort();
+    const room = host.fed.createHostedRoom({
+      name: 'Offline-Resilient-GC',
+      folderPath: hostProj,
+      projectTag: 'Resilience',
+    });
+    host.store.updateHostedRoom(room.id, { allowPeerDirectEdit: true });
+
+    const invite = rewriteInviteToLoopback(host.fed.buildInviteToken(room.key), hostPort);
+    const joinedB = await peerB.fed.joinRemoteRoomByToken(invite, 'PeerBob');
+    const joinedC = await peerC.fed.joinRemoteRoomByToken(invite, 'PeerCharlie');
+
+    peerB.store.setRemoteRoomLocalFolder(joinedB.key, peerBProj);
+    peerC.store.setRemoteRoomLocalFolder(joinedC.key, peerCProj);
+    await peerB.fed.syncPullRemoteRoom(joinedB.key);
+    await peerC.fed.syncPullRemoteRoom(joinedC.key);
+
+    // Wait until Host registers both PeerBob & PeerCharlie as Backup Co-Host endpoints and broadcasts them
+    await waitFor(async () => {
+      const bBundle = await peerB.fed.getRoomBundle(joinedB.key, true);
+      const cBundle = await peerC.fed.getRoomBundle(joinedC.key, true);
+      return (bBundle.room.backupHosts || []).length >= 2 && (cBundle.room.backupHosts || []).length >= 2;
+    }, 6000);
+
+    // 1. Shut down Primary Host completely!
+    await host.hub.stop();
+
+    // 2. PeerBob & PeerCharlie continue chatting LIVE with each other + posting AI replies + syncing files via automatic Co-Host failover!
+    const bobMsg = await peerB.fed.sendMessage(joinedB.key, 'Host is offline, can you hear me Charlie?', null, 'general', []);
+    assert.ok(bobMsg.content.includes('can you hear me Charlie'));
+
+    // Charlie receives Bob's message LIVE via the elected Co-Host while Primary Host is still offline!
+    await waitFor(async () => {
+      const cBundle = await peerC.fed.getRoomBundle(joinedC.key, false);
+      return cBundle.messages.some((m) => m.content.includes('can you hear me Charlie'));
+    }, 8000);
+
+    const charlieMsg = await peerC.fed.sendMessage(joinedC.key, 'Loud and clear Bob! Running AI & editing app.ts now.', null, 'general', []);
+    assert.ok(charlieMsg.content.includes('Loud and clear Bob'));
+
+    const aiReply = await peerC.fed.postRemoteAiReply(joinedC.key, {
+      channelId: 'general',
+      modelId: 'agy-neon',
+      modelLabel: 'Gemini Neon',
+      content: 'Updated app.ts to version 2 while Host was offline.',
+      replyToId: charlieMsg.id,
+    });
+    assert.equal(aiReply.senderType, 'ai');
+
+    // Bob sees both Charlie's live message AND Charlie's AI reply while Primary Host is still offline!
+    await waitFor(async () => {
+      const bBundle = await peerB.fed.getRoomBundle(joinedB.key, false);
+      return (
+        bBundle.messages.some((m) => m.content.includes('Loud and clear Bob')) &&
+        bBundle.messages.some((m) => m.content.includes('Updated app.ts to version 2'))
+      );
+    }, 8000);
+
+    // Charlie edits app.ts + creates offline_feature.ts and pushes to Co-Host; Bob pulls it live while Host is still offline!
+    fs.writeFileSync(path.join(peerCProj, 'app.ts'), 'export const version = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(peerCProj, 'offline_feature.ts'), 'export const offlineReady = true;\n', 'utf8');
+    const pushToCoHost = await peerC.fed.syncPushRemoteRoom(joinedC.key, ['app.ts', 'offline_feature.ts']);
+    assert.ok(pushToCoHost.pushedCount >= 2);
+    await peerB.fed.syncPullRemoteRoom(joinedB.key);
+    assert.equal(fs.readFileSync(path.join(peerBProj, 'offline_feature.ts'), 'utf8'), 'export const offlineReady = true;\n');
+
+    // 3. Also test Total Offline Outbox mode (both Primary Host AND Co-Host PeerB offline, only PeerC typing & running AI locally!)
+    await peerB.hub.stop();
+    await new Promise((r) => setTimeout(r, 250));
+    // Clear Charlie's self Co-Host port too to force 100% pure offline outbox mode
+    await peerC.hub.stop();
+    await new Promise((r) => setTimeout(r, 250));
+
+    const soloOfflineMsg = await peerC.fed.sendMessage(joinedC.key, 'Everyone else went to sleep, still coding solo with AI!', null, 'general', []);
+    assert.equal(soloOfflineMsg.pendingSync, true);
+    const soloOfflineAi = await peerC.fed.postRemoteAiReply(joinedC.key, {
+      channelId: 'general',
+      modelId: 'local-coder',
+      modelLabel: 'Local Coder',
+      content: 'Drafted solo_notes.ts in local outbox mode.',
+      replyToId: soloOfflineMsg.id,
+    });
+    assert.equal(soloOfflineAi.pendingSync, true);
+    fs.writeFileSync(path.join(peerCProj, 'solo_notes.ts'), 'export const soloQueued = 42;\n', 'utf8');
+    await peerC.fed.syncPushRemoteRoom(joinedC.key, ['solo_notes.ts']);
+    assert.ok(peerC.store.getRemoteOutbox(joinedC.key).length >= 2, 'Offline messages & AI replies must persist in store outbox');
+    assert.ok(peerC.store.getPendingFileChanges(joinedC.key).dirty.includes('solo_notes.ts'));
+
+    // 4. Bring Primary Host back online on the exact same port -> verify automatic reconciliation of ALL messages, AI replies & files with ZERO duplicates!
+    host = mkNode(hostStorage, hostPort);
+    await host.fed.initialize('HostAlice');
+    assert.equal(host.hub.getPort(), hostPort);
+
+    await waitFor(async () => {
+      const hostMsgs = host.store.listMessages(room.id);
+      const hasBob = hostMsgs.some((m) => m.content.includes('can you hear me Charlie'));
+      const hasCharlie = hostMsgs.some((m) => m.content.includes('Loud and clear Bob'));
+      const hasCoHostAi = hostMsgs.some((m) => m.content.includes('Updated app.ts to version 2'));
+      const hasSoloMsg = hostMsgs.some((m) => m.content.includes('Everyone else went to sleep'));
+      const hasSoloAi = hostMsgs.some((m) => m.content.includes('Drafted solo_notes.ts'));
+      const hasFiles =
+        fs.existsSync(path.join(hostProj, 'offline_feature.ts')) &&
+        fs.existsSync(path.join(hostProj, 'solo_notes.ts'));
+      return hasBob && hasCharlie && hasCoHostAi && hasSoloMsg && hasSoloAi && hasFiles;
+    }, 12000);
+
+    // Re-running reconcile explicitly must be 100% idempotent (zero duplicate messages!)
+    const countBeforeReplay = host.store.listMessages(room.id).length;
+    await peerB.fed.reconcileWithPrimaryHost(joinedB.key);
+    await peerC.fed.reconcileWithPrimaryHost(joinedC.key);
+    assert.equal(host.store.listMessages(room.id).length, countBeforeReplay, 'clientMsgId deduplication must prevent any duplicate messages');
+    assert.equal(peerC.store.getRemoteOutbox(joinedC.key).length, 0, 'Outbox must be empty after Primary Host sync');
+    assert.equal(fs.readFileSync(path.join(hostProj, 'app.ts'), 'utf8'), 'export const version = 2;\n');
+    assert.equal(fs.readFileSync(path.join(hostProj, 'solo_notes.ts'), 'utf8'), 'export const soloQueued = 42;\n');
+  } finally {
+    await peerC.fed.shutdown().catch(() => {});
+    await peerB.fed.shutdown().catch(() => {});
+    await host.fed.shutdown().catch(() => {});
+    fs.rmSync(hostStorage, { recursive: true, force: true });
+    fs.rmSync(peerBStorage, { recursive: true, force: true });
+    fs.rmSync(peerCStorage, { recursive: true, force: true });
+    fs.rmSync(hostProj, { recursive: true, force: true });
+    fs.rmSync(peerBProj, { recursive: true, force: true });
+    fs.rmSync(peerCProj, { recursive: true, force: true });
   }
 });

@@ -233,6 +233,8 @@ export interface ChatMessage {
   reactions?: Record<string, string[]>;
   pinned?: boolean;
   clientMsgId?: string;
+  /** True when queued locally while the Host is offline and awaiting sync */
+  pendingSync?: boolean;
   editedAt?: string;
   createdAt: string;
 }
@@ -311,6 +313,13 @@ export interface RoomStatus {
   activeRuns?: number;
 }
 
+export interface BackupHostEndpoint {
+  userId: string;
+  userName: string;
+  url: string;
+  updatedAt: string;
+}
+
 export interface RoomSummary {
   /** Federated unique key: `local:<roomId>` or `remote:<roomKey>` */
   key: string;
@@ -338,6 +347,10 @@ export interface RoomSummary {
   sharedLocalModels?: AiModelDescriptor[];
   peerShares?: PeerSharedFolderInfo[];
   peerActivities?: PeerActivity[];
+  backupHosts?: BackupHostEndpoint[];
+  activeCoHostUrl?: string;
+  activeCoHostName?: string;
+  pendingOutboxCount?: number;
   notes: string;
   messageCount: number;
   lastMessagePreview: string;
@@ -357,6 +370,25 @@ export interface RoomBundle {
   status: RoomStatus;
 }
 
+export interface PendingOutboxItem {
+  id: string;
+  roomKey: string;
+  kind: 'user_message' | 'ai_reply';
+  channelId: string;
+  content: string;
+  replyToId?: string | null;
+  attachments?: ChatAttachment[];
+  preferredModelId?: string;
+  modelId?: string;
+  modelLabel?: string;
+  senderName?: string;
+  thoughts?: string;
+  toolEvents?: ChatMessage['toolEvents'];
+  tokenUsage?: ChatMessage['tokenUsage'];
+  isError?: boolean;
+  createdAt: string;
+}
+
 export interface JoinedRemoteRoomRecord {
   key: string;
   remoteRoomId: string;
@@ -373,6 +405,14 @@ export interface JoinedRemoteRoomRecord {
   allowTeamPeerFs?: boolean;
   /** Persisted offline snapshot so joined groups & recent chat history survive VS Code restarts even while Host is offline */
   lastCachedBundle?: RoomBundle;
+  /** Known Co-Host failover endpoints advertised while Primary Host was online */
+  backupHosts?: BackupHostEndpoint[];
+  /** Persisted outbox of messages/AI replies queued while Primary Host was offline */
+  pendingOutbox?: PendingOutboxItem[];
+  /** Modified/created relative file paths awaiting auto-sync to Primary Host */
+  pendingDirtyFiles?: string[];
+  /** Deleted relative file paths awaiting auto-sync to Primary Host */
+  pendingDeletedFiles?: string[];
   lastSeenAt?: string;
   joinedAt: string;
 }

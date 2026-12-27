@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import { WebSocket } from 'ws';
 import type {
   AiModelDescriptor,
+  BackupHostEndpoint,
   ChatAttachment,
   ChatMessage,
   JoinedRemoteRoomRecord,
@@ -23,7 +24,7 @@ function buildHeaders(memberToken?: string): Record<string, string> {
   const h: Record<string, string> = {
     'Content-Type': 'application/json',
     'bypass-tunnel-reminder': 'true',
-    'User-Agent': 'workspace-gc-vscode/0.9.9',
+    'User-Agent': 'workspace-gc-vscode/0.9.10',
   };
   if (memberToken) h.Authorization = `Bearer ${memberToken}`;
   return h;
@@ -124,6 +125,25 @@ export class RemoteRoomClient extends EventEmitter {
 
   private cachedBundle: RoomBundle | null = null;
   private snapshotTimer: NodeJS.Timeout | null = null;
+  private primaryProbeTimer: NodeJS.Timeout | null = null;
+  private myCoHostUrl = '';
+  private localUserIdentity: UserIdentity | null = null;
+  private activeCoHostUrl = '';
+  private activeCoHostToken = '';
+  private activeCoHostName = '';
+  private failoverPromise: Promise<boolean> | null = null;
+  private readonly pendingWsSends = new Map<
+    string,
+    {
+      content: string;
+      replyToId: string | null;
+      channelId: string;
+      localSenderName: string;
+      attachments: ChatAttachment[];
+      preferredModelId?: string;
+      clientMsgId: string;
+    }
+  >();
   private peerShareMeta: { folderName: string; writable: boolean } | null = null;
   private peerFsHandler:
     | ((req: { reqId: string; op: 'list' | 'read' | 'write' | 'delete'; path?: string; content?: string; encoding?: 'utf8' | 'base64' }) => Promise<unknown>)
@@ -148,6 +168,37 @@ export class RemoteRoomClient extends EventEmitter {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'peer_share_register', folderName, writable }));
     }
+  }
+
+  setLocalUserIdentity(user: UserIdentity): void {
+    this.localUserIdentity = user;
+  }
+
+  registerCoHostEndpoint(url: string): void {
+    this.myCoHostUrl = String(url || '').trim().replace(/\/+$/, '');
+    if (this.myCoHostUrl && !this.activeCoHostUrl && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'cohost_register', url: this.myCoHostUrl }));
+    }
+  }
+
+  private getPrimaryBaseUrl(): string {
+    return this.record.hostUrl.replace(/\/+$/, '');
+  }
+
+  private getActiveBaseUrl(): string {
+    return (this.activeCoHostUrl || this.record.hostUrl).replace(/\/+$/, '');
+  }
+
+  private getActiveMemberToken(): string {
+    return this.activeCoHostToken || this.record.memberToken;
+  }
+
+  isUsingCoHost(): boolean {
+    return Boolean(this.activeCoHostUrl);
+  }
+
+  isPrimaryConnected(): boolean {
+    return this.connected && !this.activeCoHostUrl;
   }
 
   sendAiStream(payload: {
@@ -175,6 +226,7 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   getCachedSummary(): RoomSummary {
+    const outboxCount = Array.isArray(this.record.pendingOutbox) ? this.record.pendingOutbox.length : 0;
     if (this.cachedBundle) {
       return {
         ...this.cachedBundle.room,
@@ -182,6 +234,9 @@ export class RemoteRoomClient extends EventEmitter {
         kind: 'remote',
         hostUrl: this.record.hostUrl,
         connected: this.connected,
+        activeCoHostUrl: this.activeCoHostUrl || undefined,
+        activeCoHostName: this.activeCoHostName || undefined,
+        pendingOutboxCount: outboxCount,
       };
     }
     return {
@@ -205,9 +260,17 @@ export class RemoteRoomClient extends EventEmitter {
       allowPeerDirectEdit: false,
       autoApproveLocalAi: true,
       filesRevision: 1,
+      backupHosts: this.record.backupHosts || [],
+      activeCoHostUrl: this.activeCoHostUrl || undefined,
+      activeCoHostName: this.activeCoHostName || undefined,
+      pendingOutboxCount: outboxCount,
       notes: '',
       messageCount: 0,
-      lastMessagePreview: this.connected ? 'Connected' : 'Reconnecting to host...',
+      lastMessagePreview: this.connected
+        ? this.activeCoHostName
+          ? `Connected via Co-Host (${this.activeCoHostName})`
+          : 'Connected'
+        : 'Host offline - local chat & AI active',
       lastActivityAt: this.record.joinedAt,
       connected: this.connected,
       createdAt: this.record.joinedAt,
@@ -234,6 +297,7 @@ export class RemoteRoomClient extends EventEmitter {
     this.connected = false;
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.primaryProbeTimer) clearInterval(this.primaryProbeTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.snapshotTimer) {
       clearTimeout(this.snapshotTimer);
@@ -250,10 +314,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async fetchBundle(): Promise<RoomBundle> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}`,
-      { headers: buildHeaders(this.record.memberToken) },
+      { headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       throw new Error(`Remote host returned HTTP ${resp.status}`);
@@ -290,8 +354,9 @@ export class RemoteRoomClient extends EventEmitter {
     localSenderName = 'You',
     attachments: ChatAttachment[] = [],
     preferredModelId?: string,
+    existingClientMsgId?: string,
   ): Promise<ChatMessage> {
-    const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const clientMsgId = existingClientMsgId || `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const optimistic: ChatMessage = {
       id: clientMsgId,
       roomId: this.record.remoteRoomId,
@@ -314,6 +379,15 @@ export class RemoteRoomClient extends EventEmitter {
 
     // Fast path: send directly over already-open WebSocket (zero HTTP handshake lag!)
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.pendingWsSends.set(clientMsgId, {
+        content,
+        replyToId,
+        channelId,
+        localSenderName,
+        attachments,
+        preferredModelId,
+        clientMsgId,
+      });
       this.ws.send(
         JSON.stringify({
           type: 'send_message',
@@ -329,12 +403,12 @@ export class RemoteRoomClient extends EventEmitter {
     }
 
     // Fallback path: HTTP POST if WebSocket is reconnecting
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ content, attachments, replyToId, channelId, clientMsgId, preferredModelId }),
       },
     );
@@ -348,12 +422,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async createSubgroupChannel(name: string, memberIds: string[], description?: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ name, description, memberIds }),
       },
     );
@@ -375,10 +449,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async deleteSubgroupChannel(channelId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels/${encodeURIComponent(channelId)}`,
-      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+      { method: 'DELETE', headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -402,12 +476,12 @@ export class RemoteRoomClient extends EventEmitter {
     channelId: string,
     patch: { name?: string; description?: string; memberIds?: string[] },
   ): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels/${encodeURIComponent(channelId)}`,
       {
         method: 'PATCH',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify(patch),
       },
     );
@@ -429,10 +503,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async leaveSubgroupChannel(channelId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/channels/${encodeURIComponent(channelId)}/leave`,
-      { method: 'POST', headers: buildHeaders(this.record.memberToken) },
+      { method: 'POST', headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -451,6 +525,26 @@ export class RemoteRoomClient extends EventEmitter {
     }
   }
 
+  appendLocalOfflineMessage(msg: ChatMessage): void {
+    this.mergeMessage(msg);
+    this.emit('event', { type: 'message_created', message: msg });
+    if (this.cachedBundle) {
+      this.emit('snapshot', this.cachedBundle);
+    }
+  }
+
+  markMessagePending(clientMsgId: string): void {
+    if (!this.cachedBundle) return;
+    const target = this.cachedBundle.messages.find(
+      (m) => m.clientMsgId === clientMsgId || m.id === clientMsgId,
+    );
+    if (target) {
+      target.pendingSync = true;
+      this.emit('event', { type: 'message_updated', message: target });
+      this.emit('snapshot', this.cachedBundle);
+    }
+  }
+
   async postAiReply(payload: {
     channelId: string;
     modelId: string;
@@ -461,13 +555,14 @@ export class RemoteRoomClient extends EventEmitter {
     thoughts?: string;
     toolEvents?: ChatMessage['toolEvents'];
     tokenUsage?: ChatMessage['tokenUsage'];
+    clientMsgId?: string;
   }): Promise<ChatMessage> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/ai-reply`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify(payload),
       },
     );
@@ -488,12 +583,12 @@ export class RemoteRoomClient extends EventEmitter {
     toolArgs: Record<string, unknown>;
     targetUsers?: string[];
   }): Promise<RoomApproval[]> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/request`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify(payload),
       },
     );
@@ -517,12 +612,12 @@ export class RemoteRoomClient extends EventEmitter {
       newContent?: string;
     },
   ): Promise<RoomApproval> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/${encodeURIComponent(approvalId)}/complete`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ decision, result }),
       },
     );
@@ -541,12 +636,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async toggleReaction(messageId: string, emoji: string): Promise<ChatMessage> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetch(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages/${encodeURIComponent(messageId)}/react`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ emoji }),
       },
     );
@@ -557,12 +652,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async togglePin(messageId: string): Promise<ChatMessage> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetch(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages/${encodeURIComponent(messageId)}/pin`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
       },
     );
     if (!resp.ok) throw new Error(`Pin failed (${resp.status})`);
@@ -572,12 +667,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async editMessage(messageId: string, content: string): Promise<ChatMessage> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: 'PATCH',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ content }),
       },
     );
@@ -591,12 +686,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async deleteMessage(messageId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages/${encodeURIComponent(messageId)}`,
       {
         method: 'DELETE',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
       },
     );
     if (!resp.ok) {
@@ -609,12 +704,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async cancelStream(streamId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/streams/${encodeURIComponent(streamId)}/cancel`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
       },
       1,
       5000,
@@ -622,10 +717,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async forceStopRoom(): Promise<{ stoppedStreams: number; cancelledApprovals: number }> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/force-stop`,
-      { method: 'POST', headers: buildHeaders(this.record.memberToken) },
+      { method: 'POST', headers: buildHeaders(this.getActiveMemberToken()) },
       1,
       8000,
     );
@@ -634,10 +729,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async cancelApproval(approvalId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/approvals/${encodeURIComponent(approvalId)}/cancel`,
-      { method: 'POST', headers: buildHeaders(this.record.memberToken) },
+      { method: 'POST', headers: buildHeaders(this.getActiveMemberToken()) },
       1,
       8000,
     );
@@ -660,12 +755,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async createTask(title: string, assignee?: string): Promise<RoomTask> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/tasks`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ title, assignee }),
       },
     );
@@ -681,12 +776,12 @@ export class RemoteRoomClient extends EventEmitter {
     taskId: string,
     patch: { status?: RoomTask['status']; title?: string; assignee?: string },
   ): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/tasks/${encodeURIComponent(taskId)}`,
       {
         method: 'PATCH',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify(patch),
       },
     );
@@ -697,20 +792,20 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async deleteTask(taskId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/tasks/${encodeURIComponent(taskId)}`,
-      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+      { method: 'DELETE', headers: buildHeaders(this.getActiveMemberToken()) },
     );
   }
 
   async createPoll(channelId: string, question: string, options: string[], allowMultiple: boolean): Promise<ChatMessage> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/polls`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ channelId, question, options, allowMultiple }),
       },
     );
@@ -729,12 +824,12 @@ export class RemoteRoomClient extends EventEmitter {
       this.ws.send(JSON.stringify({ type: 'vote_poll', messageId, optionId }));
       return null;
     }
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/polls/${encodeURIComponent(messageId)}/vote`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ optionId }),
       },
     );
@@ -755,12 +850,12 @@ export class RemoteRoomClient extends EventEmitter {
     intervalMinutes: number,
     modelMention?: string,
   ): Promise<ScheduledPrompt> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/schedules`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ channelId, prompt, delayMinutes, intervalMinutes, modelMention }),
       },
     );
@@ -773,10 +868,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async deleteSchedule(scheduleId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/schedules/${encodeURIComponent(scheduleId)}`,
-      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+      { method: 'DELETE', headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -785,12 +880,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async setAdmin(targetUserId: string, makeAdmin: boolean): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/admins`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ targetUserId, makeAdmin }),
       },
     );
@@ -801,12 +896,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async kickMember(targetUserId: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/kick`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ targetUserId }),
       },
     );
@@ -817,10 +912,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async deleteRoom(): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}`,
-      { method: 'DELETE', headers: buildHeaders(this.record.memberToken) },
+      { method: 'DELETE', headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -829,12 +924,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async updateAvatar(patch: { avatarUrl?: string; avatarDataUrl?: string }): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/avatar`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({
           avatarUrl: patch.avatarUrl || '',
           avatarDataUrl: patch.avatarDataUrl || '',
@@ -848,12 +943,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async requestNameChange(requestedName: string): Promise<NameChangeRequest> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/name-requests`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ requestedName }),
       },
     );
@@ -866,12 +961,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async decideNameChange(requestId: string, decision: 'approved' | 'denied'): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/name-requests/${encodeURIComponent(requestId)}/decide`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ decision }),
       },
     );
@@ -882,12 +977,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async directRenameMember(targetUserId: string, newName: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/rename`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ targetUserId, newName }),
       },
     );
@@ -898,10 +993,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async fetchFilesManifest(): Promise<ProjectSyncManifest> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/files`,
-      { headers: buildHeaders(this.record.memberToken) },
+      { headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -911,10 +1006,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async readFileContent(relPath: string): Promise<SyncFilePayload> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/files/content?path=${encodeURIComponent(relPath)}`,
-      { headers: buildHeaders(this.record.memberToken) },
+      { headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -924,12 +1019,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async writeFileContent(relPath: string, content: string, encoding: 'utf8' | 'base64' = 'utf8'): Promise<{ revision: number }> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/files/write`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ path: relPath, content, encoding }),
       },
     );
@@ -941,12 +1036,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async pullSyncBatch(paths: string[]): Promise<{ revision: number; files: SyncFilePayload[] }> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/sync/pull`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ paths }),
       },
     );
@@ -958,12 +1053,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async pushSyncBatch(files: SyncFilePayload[]): Promise<{ revision: number; written: string[]; deleted: string[] }> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/sync/push`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ files }),
       },
     );
@@ -980,12 +1075,12 @@ export class RemoteRoomClient extends EventEmitter {
     baseModelAutoReply?: boolean;
     notes?: string;
   }): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/settings`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify(patch),
       },
     );
@@ -1000,10 +1095,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async fetchPeerFiles(peerUserId: string): Promise<ProjectSyncManifest> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files`,
-      { headers: buildHeaders(this.record.memberToken) },
+      { headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -1013,10 +1108,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async readPeerFile(peerUserId: string, relPath: string): Promise<SyncFilePayload> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files/content?path=${encodeURIComponent(relPath)}`,
-      { headers: buildHeaders(this.record.memberToken) },
+      { headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) {
       const err = (await resp.json().catch(() => ({}))) as { detail?: string };
@@ -1031,12 +1126,12 @@ export class RemoteRoomClient extends EventEmitter {
     content: string,
     encoding: 'utf8' | 'base64' = 'utf8',
   ): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files/write`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ path: relPath, content, encoding }),
       },
     );
@@ -1047,12 +1142,12 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async deletePeerFile(peerUserId: string, relPath: string): Promise<void> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/peers/${encodeURIComponent(peerUserId)}/files/delete`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify({ path: relPath }),
       },
     );
@@ -1063,10 +1158,10 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   async fetchSharedLocalModels(): Promise<AiModelDescriptor[]> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/local-ai/models`,
-      { headers: buildHeaders(this.record.memberToken) },
+      { headers: buildHeaders(this.getActiveMemberToken()) },
     );
     if (!resp.ok) return [];
     const data = (await resp.json()) as { models?: AiModelDescriptor[] };
@@ -1079,12 +1174,12 @@ export class RemoteRoomClient extends EventEmitter {
     tools?: Array<Record<string, unknown>>;
     temperature?: number;
   }): Promise<Record<string, unknown>> {
-    const base = this.record.hostUrl.replace(/\/+$/, '');
+    const base = this.getActiveBaseUrl();
     const resp = await fetchWithTunnelRetry(
       `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/local-ai/chat`,
       {
         method: 'POST',
-        headers: buildHeaders(this.record.memberToken),
+        headers: buildHeaders(this.getActiveMemberToken()),
         body: JSON.stringify(payload),
       },
       2,
@@ -1094,6 +1189,251 @@ export class RemoteRoomClient extends EventEmitter {
       throw new Error(err.detail || `Host Local AI proxy error (${resp.status})`);
     }
     return (await resp.json()) as Record<string, unknown>;
+  }
+
+  async sendMessageToPrimary(payload: {
+    content: string;
+    replyToId: string | null;
+    channelId: string;
+    attachments?: ChatAttachment[];
+    clientMsgId: string;
+    preferredModelId?: string;
+  }): Promise<ChatMessage> {
+    const base = this.getPrimaryBaseUrl();
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/messages`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(payload),
+      },
+      1,
+      8000,
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Primary Host rejected message (${resp.status})`);
+    }
+    const data = (await resp.json()) as { message: ChatMessage };
+    this.mergeMessage(data.message);
+    return data.message;
+  }
+
+  async postAiReplyToPrimary(payload: {
+    channelId: string;
+    modelId: string;
+    modelLabel: string;
+    content: string;
+    replyToId?: string | null;
+    isError?: boolean;
+    thoughts?: string;
+    toolEvents?: ChatMessage['toolEvents'];
+    tokenUsage?: ChatMessage['tokenUsage'];
+    clientMsgId?: string;
+  }): Promise<ChatMessage> {
+    const base = this.getPrimaryBaseUrl();
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/ai-reply`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify(payload),
+      },
+      1,
+      8000,
+    );
+    if (!resp.ok) {
+      const err = (await resp.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(err.detail || `Primary Host rejected AI reply (${resp.status})`);
+    }
+    const data = (await resp.json()) as { message: ChatMessage };
+    this.mergeMessage(data.message);
+    return data.message;
+  }
+
+  async pushCatchupToPrimary(messages: ChatMessage[]): Promise<void> {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+    const base = this.getPrimaryBaseUrl();
+    const resp = await fetchWithTunnelRetry(
+      `${base}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/cohost-catchup`,
+      {
+        method: 'POST',
+        headers: buildHeaders(this.record.memberToken),
+        body: JSON.stringify({ messages }),
+      },
+      1,
+      8000,
+    );
+    if (!resp.ok) {
+      throw new Error(`Catch-up sync failed (${resp.status})`);
+    }
+  }
+
+  async tryFailoverToCoHost(): Promise<boolean> {
+    if (this.disposed || this.revoked || this.isPrimaryConnected()) {
+      return this.connected;
+    }
+    if (this.activeCoHostUrl) {
+      return true;
+    }
+    if (this.failoverPromise) {
+      return this.failoverPromise;
+    }
+    this.failoverPromise = this.runFailoverToCoHost().finally(() => {
+      this.failoverPromise = null;
+    });
+    return this.failoverPromise;
+  }
+
+  private async runFailoverToCoHost(): Promise<boolean> {
+    const me = this.localUserIdentity;
+    if (!me) return false;
+
+    const rawCandidates: BackupHostEndpoint[] = [
+      ...(this.cachedBundle?.room?.backupHosts || []),
+      ...(this.record.backupHosts || []),
+    ];
+    if (this.myCoHostUrl) {
+      rawCandidates.push({
+        userId: this.record.myRemoteUserId,
+        userName: me.name,
+        url: this.myCoHostUrl,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    const primaryBase = this.getPrimaryBaseUrl().toLowerCase();
+    const byUrl = new Map<string, BackupHostEndpoint>();
+    for (const c of rawCandidates) {
+      if (!c?.url) continue;
+      const clean = c.url.trim().replace(/\/+$/, '');
+      if (!clean || clean.toLowerCase() === primaryBase) continue;
+      if (!byUrl.has(clean.toLowerCase())) {
+        byUrl.set(clean.toLowerCase(), { ...c, url: clean });
+      }
+    }
+    // Deterministic leader order: prefer public HTTPS tunnels first, then userId ascending so all online peers elect the exact same Co-Host!
+    const candidates = Array.from(byUrl.values()).sort((a, b) => {
+      const aHttps = /^https:\/\//i.test(a.url) ? 1 : 0;
+      const bHttps = /^https:\/\//i.test(b.url) ? 1 : 0;
+      if (aHttps !== bHttps) return bHttps - aHttps;
+      return a.userId.localeCompare(b.userId);
+    });
+    if (candidates.length === 0) return false;
+
+    for (const cand of candidates) {
+      try {
+        const resp = await fetchWithTunnelRetry(
+          `${cand.url}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}/join`,
+          {
+            method: 'POST',
+            headers: buildHeaders(),
+            body: JSON.stringify({
+              roomSecret: this.record.roomSecret,
+              deviceId: me.id,
+              name: me.name,
+              email: me.email,
+              avatarUrl: me.avatarUrl,
+              avatarDataUrl: me.avatarDataUrl,
+              authProvider: me.authProvider || 'local',
+              existingUserId: this.record.myRemoteUserId,
+            }),
+          },
+          1,
+          2500,
+        );
+        if (!resp.ok) continue;
+        const joined = (await resp.json()) as { memberToken: string; user: UserIdentity; bundle: RoomBundle };
+        if (!joined?.memberToken || !joined?.bundle) continue;
+
+        this.activeCoHostUrl = cand.url;
+        this.activeCoHostToken = joined.memberToken;
+        this.activeCoHostName = cand.userName || 'Co-Host';
+        this.applyBundle(joined.bundle);
+
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        if (this.ws) {
+          const oldWs = this.ws;
+          this.ws = null;
+          try {
+            oldWs.removeAllListeners();
+            oldWs.close();
+          } catch {
+            // ignore
+          }
+        }
+        this.openWebSocket();
+        this.ensurePrimaryRecoveryPoller();
+        this.emit('event', {
+          type: 'cohost_failover',
+          coHostUrl: this.activeCoHostUrl,
+          coHostName: this.activeCoHostName,
+        });
+        return true;
+      } catch {
+        // Try next candidate
+      }
+    }
+    return false;
+  }
+
+  private ensurePrimaryRecoveryPoller(): void {
+    if (this.primaryProbeTimer || this.disposed || this.revoked) return;
+    this.primaryProbeTimer = setInterval(async () => {
+      if (this.disposed || this.revoked || this.isPrimaryConnected()) {
+        if (this.primaryProbeTimer && this.isPrimaryConnected()) {
+          clearInterval(this.primaryProbeTimer);
+          this.primaryProbeTimer = null;
+        }
+        return;
+      }
+      try {
+        const primaryBase = this.getPrimaryBaseUrl();
+        const resp = await fetchWithTunnelRetry(
+          `${primaryBase}/api/rooms/${encodeURIComponent(this.record.remoteRoomId)}`,
+          { headers: buildHeaders(this.record.memberToken) },
+          1,
+          2200,
+        );
+        if (!resp.ok) return;
+        const primaryBundle = (await resp.json()) as RoomBundle;
+        const collectedMessages = [...(this.cachedBundle?.messages || [])];
+        const wasOnCoHost = Boolean(this.activeCoHostUrl);
+
+        this.activeCoHostUrl = '';
+        this.activeCoHostToken = '';
+        this.activeCoHostName = '';
+
+        if (this.primaryProbeTimer) {
+          clearInterval(this.primaryProbeTimer);
+          this.primaryProbeTimer = null;
+        }
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        if (this.ws) {
+          const oldWs = this.ws;
+          this.ws = null;
+          try {
+            oldWs.removeAllListeners();
+            oldWs.close();
+          } catch {
+            // ignore
+          }
+        }
+        this.applyBundle(primaryBundle);
+        this.openWebSocket();
+        this.emit('primary_recovered', { collectedMessages, wasOnCoHost });
+      } catch {
+        // Primary Host still offline; if not currently connected to a Co-Host either, keep probing Co-Hosts too
+        if (!this.connected) {
+          this.tryFailoverToCoHost().catch(() => {});
+        }
+      }
+    }, 2200);
   }
 
   private scheduleSnapshotEmit(): void {
@@ -1108,13 +1448,34 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   private applyBundle(bundle: RoomBundle): void {
+    const prevMessages = this.cachedBundle?.messages || [];
+    const incomingMessages = Array.isArray(bundle.messages) ? [...bundle.messages] : [];
+    const incomingIds = new Set(
+      incomingMessages.flatMap((m) => [m.id, m.clientMsgId].filter(Boolean) as string[]),
+    );
+    // Preserve any locally queued/failover messages not yet reflected on the server so they never flicker
+    const unsyncedTail = prevMessages.filter(
+      (m) =>
+        m.pendingSync &&
+        !incomingIds.has(m.id) &&
+        !(m.clientMsgId && incomingIds.has(m.clientMsgId)),
+    );
+    const mergedBackupHosts =
+      Array.isArray(bundle.room?.backupHosts) && bundle.room.backupHosts.length > 0
+        ? bundle.room.backupHosts
+        : this.cachedBundle?.room?.backupHosts || this.record.backupHosts || [];
+
     this.cachedBundle = {
       ...bundle,
+      messages: unsyncedTail.length > 0 ? [...incomingMessages, ...unsyncedTail] : incomingMessages,
       room: {
         ...bundle.room,
         key: this.record.key,
         kind: 'remote',
         hostUrl: this.record.hostUrl,
+        backupHosts: mergedBackupHosts,
+        activeCoHostUrl: this.activeCoHostUrl || undefined,
+        activeCoHostName: this.activeCoHostName || undefined,
         connected: this.connected,
       },
     };
@@ -1122,6 +1483,9 @@ export class RemoteRoomClient extends EventEmitter {
   }
 
   private mergeMessage(msg: ChatMessage): void {
+    if (msg.clientMsgId && msg.id !== msg.clientMsgId) {
+      this.pendingWsSends.delete(msg.clientMsgId);
+    }
     if (!this.cachedBundle) return;
     // Reconcile optimistic message with server-confirmed message via clientMsgId
     if (msg.clientMsgId) {
@@ -1152,24 +1516,25 @@ export class RemoteRoomClient extends EventEmitter {
 
   private openWebSocket(): void {
     if (this.disposed) return;
-    const wsBase = this.record.hostUrl
-      .replace(/\/+$/, '')
+    const activeToken = this.getActiveMemberToken();
+    const wsBase = this.getActiveBaseUrl()
       .replace(/^https:/i, 'wss:')
       .replace(/^http:/i, 'ws:');
-    const wsUrl = `${wsBase}/ws?token=${encodeURIComponent(this.record.memberToken)}`;
+    const wsUrl = `${wsBase}/ws?token=${encodeURIComponent(activeToken)}`;
 
     const ws = new WebSocket(wsUrl, {
       handshakeTimeout: 6000,
       maxPayload: 5 * 1024 * 1024,
       headers: {
-        Authorization: `Bearer ${this.record.memberToken}`,
+        Authorization: `Bearer ${activeToken}`,
         'bypass-tunnel-reminder': 'true',
-        'User-Agent': 'workspace-gc-vscode/0.9.9',
+        'User-Agent': 'workspace-gc-vscode/0.9.10',
       },
     });
     this.ws = ws;
 
     ws.on('open', () => {
+      if (this.ws !== ws) return;
       this.connected = true;
       this.reconnectAttempts = 0;
       if (this.pollTimer) {
@@ -1179,7 +1544,13 @@ export class RemoteRoomClient extends EventEmitter {
       if (this.peerShareMeta) {
         ws.send(JSON.stringify({ type: 'peer_share_register', ...this.peerShareMeta }));
       }
-      this.emit('event', { type: 'connection', connected: true });
+      if (this.myCoHostUrl && !this.activeCoHostUrl) {
+        ws.send(JSON.stringify({ type: 'cohost_register', url: this.myCoHostUrl }));
+      }
+      this.emit('event', { type: 'connection', connected: true, usingCoHost: Boolean(this.activeCoHostUrl) });
+      if (!this.activeCoHostUrl) {
+        this.emit('reconnected');
+      }
       this.fetchBundle().catch(() => {});
 
       if (this.pingTimer) clearInterval(this.pingTimer);
@@ -1207,8 +1578,11 @@ export class RemoteRoomClient extends EventEmitter {
             key: this.record.key,
             kind: 'remote',
             hostUrl: this.record.hostUrl,
+            activeCoHostUrl: this.activeCoHostUrl || undefined,
+            activeCoHostName: this.activeCoHostName || undefined,
             connected: this.connected,
           };
+          this.scheduleSnapshotEmit();
         } else if (ev.type === 'host_url_updated' && typeof ev.hostUrl === 'string' && /^https?:\/\//i.test(ev.hostUrl)) {
           this.record.hostUrl = ev.hostUrl.replace(/\/+$/, '');
           if (this.cachedBundle) {
@@ -1274,6 +1648,7 @@ export class RemoteRoomClient extends EventEmitter {
     });
 
     ws.on('close', (code) => {
+      if (this.ws !== ws) return;
       this.connected = false;
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
@@ -1282,13 +1657,49 @@ export class RemoteRoomClient extends EventEmitter {
       if (code === 4003 || code === 4004) {
         this.revoked = true;
       }
+      // Recover any WebSocket frames sent into a dying socket before server ACK arrived!
+      const unacked = Array.from(this.pendingWsSends.values());
+      this.pendingWsSends.clear();
+      for (const u of unacked) {
+        this.markMessagePending(u.clientMsgId);
+        this.emit('ws_send_unacked', u);
+      }
+
       this.emit('event', { type: 'connection', connected: false, code });
       // Do not retry if explicitly revoked/kicked (4003)
       if (!this.disposed && !this.revoked) {
-        const delay = Math.min(12_000, 900 * Math.pow(1.5, this.reconnectAttempts));
-        this.reconnectAttempts += 1;
-        this.reconnectTimer = setTimeout(() => this.openWebSocket(), delay);
-        this.ensureFallbackPoller();
+        // Attempt rapid failover to an online Co-Host while continuing Primary Host recovery polling!
+        this.activeCoHostUrl = '';
+        this.activeCoHostToken = '';
+        this.activeCoHostName = '';
+        this.ensurePrimaryRecoveryPoller();
+        this.tryFailoverToCoHost()
+          .then(async (switched) => {
+            if (switched) {
+              // Replay any unacknowledged messages straight to the newly elected Co-Host so teammates get them live!
+              for (const u of unacked) {
+                try {
+                  await this.sendMessage(
+                    u.content,
+                    u.replyToId,
+                    u.channelId,
+                    u.localSenderName,
+                    u.attachments,
+                    u.preferredModelId,
+                    u.clientMsgId,
+                  );
+                } catch {
+                  // Stays safely in Primary outbox
+                }
+              }
+            } else if (!this.disposed && !this.revoked && !this.connected) {
+              const delay = Math.min(12_000, 900 * Math.pow(1.5, this.reconnectAttempts));
+              this.reconnectAttempts += 1;
+              this.reconnectTimer = setTimeout(() => this.openWebSocket(), delay);
+              this.ensureFallbackPoller();
+            }
+          })
+          .catch(() => {});
       }
     });
 

@@ -31,6 +31,7 @@ import { WorkspaceGcStore } from './store';
 import { TunnelController } from './tunnel';
 import type {
   AiModelDescriptor,
+  BackupHostEndpoint,
   ChatAttachment,
   ChatMessage,
   ChatPoll,
@@ -175,6 +176,8 @@ export class CyberproofHostHub extends EventEmitter {
   private readonly peerShares = new Map<string, Map<string, { folderName: string; writable: boolean }>>();
   /** Live coding radar: roomId -> userId -> PeerActivity (current file & line) */
   private readonly peerActivities = new Map<string, Map<string, PeerActivity>>();
+  /** Registered failover Co-Host endpoints per room: roomId -> userId -> BackupHostEndpoint */
+  private readonly backupHosts = new Map<string, Map<string, BackupHostEndpoint>>();
   /** In-flight bidirectional WebSocket RPC requests for peer directory read/write */
   private readonly pendingPeerFs = new Map<
     string,
@@ -355,8 +358,10 @@ export class CyberproofHostHub extends EventEmitter {
       this.wss = null;
     }
     if (this.server) {
-      await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+      const srv = this.server;
       this.server = null;
+      (srv as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
     this.boundPort = 0;
   }
@@ -501,6 +506,23 @@ export class CyberproofHostHub extends EventEmitter {
                     typeof msg.filePath === 'string' ? msg.filePath : '',
                     typeof msg.line === 'number' ? msg.line : 1,
                   );
+                } else if (msg.type === 'cohost_register') {
+                  const rawUrl = String(msg.url || '').trim().replace(/\/+$/, '');
+                  if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(rawUrl) && rawUrl.length <= 260) {
+                    const user = this.opts.store.getUser(claims.userId);
+                    let map = this.backupHosts.get(claims.roomId);
+                    if (!map) {
+                      map = new Map();
+                      this.backupHosts.set(claims.roomId, map);
+                    }
+                    map.set(claims.userId, {
+                      userId: claims.userId,
+                      userName: user?.name || 'Teammate',
+                      url: rawUrl,
+                      updatedAt: new Date().toISOString(),
+                    });
+                    this.broadcastScopedRoomSummaries(claims.roomId);
+                  }
                 } else if (msg.type === 'ping') {
                   ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
                 }
@@ -696,8 +718,23 @@ export class CyberproofHostHub extends EventEmitter {
     if (summary) {
       summary.peerShares = this.getRoomPeerShares(roomId);
       summary.peerActivities = this.getRoomPeerActivities(roomId);
+      summary.backupHosts = this.getRoomBackupHosts(roomId);
     }
     return summary;
+  }
+
+  getRoomBackupHosts(roomId: string): BackupHostEndpoint[] {
+    const map = this.backupHosts.get(roomId);
+    if (!map) return [];
+    const onlineSet = new Set(this.getOnlineUserIdsForRoom(roomId));
+    return Array.from(map.values())
+      .sort((a, b) => {
+        const aOn = onlineSet.has(a.userId) ? 1 : 0;
+        const bOn = onlineSet.has(b.userId) ? 1 : 0;
+        if (aOn !== bOn) return bOn - aOn;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      })
+      .slice(0, 8);
   }
 
   getRoomPeerActivities(roomId: string): PeerActivity[] {
@@ -2256,7 +2293,11 @@ export class CyberproofHostHub extends EventEmitter {
         sendJson(res, 429, { detail: 'Too many join attempts. Wait 1 minute.' });
         return;
       }
-      const room = this.opts.store.getHostedRoom(roomId);
+      let room = this.opts.store.getHostedRoom(roomId);
+      if (!room) {
+        // Automatic Co-Host Failover: if this member previously joined `roomId`, materialize a Co-Host replica room hydrated from their persisted snapshot & secret!
+        room = this.opts.store.ensureCoHostReplicaRoom(roomId);
+      }
       const body = await readBodyLimited(req);
       const providedSecret = String(body.roomSecret || '');
 
@@ -2451,9 +2492,85 @@ export class CyberproofHostHub extends EventEmitter {
         content: String(body.content || ''),
         thoughts: String(body.thoughts || ''),
         toolEvents: Array.isArray(body.toolEvents) ? (body.toolEvents as []) : [],
+        clientMsgId: typeof body.clientMsgId === 'string' ? body.clientMsgId : undefined,
       });
       this.broadcastToChannel(roomId, channelId, { type: 'message_created', message: aiMsg });
       sendJson(res, 200, { message: aiMsg });
+      return;
+    }
+
+    // Co-Host failover catch-up sync: merges non-Host member & AI messages collected while Primary Host was offline
+    if (method === 'POST' && sub === 'cohost-catchup') {
+      const room = this.opts.store.getHostedRoom(roomId);
+      if (!room) {
+        sendJson(res, 404, { detail: 'Room not found.' });
+        return;
+      }
+      const body = await readBodyLimited(req);
+      const incoming = Array.isArray(body.messages) ? (body.messages as ChatMessage[]).slice(-150) : [];
+      const merged: ChatMessage[] = [];
+      const existingCountBefore = this.opts.store.listMessages(roomId).length;
+      for (const raw of incoming) {
+        if (!raw || typeof raw !== 'object') continue;
+        const chId = typeof raw.channelId === 'string' ? raw.channelId : 'general';
+        const dedupId = String(raw.clientMsgId || raw.id || '').trim();
+        if (!dedupId) continue;
+        const senderType: ChatMessage['senderType'] =
+          raw.senderType === 'ai' ? 'ai' : raw.senderType === 'system' ? 'system' : 'human';
+        // Strict anti-spoofing: NEVER allow catchup to forge messages as the Primary Host!
+        if (senderType === 'human') {
+          const sid = String(raw.senderId || '').trim();
+          if (!sid || sid === room.hostUserId) continue;
+          if (!room.members.includes(sid) || room.revokedUserIds.includes(sid)) continue;
+          if (!this.opts.store.canUserAccessChannel(roomId, chId, sid)) continue;
+          const memberUser = this.opts.store.getUser(sid);
+          const beforeLen = this.opts.store.listMessages(roomId).length;
+          const msg = this.opts.store.addMessage(roomId, {
+            channelId: chId,
+            senderType: 'human',
+            senderId: sid,
+            senderName: memberUser?.name || String(raw.senderName || 'Member'),
+            content: String(raw.content || ''),
+            attachments: sanitizeAttachments(raw.attachments),
+            replyToId: typeof raw.replyToId === 'string' ? raw.replyToId : null,
+            clientMsgId: dedupId,
+            createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
+          });
+          if (this.opts.store.listMessages(roomId).length > beforeLen) {
+            merged.push(msg);
+            this.broadcastToChannel(roomId, chId, { type: 'message_created', message: msg });
+          }
+        } else if (senderType === 'ai') {
+          if (!this.opts.store.canUserAccessChannel(roomId, chId, claims.userId)) continue;
+          const beforeLen = this.opts.store.listMessages(roomId).length;
+          const msg = this.opts.store.addMessage(roomId, {
+            channelId: chId,
+            senderType: 'ai',
+            senderId: String(raw.senderId || raw.modelId || 'peer-ai'),
+            senderName: String(raw.senderName || 'AI Assistant'),
+            modelId: raw.modelId ? String(raw.modelId) : 'peer-ai',
+            billedToUserId: raw.billedToUserId ? String(raw.billedToUserId) : claims.userId,
+            billedToUserName: raw.billedToUserName ? String(raw.billedToUserName) : undefined,
+            tokenUsage: raw.tokenUsage || null,
+            content: String(raw.content || ''),
+            thoughts: typeof raw.thoughts === 'string' ? raw.thoughts : '',
+            toolEvents: Array.isArray(raw.toolEvents) ? raw.toolEvents : [],
+            replyToId: typeof raw.replyToId === 'string' ? raw.replyToId : null,
+            clientMsgId: dedupId,
+            createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : undefined,
+          });
+          if (this.opts.store.listMessages(roomId).length > beforeLen) {
+            merged.push(msg);
+            this.broadcastToChannel(roomId, chId, { type: 'message_created', message: msg });
+          }
+        }
+      }
+      sendJson(res, 200, {
+        ok: true,
+        mergedCount: merged.length,
+        totalCount: this.opts.store.listMessages(roomId).length,
+        hadUpdates: this.opts.store.listMessages(roomId).length > existingCountBefore,
+      });
       return;
     }
 
@@ -2886,7 +3003,13 @@ export class CyberproofHostHub extends EventEmitter {
           writeJailedSyncPayloads(room.folderPath, rawFiles),
         );
         const changed = [...result.written, ...result.deleted];
-        const rev = changed.length > 0 ? this.notifyHostedFilesChanged(roomId, changed) : (room.filesRevision || 1);
+        if (room.isCoHostReplica && (result.written.length > 0 || result.deleted.length > 0)) {
+          const joinedRec = this.opts.store.findJoinedRemoteRoomByRemoteId(roomId);
+          if (joinedRec) {
+            this.opts.store.recordPendingFileChanges(joinedRec.key, result.written, result.deleted);
+          }
+        }
+        const rev = changed.length > 0 ? this.notifyHostedFilesChanged(roomId, changed, result.deleted) : (room.filesRevision || 1);
         sendJson(res, 200, { ok: true, revision: rev, ...result });
       } catch (err) {
         sendJson(res, 400, { detail: err instanceof Error ? err.message : 'Sync push failed.' });

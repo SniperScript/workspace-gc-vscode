@@ -64,6 +64,8 @@ export interface HostedRoomInternal {
   baseModelAutoReply: boolean;
   filesRevision: number;
   notes: string;
+  /** True when materialized automatically by a joined member acting as failover Co-Host */
+  isCoHostReplica?: boolean;
   createdAt: string;
 }
 
@@ -490,7 +492,106 @@ export class WorkspaceGcStore {
   }
 
   listHostedRooms(): HostedRoomInternal[] {
-    return Object.values(this.data.hostedRooms);
+    return Object.values(this.data.hostedRooms).filter((r) => !r.isCoHostReplica);
+  }
+
+  ensureCoHostReplicaRoom(remoteRoomId: string): HostedRoomInternal | null {
+    const existing = this.data.hostedRooms[remoteRoomId];
+    if (existing && !existing.isCoHostReplica) {
+      return existing;
+    }
+    const rec = this.findJoinedRemoteRoomByRemoteId(remoteRoomId);
+    if (!rec) return null;
+
+    const snap = rec.lastCachedBundle;
+    const now = new Date().toISOString();
+
+    if (snap?.room?.memberProfiles) {
+      for (const prof of snap.room.memberProfiles) {
+        if (prof?.id && !this.data.users[prof.id]) {
+          this.data.users[prof.id] = { ...prof };
+        }
+      }
+    }
+
+    const hostUserId = snap?.room?.hostUserId || rec.myRemoteUserId;
+    const baseMembers = Array.isArray(snap?.room?.members)
+      ? Array.from(new Set([...snap!.room.members, rec.myRemoteUserId]))
+      : [rec.myRemoteUserId];
+
+    const room: HostedRoomInternal = existing || {
+      id: remoteRoomId,
+      name: snap?.room?.name || rec.cachedName || 'Group Chat',
+      projectTag: snap?.room?.projectTag || rec.projectTag || 'Remote',
+      roomSecret: rec.roomSecret,
+      secretVersion: 1,
+      revokedUserIds: [],
+      hostUserId,
+      adminUserIds: Array.isArray(snap?.room?.adminUserIds) && snap!.room.adminUserIds.length > 0
+        ? Array.from(new Set([...snap!.room.adminUserIds, rec.myRemoteUserId]))
+        : [hostUserId, rec.myRemoteUserId],
+      nameLockedUserIds: Array.isArray(snap?.room?.nameLockedUserIds) ? [...snap!.room.nameLockedUserIds!] : [],
+      members: baseMembers,
+      aiModels: Array.isArray(snap?.room?.aiModels) ? [...snap!.room.aiModels] : [],
+      channels:
+        Array.isArray(snap?.room?.channels) && snap!.room.channels.length > 0
+          ? snap!.room.channels.map((c) => ({ ...c }))
+          : [
+              {
+                id: 'general',
+                name: 'general',
+                kind: 'general',
+                memberIds: [],
+                createdByUserId: hostUserId,
+                createdAt: now,
+              },
+            ],
+      folderPath: rec.localFolderPath && fs.existsSync(rec.localFolderPath) ? path.resolve(rec.localFolderPath) : '',
+      branchName: snap?.room?.branchName || `gc/${slugify(rec.cachedName || 'project')}`,
+      allowPeerDirectEdit: snap?.room?.allowPeerDirectEdit ?? true,
+      autoApproveLocalAi: snap?.room?.autoApproveLocalAi ?? true,
+      baseModelId: snap?.room?.baseModelId || '',
+      baseModelAutoReply: Boolean(snap?.room?.baseModelAutoReply),
+      filesRevision: snap?.room?.filesRevision || 1,
+      notes: snap?.room?.notes || '',
+      isCoHostReplica: true,
+      createdAt: snap?.room?.createdAt || rec.joinedAt || now,
+    };
+
+    // Keep secret & folderPath synchronized with latest joined record
+    room.roomSecret = rec.roomSecret;
+    if (rec.localFolderPath && fs.existsSync(rec.localFolderPath)) {
+      room.folderPath = path.resolve(rec.localFolderPath);
+    }
+    for (const uid of baseMembers) {
+      if (!room.members.includes(uid)) room.members.push(uid);
+    }
+
+    this.data.hostedRooms[remoteRoomId] = room;
+    if (!this.data.messages[remoteRoomId]) {
+      this.data.messages[remoteRoomId] = Array.isArray(snap?.messages)
+        ? snap!.messages.map((m) => ({ ...m, pendingSync: undefined }))
+        : [];
+    } else if (Array.isArray(snap?.messages)) {
+      // Merge any newer cached messages not yet in replica memory
+      const haveIds = new Set(
+        this.data.messages[remoteRoomId].flatMap((m) => [m.id, m.clientMsgId].filter(Boolean) as string[]),
+      );
+      for (const m of snap.messages) {
+        if (!haveIds.has(m.id) && !(m.clientMsgId && haveIds.has(m.clientMsgId))) {
+          this.data.messages[remoteRoomId].push({ ...m, pendingSync: undefined });
+        }
+      }
+    }
+    if (!this.data.approvals[remoteRoomId]) this.data.approvals[remoteRoomId] = [];
+    if (!this.data.artifacts[remoteRoomId]) this.data.artifacts[remoteRoomId] = [];
+    if (!this.data.nameRequests[remoteRoomId]) this.data.nameRequests[remoteRoomId] = [];
+    if (!this.data.schedules[remoteRoomId]) this.data.schedules[remoteRoomId] = [];
+    if (!this.data.tasks[remoteRoomId]) {
+      this.data.tasks[remoteRoomId] = Array.isArray(snap?.tasks) ? snap!.tasks.map((t) => ({ ...t })) : [];
+    }
+    this.save();
+    return room;
   }
 
   deleteHostedRoom(roomId: string): boolean {
@@ -1039,6 +1140,9 @@ export class WorkspaceGcStore {
       : [];
     rec.cachedName = bundle.room.name || rec.cachedName;
     rec.projectTag = bundle.room.projectTag || rec.projectTag;
+    if (Array.isArray(bundle.room.backupHosts) && bundle.room.backupHosts.length > 0) {
+      rec.backupHosts = bundle.room.backupHosts.slice(0, 8);
+    }
     rec.lastSeenAt = new Date().toISOString();
     rec.lastCachedBundle = {
       room: {
@@ -1060,6 +1164,96 @@ export class WorkspaceGcStore {
 
   getRemoteRoomSnapshot(key: string): import('./types').RoomBundle | null {
     return this.data.joinedRemoteRooms[key]?.lastCachedBundle || null;
+  }
+
+  getRemoteOutbox(key: string): import('./types').PendingOutboxItem[] {
+    const list = this.data.joinedRemoteRooms[key]?.pendingOutbox;
+    return Array.isArray(list) ? list : [];
+  }
+
+  enqueueRemoteOutbox(key: string, item: import('./types').PendingOutboxItem): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec) return;
+    if (!Array.isArray(rec.pendingOutbox)) rec.pendingOutbox = [];
+    if (rec.pendingOutbox.some((x) => x.id === item.id)) return;
+    rec.pendingOutbox.push(item);
+    // Cap offline outbox to 200 items to keep store compact
+    if (rec.pendingOutbox.length > 200) {
+      rec.pendingOutbox = rec.pendingOutbox.slice(-200);
+    }
+    this.save();
+  }
+
+  removeRemoteOutboxItem(key: string, itemId: string): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec || !Array.isArray(rec.pendingOutbox)) return;
+    const before = rec.pendingOutbox.length;
+    rec.pendingOutbox = rec.pendingOutbox.filter((x) => x.id !== itemId);
+    if (rec.pendingOutbox.length !== before) {
+      this.save();
+    }
+  }
+
+  clearRemoteOutbox(key: string): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec || !Array.isArray(rec.pendingOutbox) || rec.pendingOutbox.length === 0) return;
+    rec.pendingOutbox = [];
+    this.save();
+  }
+
+  saveBackupHosts(key: string, backupHosts: import('./types').BackupHostEndpoint[]): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec) return;
+    rec.backupHosts = backupHosts.slice(0, 8);
+    this.save();
+  }
+
+  recordPendingFileChanges(key: string, dirtyPaths: string[] = [], deletedPaths: string[] = []): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec) return;
+    const dirtySet = new Set(Array.isArray(rec.pendingDirtyFiles) ? rec.pendingDirtyFiles : []);
+    const delSet = new Set(Array.isArray(rec.pendingDeletedFiles) ? rec.pendingDeletedFiles : []);
+    let changed = false;
+    for (const p of dirtyPaths) {
+      const clean = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!clean) continue;
+      if (!dirtySet.has(clean)) {
+        dirtySet.add(clean);
+        changed = true;
+      }
+      if (delSet.delete(clean)) changed = true;
+    }
+    for (const p of deletedPaths) {
+      const clean = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!clean) continue;
+      if (!delSet.has(clean)) {
+        delSet.add(clean);
+        changed = true;
+      }
+      if (dirtySet.delete(clean)) changed = true;
+    }
+    if (changed) {
+      rec.pendingDirtyFiles = Array.from(dirtySet).slice(-400);
+      rec.pendingDeletedFiles = Array.from(delSet).slice(-400);
+      this.save();
+    }
+  }
+
+  getPendingFileChanges(key: string): { dirty: string[]; deleted: string[] } {
+    const rec = this.data.joinedRemoteRooms[key];
+    return {
+      dirty: Array.isArray(rec?.pendingDirtyFiles) ? [...rec!.pendingDirtyFiles!] : [],
+      deleted: Array.isArray(rec?.pendingDeletedFiles) ? [...rec!.pendingDeletedFiles!] : [],
+    };
+  }
+
+  clearPendingFileChanges(key: string): void {
+    const rec = this.data.joinedRemoteRooms[key];
+    if (!rec) return;
+    if ((rec.pendingDirtyFiles?.length || 0) === 0 && (rec.pendingDeletedFiles?.length || 0) === 0) return;
+    rec.pendingDirtyFiles = [];
+    rec.pendingDeletedFiles = [];
+    this.save();
   }
 
   setRemoteRoomLocalFolder(key: string, folderPath: string): JoinedRemoteRoomRecord | null {
@@ -1217,9 +1411,16 @@ export class WorkspaceGcStore {
       toolEvents?: ChatMessage['toolEvents'];
       replyToId?: string | null;
       clientMsgId?: string;
+      createdAt?: string;
     },
   ): ChatMessage {
     if (!this.data.messages[roomId]) this.data.messages[roomId] = [];
+    if (input.clientMsgId) {
+      const existing = this.data.messages[roomId].find(
+        (m) => m.clientMsgId === input.clientMsgId || m.id === input.clientMsgId,
+      );
+      if (existing) return existing;
+    }
     const entry: ChatMessage = {
       id: makeId('msg'),
       roomId,
@@ -1241,7 +1442,7 @@ export class WorkspaceGcStore {
       reactions: {},
       pinned: false,
       clientMsgId: input.clientMsgId,
-      createdAt: new Date().toISOString(),
+      createdAt: input.createdAt || new Date().toISOString(),
     };
     this.data.messages[roomId].push(entry);
     this.save();

@@ -39,6 +39,7 @@ import type {
 export class FederationManager extends EventEmitter {
   private readonly remoteClients = new Map<string, RemoteRoomClient>();
   private readonly lastSyncedPathsByRoom = new Map<string, Set<string>>();
+  private readonly reconcilingRooms = new Set<string>();
 
   constructor(
     public readonly store: WorkspaceGcStore,
@@ -50,8 +51,27 @@ export class FederationManager extends EventEmitter {
       this.emit('changed', `local:${roomId}`, payload);
     });
     this.hub.on('tunnel_changed', (st: TunnelStatus) => {
+      if (st.status === 'running' && st.publicUrl) {
+        for (const client of this.remoteClients.values()) {
+          client.registerCoHostEndpoint(st.publicUrl);
+        }
+      }
       this.emit('tunnel_changed', st);
     });
+  }
+
+  private resolveMyCoHostUrl(primaryHostUrl: string): string {
+    const t = this.hub.getTunnelState();
+    if (t.status === 'running' && t.publicUrl) return t.publicUrl;
+    if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(primaryHostUrl)) {
+      return this.hub.getLocalLoopbackUrl();
+    }
+    return this.hub.getShareBaseUrl();
+  }
+
+  isRoomLiveConnected(roomKey: string): boolean {
+    if (roomKey.startsWith('local:')) return true;
+    return Boolean(this.remoteClients.get(roomKey)?.isConnected());
   }
 
   async initialize(defaultUserName = 'Developer'): Promise<void> {
@@ -230,6 +250,10 @@ export class FederationManager extends EventEmitter {
     if (shareRoot) {
       client.registerPeerShare(path.basename(shareRoot), rec.allowTeamPeerFs !== false);
     }
+    client.setLocalUserIdentity(this.getLocalUser());
+    if (this.hub.getPort() > 0) {
+      client.registerCoHostEndpoint(this.resolveMyCoHostUrl(rec.hostUrl));
+    }
     client.on('event', (ev: Record<string, unknown>) => {
       if (ev.type === 'host_url_updated' && typeof ev.hostUrl === 'string') {
         const curRec = this.store.getJoinedRemoteRoom(rec.key);
@@ -237,10 +261,57 @@ export class FederationManager extends EventEmitter {
           this.store.saveJoinedRemoteRoom({ ...curRec, hostUrl: ev.hostUrl.replace(/\/+$/, '') });
         }
       }
+      if (ev.type === 'room_updated' && ev.room && typeof ev.room === 'object') {
+        const r = ev.room as RoomSummary;
+        this.store.saveRemoteRoomSnapshot(rec.key, client.getHydratedBundle());
+        if (Array.isArray(r.backupHosts) && r.backupHosts.length > 0) {
+          this.store.saveBackupHosts(rec.key, r.backupHosts);
+        }
+        const cur = this.store.getJoinedRemoteRoom(rec.key);
+        if (cur) client.updateRecord(cur);
+      }
+      if (ev.type === 'cohost_failover') {
+        this.syncOutboxToActiveCoHost(rec.key).catch(() => {});
+      }
       this.emit('changed', rec.key, ev);
     });
+    client.on(
+      'ws_send_unacked',
+      (u: {
+        content: string;
+        replyToId: string | null;
+        channelId: string;
+        localSenderName: string;
+        attachments: ChatAttachment[];
+        preferredModelId?: string;
+        clientMsgId: string;
+      }) => {
+        this.store.enqueueRemoteOutbox(rec.key, {
+          id: u.clientMsgId,
+          roomKey: rec.key,
+          kind: 'user_message',
+          channelId: u.channelId,
+          content: u.content,
+          replyToId: u.replyToId,
+          attachments: u.attachments && u.attachments.length > 0 ? u.attachments : undefined,
+          preferredModelId: u.preferredModelId,
+          senderName: u.localSenderName,
+          createdAt: new Date().toISOString(),
+        });
+        const cur = this.store.getJoinedRemoteRoom(rec.key);
+        if (cur) client.updateRecord(cur);
+      },
+    );
     client.on('snapshot', (bundle: RoomBundle) => {
       this.store.saveRemoteRoomSnapshot(rec.key, bundle);
+      const cur = this.store.getJoinedRemoteRoom(rec.key);
+      if (cur) client.updateRecord(cur);
+    });
+    client.on('reconnected', () => {
+      this.reconcileWithPrimaryHost(rec.key).catch(() => {});
+    });
+    client.on('primary_recovered', (info: { collectedMessages?: ChatMessage[] }) => {
+      this.reconcileWithPrimaryHost(rec.key, info?.collectedMessages).catch(() => {});
     });
     this.remoteClients.set(rec.key, client);
     const hydratedInit = initialBundle || this.store.getRemoteRoomSnapshot(rec.key) || undefined;
@@ -285,15 +356,116 @@ export class FederationManager extends EventEmitter {
       return res.message;
     }
     const client = this.remoteClients.get(roomKey);
-    if (!client) throw new Error('Not connected to remote Group Chat.');
-    return client.sendMessage(
-      content,
-      replyToId,
-      channelId,
-      this.getLocalUser().name,
-      attachments,
-      preferredModelId,
-    );
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!client || !rec) throw new Error('Not connected to remote Group Chat.');
+
+    const me = this.getLocalUser();
+    const clientMsgId = `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+
+    const enqueueForPrimary = () => {
+      this.store.enqueueRemoteOutbox(roomKey, {
+        id: clientMsgId,
+        roomKey,
+        kind: 'user_message',
+        channelId,
+        content,
+        replyToId,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        preferredModelId,
+        senderName: me.name,
+        createdAt: nowIso,
+      });
+      const updatedRec = this.store.getJoinedRemoteRoom(roomKey);
+      if (updatedRec) client.updateRecord(updatedRec);
+    };
+
+    // If Primary Host is offline (either connected via Co-Host or completely offline), persist in Primary outbox
+    if (!client.isPrimaryConnected()) {
+      enqueueForPrimary();
+    }
+
+    // If completely disconnected, attempt quick non-blocking Co-Host failover and return 0ms local queued message!
+    if (!client.isConnected() && !client.isUsingCoHost()) {
+      const switched = await client.tryFailoverToCoHost().catch(() => false);
+      if (!switched) {
+        const offlineMsg: ChatMessage = {
+          id: clientMsgId,
+          roomId: rec.remoteRoomId,
+          channelId,
+          senderType: 'human',
+          senderId: rec.myRemoteUserId,
+          senderName: me.name,
+          content,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          replyToId,
+          reactions: {},
+          pinned: false,
+          clientMsgId,
+          pendingSync: true,
+          createdAt: nowIso,
+        };
+        client.appendLocalOfflineMessage(offlineMsg);
+        this.emit('changed', roomKey, { type: 'message_created', message: offlineMsg });
+        return offlineMsg;
+      }
+    }
+
+    try {
+      const sent = await client.sendMessage(
+        content,
+        replyToId,
+        channelId,
+        me.name,
+        attachments,
+        preferredModelId,
+        clientMsgId,
+      );
+      if (client.isPrimaryConnected()) {
+        this.store.removeRemoteOutboxItem(roomKey, clientMsgId);
+        const updatedRec = this.store.getJoinedRemoteRoom(roomKey);
+        if (updatedRec) client.updateRecord(updatedRec);
+      }
+      return sent;
+    } catch {
+      // Host dropped mid-request: preserve message in Primary outbox & immediately forward to Co-Host if available!
+      enqueueForPrimary();
+      const switched = client.isUsingCoHost() || (await client.tryFailoverToCoHost().catch(() => false));
+      if (switched && client.isUsingCoHost()) {
+        try {
+          return await client.sendMessage(
+            content,
+            replyToId,
+            channelId,
+            me.name,
+            attachments,
+            preferredModelId,
+            clientMsgId,
+          );
+        } catch {
+          // Fall through to local offline queue
+        }
+      }
+      client.markMessagePending(clientMsgId);
+      const fallbackMsg: ChatMessage = {
+        id: clientMsgId,
+        roomId: rec.remoteRoomId,
+        channelId,
+        senderType: 'human',
+        senderId: rec.myRemoteUserId,
+        senderName: me.name,
+        content,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        replyToId,
+        reactions: {},
+        pinned: false,
+        clientMsgId,
+        pendingSync: true,
+        createdAt: nowIso,
+      };
+      client.appendLocalOfflineMessage(fallbackMsg);
+      return fallbackMsg;
+    }
   }
 
   async createSubgroupChannel(
@@ -361,8 +533,218 @@ export class FederationManager extends EventEmitter {
     },
   ): Promise<ChatMessage> {
     const client = this.remoteClients.get(roomKey);
-    if (!client) throw new Error('Not connected to remote Group Chat.');
-    return client.postAiReply(payload);
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!client || !rec) throw new Error('Not connected to remote Group Chat.');
+
+    const me = this.getLocalUser();
+    const clientMsgId = `cli_ai_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+
+    const enqueueAiForPrimary = () => {
+      this.store.enqueueRemoteOutbox(roomKey, {
+        id: clientMsgId,
+        roomKey,
+        kind: 'ai_reply',
+        channelId: payload.channelId,
+        content: payload.content,
+        replyToId: payload.replyToId || null,
+        modelId: payload.modelId,
+        modelLabel: payload.modelLabel,
+        senderName: payload.modelLabel,
+        thoughts: payload.thoughts,
+        toolEvents: payload.toolEvents,
+        tokenUsage: payload.tokenUsage,
+        isError: payload.isError,
+        createdAt: nowIso,
+      });
+      const updatedRec = this.store.getJoinedRemoteRoom(roomKey);
+      if (updatedRec) client.updateRecord(updatedRec);
+    };
+
+    const buildOfflineAiMessage = (pendingSync: boolean): ChatMessage => ({
+      id: clientMsgId,
+      roomId: rec.remoteRoomId,
+      channelId: payload.channelId,
+      senderType: payload.isError ? 'system' : 'ai',
+      senderId: payload.isError ? null : payload.modelId,
+      senderName: payload.isError ? 'System' : payload.modelLabel,
+      modelId: payload.isError ? null : payload.modelId,
+      billedToUserId: rec.myRemoteUserId,
+      billedToUserName: me.name,
+      tokenUsage: payload.tokenUsage || null,
+      content: payload.content,
+      thoughts: payload.thoughts || '',
+      toolEvents: payload.toolEvents || [],
+      replyToId: payload.replyToId || null,
+      reactions: {},
+      pinned: false,
+      clientMsgId,
+      pendingSync: pendingSync || undefined,
+      createdAt: nowIso,
+    });
+
+    if (!client.isPrimaryConnected()) {
+      enqueueAiForPrimary();
+    }
+
+    if (!client.isConnected() && !client.isUsingCoHost()) {
+      const switched = await client.tryFailoverToCoHost().catch(() => false);
+      if (!switched) {
+        const localAiMsg = buildOfflineAiMessage(true);
+        client.appendLocalOfflineMessage(localAiMsg);
+        this.emit('changed', roomKey, { type: 'message_created', message: localAiMsg });
+        return localAiMsg;
+      }
+    }
+
+    try {
+      const posted = await client.postAiReply({ ...payload, clientMsgId });
+      if (client.isPrimaryConnected()) {
+        this.store.removeRemoteOutboxItem(roomKey, clientMsgId);
+        const updatedRec = this.store.getJoinedRemoteRoom(roomKey);
+        if (updatedRec) client.updateRecord(updatedRec);
+      }
+      return posted;
+    } catch {
+      enqueueAiForPrimary();
+      const switched = client.isUsingCoHost() || (await client.tryFailoverToCoHost().catch(() => false));
+      if (switched && client.isUsingCoHost()) {
+        try {
+          return await client.postAiReply({ ...payload, clientMsgId });
+        } catch {
+          // Fall through to local offline queue
+        }
+      }
+      const localAiMsg = buildOfflineAiMessage(true);
+      client.appendLocalOfflineMessage(localAiMsg);
+      this.emit('changed', roomKey, { type: 'message_created', message: localAiMsg });
+      return localAiMsg;
+    }
+  }
+
+  async syncOutboxToActiveCoHost(roomKey: string): Promise<void> {
+    const client = this.remoteClients.get(roomKey);
+    if (!client || !client.isUsingCoHost()) return;
+    const me = this.getLocalUser();
+    const outbox = this.store.getRemoteOutbox(roomKey);
+    for (const item of outbox) {
+      if (!client.isUsingCoHost()) break;
+      try {
+        if (item.kind === 'user_message') {
+          await client.sendMessage(
+            item.content,
+            item.replyToId || null,
+            item.channelId || 'general',
+            item.senderName || me.name,
+            item.attachments || [],
+            item.preferredModelId,
+            item.id,
+          );
+        } else {
+          await client.postAiReply({
+            channelId: item.channelId || 'general',
+            modelId: item.modelId || 'peer-ai',
+            modelLabel: item.modelLabel || 'AI Assistant',
+            content: item.content,
+            replyToId: item.replyToId || null,
+            isError: item.isError,
+            thoughts: item.thoughts,
+            toolEvents: item.toolEvents,
+            tokenUsage: item.tokenUsage,
+            clientMsgId: item.id,
+          });
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  async reconcileWithPrimaryHost(roomKey: string, collectedCoHostMessages?: ChatMessage[]): Promise<void> {
+    if (roomKey.startsWith('local:') || this.reconcilingRooms.has(roomKey)) return;
+    const client = this.remoteClients.get(roomKey);
+    const rec = this.store.getJoinedRemoteRoom(roomKey);
+    if (!client || !rec || client.isUsingCoHost()) return;
+
+    const outbox = this.store.getRemoteOutbox(roomKey);
+    const pendingFiles = this.store.getPendingFileChanges(roomKey);
+    const wasReplica = Boolean(this.store.getHostedRoom(rec.remoteRoomId)?.isCoHostReplica);
+    const hasCoHostMsgs = Array.isArray(collectedCoHostMessages) && collectedCoHostMessages.length > 0;
+    if (
+      outbox.length === 0 &&
+      pendingFiles.dirty.length === 0 &&
+      pendingFiles.deleted.length === 0 &&
+      !wasReplica &&
+      !hasCoHostMsgs
+    ) {
+      return;
+    }
+
+    this.reconcilingRooms.add(roomKey);
+    try {
+      // 1. Flush this member's own queued human & AI messages directly to Primary Host in FIFO order
+      for (const item of outbox) {
+        if (client.isUsingCoHost()) break;
+        try {
+          if (item.kind === 'user_message') {
+            await client.sendMessageToPrimary({
+              content: item.content,
+              replyToId: item.replyToId || null,
+              channelId: item.channelId || 'general',
+              attachments: item.attachments,
+              clientMsgId: item.id,
+              preferredModelId: item.preferredModelId,
+            });
+          } else {
+            await client.postAiReplyToPrimary({
+              channelId: item.channelId || 'general',
+              modelId: item.modelId || 'peer-ai',
+              modelLabel: item.modelLabel || 'AI Assistant',
+              content: item.content,
+              replyToId: item.replyToId || null,
+              isError: item.isError,
+              thoughts: item.thoughts,
+              toolEvents: item.toolEvents,
+              tokenUsage: item.tokenUsage,
+              clientMsgId: item.id,
+            });
+          }
+          this.store.removeRemoteOutboxItem(roomKey, item.id);
+        } catch {
+          // Primary Host became unreachable mid-flush; remaining items stay safely in outbox
+          return;
+        }
+      }
+
+      // 2. If we participated in or hosted a Co-Host failover session, relay any peer catch-up messages too (deduplicated by clientMsgId)
+      const replicaMsgs = this.store.getHostedRoom(rec.remoteRoomId)?.isCoHostReplica
+        ? this.store.listMessages(rec.remoteRoomId)
+        : [];
+      const catchupPool = [...(collectedCoHostMessages || []), ...replicaMsgs];
+      if (catchupPool.length > 0) {
+        await client.pushCatchupToPrimary(catchupPool).catch(() => {});
+      }
+
+      // 3. Auto-sync any offline or Co-Host file edits & deletions back to Primary Host, then pull canonical files
+      const latestPendingFiles = this.store.getPendingFileChanges(roomKey);
+      if (latestPendingFiles.dirty.length > 0 || latestPendingFiles.deleted.length > 0 || wasReplica) {
+        await this.syncPushRemoteRoom(
+          roomKey,
+          latestPendingFiles.dirty.length > 0 ? latestPendingFiles.dirty : undefined,
+          undefined,
+          latestPendingFiles.deleted.length > 0 ? latestPendingFiles.deleted : undefined,
+        ).catch(() => {});
+        await this.syncPullRemoteRoom(roomKey).catch(() => {});
+      }
+
+      // 4. Refresh client record & canonical bundle
+      const latestRec = this.store.getJoinedRemoteRoom(roomKey);
+      if (latestRec) client.updateRecord(latestRec);
+      await client.fetchBundle().catch(() => {});
+      this.emit('changed', roomKey, { type: 'outbox_flushed' });
+    } finally {
+      this.reconcilingRooms.delete(roomKey);
+    }
   }
 
   sendRemoteAiStream(
@@ -944,9 +1326,38 @@ export class FederationManager extends EventEmitter {
     if (!localDir || !fs.existsSync(localDir)) {
       return { pushedCount: 0, deletedCount: 0, revision: 0 };
     }
+    if (!client.isPrimaryConnected()) {
+      this.store.recordPendingFileChanges(roomKey, specificRelPaths || [], deletedRelPaths || []);
+    }
+    if (!client.isConnected() && !client.isUsingCoHost()) {
+      const switched = await client.tryFailoverToCoHost().catch(() => false);
+      if (!switched) {
+        // Queue all modified local files if specificRelPaths wasn't provided
+        if (!specificRelPaths || specificRelPaths.length === 0) {
+          const allLocal = collectLocalPayloadsForPush(localDir, null).map((p) => p.path);
+          this.store.recordPendingFileChanges(roomKey, allLocal, deletedRelPaths || []);
+        }
+        return { pushedCount: 0, deletedCount: 0, revision: 0 };
+      }
+    }
     const manifest = await client.fetchFilesManifest().catch(() => null);
     const payloads = collectLocalPayloadsForPush(localDir, manifest, specificRelPaths, deletedRelPaths);
     if (payloads.length === 0) {
+      if (client.isPrimaryConnected()) {
+        this.store.clearPendingFileChanges(roomKey);
+      } else if (client.isUsingCoHost() && this.store.getHostedRoom(rec.remoteRoomId)?.isCoHostReplica) {
+        // This peer IS the active Co-Host, so localDir IS already the Co-Host mirror — bump filesRevision & notify connected peers!
+        const rev = this.hub.notifyHostedFilesChanged(
+          rec.remoteRoomId,
+          specificRelPaths || [],
+          deletedRelPaths || [],
+        );
+        return {
+          pushedCount: specificRelPaths?.length || 0,
+          deletedCount: deletedRelPaths?.length || 0,
+          revision: rev,
+        };
+      }
       return { pushedCount: 0, deletedCount: 0, revision: manifest?.revision || 0 };
     }
 
@@ -969,11 +1380,23 @@ export class FederationManager extends EventEmitter {
     let pushedCount = 0;
     let deletedCount = 0;
     let revision = manifest?.revision || 0;
-    for (const chunk of chunks) {
-      const res = await client.pushSyncBatch(chunk);
-      pushedCount += res.written.length;
-      deletedCount += res.deleted.length;
-      revision = res.revision;
+    try {
+      for (const chunk of chunks) {
+        const res = await client.pushSyncBatch(chunk);
+        pushedCount += res.written.length;
+        deletedCount += res.deleted.length;
+        revision = res.revision;
+      }
+      if (client.isPrimaryConnected()) {
+        this.store.clearPendingFileChanges(roomKey);
+      }
+    } catch {
+      this.store.recordPendingFileChanges(
+        roomKey,
+        payloads.filter((p) => !p.deleted).map((p) => p.path),
+        payloads.filter((p) => p.deleted).map((p) => p.path),
+      );
+      return { pushedCount, deletedCount, revision };
     }
     return { pushedCount, deletedCount, revision };
   }

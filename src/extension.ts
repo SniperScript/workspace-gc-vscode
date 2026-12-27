@@ -1016,6 +1016,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       useHostSharedLocal = true;
     }
 
+    const wantsSharedBaseAlias =
+      channelId !== 'solo' &&
+      isRemoteRoom &&
+      /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local|local-coder|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(userText);
+    const remoteHasSharedLocal = federation.isRoomLiveConnected(roomKey) && hostSharedLocals.length > 0;
+
+    // If Host is offline (or active Co-Host has no shared local GPU model), fall back to this member's own local AI so @ai / @local still works!
+    if (!picked && wantsSharedBaseAlias && !remoteHasSharedLocal) {
+      picked =
+        readyModels.find((m) => m.provider === 'local-openai' || m.provider === 'ollama') ||
+        readyModels.find((m) => m.provider === 'agy-cli') ||
+        readyModels.find((m) => m.provider === 'orchestrator') ||
+        readyModels[0] ||
+        null;
+    }
+
     if (!picked) {
       if (channelId === 'solo') {
         store.addSoloMessage(roomKey, {
@@ -1031,9 +1047,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     // In hosted shared channels, Host's hub already runs models added to the room;
-    // in remote shared channels, Host's hub runs shared local GPU models (@local-coder / @local / @ai) concurrently!
+    // in remote shared channels, defer @ai/@local-coder ONLY when the live Host/Co-Host actually exposes shared local GPU models!
     if (channelId !== 'solo' && roomKey.startsWith('local:')) return;
-    if (channelId !== 'solo' && isRemoteRoom && /(?:^|[\s.,;:!?()[\]{}'"`]|(?<=\.[a-z0-9]{1,5}))@(ai|local|local-coder|coder)(?![a-z0-9_.-]*\.[a-z]{2,})(?![a-z0-9_-])/i.test(userText)) return;
+    if (wantsSharedBaseAlias && remoteHasSharedLocal) return;
 
     const bundle = await federation.getRoomBundle(roomKey, false);
     const me = federation.getLocalUser();
